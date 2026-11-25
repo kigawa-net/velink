@@ -3284,6 +3284,7 @@ dependencies = [
  "fs2",
  "futures-util",
  "minifb",
+ "miniz_oxide 0.8.9",
  "serde",
  "serde_json",
  "tempfile",

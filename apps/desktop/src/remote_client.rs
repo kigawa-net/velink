@@ -1,6 +1,10 @@
-//! RFB 3.8 viewer: raw 32-bit pixels over binary WebSocket messages.
+//! RFB 3.8 viewer: ZRLE, Hextile and Raw pixels over binary WebSocket messages.
 use futures_util::{SinkExt, StreamExt};
 use minifb::{Key, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
+use miniz_oxide::{
+    DataFormat, MZError, MZFlush, MZStatus,
+    inflate::stream::{InflateState, inflate},
+};
 use std::{
     collections::HashMap,
     error::Error,
@@ -8,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     sync::mpsc,
 };
 use tokio_tungstenite::tungstenite::{
@@ -21,6 +25,15 @@ use velink_core::remote::{RemoteSession, VncConnectionState};
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const MAX_PIXELS: usize = 16_777_216;
 const MAX_TEXT: usize = 1024 * 1024;
+// Advertised in SetEncodings, most compact first.
+const ENCODING_RAW: i32 = 0;
+const ENCODING_HEXTILE: i32 = 5;
+const ENCODING_ZRLE: i32 = 16;
+const PIXEL_BYTES: usize = 4;
+// bpp=32 with a 24-bit depth: ZRLE sends 3-byte compressed pixels.
+const COMPRESSED_PIXEL_BYTES: usize = 3;
+const ZRLE_TILE: usize = 64;
+const HEXTILE_TILE: usize = 16;
 
 #[derive(Default)]
 struct Frame {
@@ -151,8 +164,14 @@ async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> Result<
             0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
         ])
         .await?;
-    // SetEncodings: Raw only. No resize pseudo-encoding is advertised.
-    stream.write_all(&[2, 0, 0, 1, 0, 0, 0, 0]).await?;
+    // SetEncodings: ZRLE and Hextile keep the bandwidth low over the internet;
+    // Raw stays advertised so an older server can still send the desktop.
+    let mut encodings = vec![2, 0];
+    encodings.extend(3u16.to_be_bytes());
+    for encoding in [ENCODING_ZRLE, ENCODING_HEXTILE, ENCODING_RAW] {
+        encodings.extend(encoding.to_be_bytes());
+    }
+    stream.write_all(&encodings).await?;
     stream
         .write_all(&update_request(width, height, false))
         .await?;
@@ -171,10 +190,13 @@ fn update_request(width: u16, height: u16, incremental: bool) -> Vec<u8> {
 }
 
 async fn read_updates<R: AsyncRead + Unpin>(
-    mut read: R,
+    read: R,
     state: State,
     requests: mpsc::Sender<Vec<u8>>,
 ) -> Result<()> {
+    // Small RFB headers are read byte-wise, so buffer the transport once.
+    let mut read = BufReader::with_capacity(64 * 1024, read);
+    let mut zlib = ZlibStream::new();
     loop {
         match read.read_u8().await? {
             0 => {
@@ -185,9 +207,7 @@ async fn read_updates<R: AsyncRead + Unpin>(
                     let y = read.read_u16().await? as usize;
                     let width = read.read_u16().await? as usize;
                     let height = read.read_u16().await? as usize;
-                    if read.read_i32().await? != 0 {
-                        return Err("server sent an unrequested encoding".into());
-                    }
+                    let encoding = read.read_i32().await?;
                     {
                         let shared = state.lock().unwrap();
                         if x + width > shared.frame.width as usize
@@ -196,25 +216,41 @@ async fn read_updates<R: AsyncRead + Unpin>(
                             return Err("rectangle exceeds framebuffer".into());
                         }
                     }
-                    let mut data = vec![0; width * height * 4];
-                    read.read_exact(&mut data).await?;
-                    let mut shared = state.lock().unwrap();
-                    let stride = shared.frame.width as usize;
-                    for row in 0..height {
-                        for col in 0..width {
-                            let offset = (row * width + col) * 4;
-                            shared.frame.pixels[(y + row) * stride + x + col] =
-                                u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
-                                    & 0x00ff_ffff;
+                    let pixels = match encoding {
+                        ENCODING_RAW => {
+                            let mut data = vec![0; width * height * PIXEL_BYTES];
+                            read.read_exact(&mut data).await?;
+                            decode_raw(&data, width, height)?
                         }
+                        ENCODING_HEXTILE => decode_hextile(&mut read, width, height).await?,
+                        ENCODING_ZRLE => {
+                            let length = read.read_u32().await? as usize;
+                            if length > width * height * PIXEL_BYTES + 64 * 1024 {
+                                return Err("ZRLE rectangle is unreasonably large".into());
+                            }
+                            let mut compressed = vec![0; length];
+                            read.read_exact(&mut compressed).await?;
+                            let data = zlib.inflate(&compressed, width * height * 4 + 4096)?;
+                            decode_zrle(&data, width, height)?
+                        }
+                        other => {
+                            return Err(format!("unexpected encoding {other}").into());
+                        }
+                    };
+                    {
+                        let mut shared = state.lock().unwrap();
+                        blit(&mut shared.frame, x, y, width, height, &pixels);
                     }
                 }
                 let request = {
                     let shared = state.lock().unwrap();
                     update_request(shared.frame.width, shared.frame.height, true)
                 };
-                // Cap empty-update loops and keep control input responsive.
-                tokio::time::sleep(Duration::from_millis(16)).await;
+                // An empty update means the desktop did not change: poll at roughly
+                // 60 Hz. Real frames are requested again immediately to cut latency.
+                if rectangles == 0 {
+                    tokio::time::sleep(Duration::from_millis(16)).await;
+                }
                 requests.send(request).await?;
             }
             2 => {} // Bell
@@ -226,6 +262,333 @@ async fn read_updates<R: AsyncRead + Unpin>(
             message => return Err(format!("unsupported RFB server message {message}").into()),
         }
     }
+}
+
+/// Copies a decoded rectangle into the framebuffer row by row.
+fn blit(frame: &mut Frame, x: usize, y: usize, width: usize, height: usize, pixels: &[u32]) {
+    let stride = frame.width as usize;
+    for row in 0..height {
+        let destination = (y + row) * stride + x;
+        let source = row * width;
+        frame.pixels[destination..destination + width]
+            .copy_from_slice(&pixels[source..source + width]);
+    }
+}
+
+fn fill_tile(
+    pixels: &mut [u32],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    width: usize,
+    height: usize,
+    pixel: u32,
+) {
+    for row in 0..height {
+        let start = (y0 + row) * stride + x0;
+        pixels[start..start + width].fill(pixel);
+    }
+}
+
+fn decode_raw(data: &[u8], width: usize, height: usize) -> Result<Vec<u32>> {
+    if data.len() < width * height * PIXEL_BYTES {
+        return Err("raw rectangle data ended early".into());
+    }
+    let mut pixels = vec![0; width * height];
+    for (pixel, bytes) in pixels.iter_mut().zip(data.chunks_exact(PIXEL_BYTES)) {
+        *pixel = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) & 0x00ff_ffff;
+    }
+    Ok(pixels)
+}
+
+/// Persistent zlib stream shared by every ZRLE rectangle of a session.
+struct ZlibStream {
+    state: Box<InflateState>,
+}
+
+impl ZlibStream {
+    fn new() -> Self {
+        Self {
+            state: InflateState::new_boxed(DataFormat::Zlib),
+        }
+    }
+
+    /// Inflates one rectangle. The server flushes at rectangle boundaries, so the
+    /// payload can be consumed completely and its output returned.
+    fn inflate(&mut self, input: &[u8], limit: usize) -> Result<Vec<u8>> {
+        let mut output = Vec::new();
+        let mut scratch = vec![0; 16 * 1024];
+        let mut offset = 0;
+        loop {
+            let result = inflate(
+                &mut self.state,
+                &input[offset..],
+                &mut scratch,
+                MZFlush::None,
+            );
+            offset += result.bytes_consumed;
+            output.extend_from_slice(&scratch[..result.bytes_written]);
+            if output.len() > limit {
+                return Err("ZRLE data exceeds the rectangle size".into());
+            }
+            match result.status {
+                Ok(MZStatus::StreamEnd) => {
+                    // Some servers end the stream per rectangle; start a new one.
+                    self.state.reset(DataFormat::Zlib);
+                    return Ok(output);
+                }
+                Ok(_) => {}
+                // More compressed data is needed; it arrives with the next rectangle.
+                Err(MZError::Buf) if offset == input.len() => return Ok(output),
+                Err(error) => return Err(format!("ZRLE zlib error: {error:?}").into()),
+            }
+            if result.bytes_consumed == 0 && result.bytes_written == 0 {
+                return Ok(output);
+            }
+            if offset == input.len() && result.bytes_written < scratch.len() {
+                return Ok(output);
+            }
+        }
+    }
+}
+
+/// Reads a sliced ZRLE payload that was already inflated.
+struct Cursor<'a> {
+    data: &'a [u8],
+    position: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, position: 0 }
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        let byte = *self
+            .data
+            .get(self.position)
+            .ok_or("ZRLE data ended early")?;
+        self.position += 1;
+        Ok(byte)
+    }
+
+    fn compressed_pixel(&mut self) -> Result<u32> {
+        let end = self.position + COMPRESSED_PIXEL_BYTES;
+        let bytes = self
+            .data
+            .get(self.position..end)
+            .ok_or("ZRLE data ended early")?;
+        self.position = end;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]))
+    }
+}
+
+fn decode_zrle(data: &[u8], width: usize, height: usize) -> Result<Vec<u32>> {
+    let mut pixels = vec![0; width * height];
+    let mut cursor = Cursor::new(data);
+    let mut y = 0;
+    while y < height {
+        let tile_height = (height - y).min(ZRLE_TILE);
+        let mut x = 0;
+        while x < width {
+            let tile_width = (width - x).min(ZRLE_TILE);
+            decode_zrle_tile(
+                &mut cursor,
+                &mut pixels,
+                width,
+                x,
+                y,
+                tile_width,
+                tile_height,
+            )?;
+            x += tile_width;
+        }
+        y += tile_height;
+    }
+    Ok(pixels)
+}
+
+fn decode_zrle_tile(
+    cursor: &mut Cursor<'_>,
+    pixels: &mut [u32],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    width: usize,
+    height: usize,
+) -> Result<()> {
+    let subencoding = cursor.u8()?;
+    let area = width * height;
+    match subencoding {
+        0 => {
+            for row in 0..height {
+                let start = (y0 + row) * stride + x0;
+                for pixel in &mut pixels[start..start + width] {
+                    *pixel = cursor.compressed_pixel()?;
+                }
+            }
+        }
+        1 => {
+            let pixel = cursor.compressed_pixel()?;
+            fill_tile(pixels, stride, x0, y0, width, height, pixel);
+        }
+        2..=16 => {
+            let size = usize::from(subencoding);
+            let mut palette = Vec::with_capacity(size);
+            for _ in 0..size {
+                palette.push(cursor.compressed_pixel()?);
+            }
+            // Up to two colours use one bit per pixel, up to four use two bits.
+            let bits = if size == 2 { 1 } else { 2 };
+            let mask = (1u8 << bits) - 1;
+            for row in 0..height {
+                let start = (y0 + row) * stride + x0;
+                let mut bits_left = 0;
+                let mut byte = 0;
+                for target in &mut pixels[start..start + width] {
+                    if bits_left == 0 {
+                        byte = cursor.u8()?;
+                        bits_left = 8;
+                    }
+                    bits_left -= bits;
+                    let index = usize::from((byte >> bits_left) & mask);
+                    *target = *palette
+                        .get(index)
+                        .ok_or("ZRLE palette index out of range")?;
+                }
+            }
+        }
+        128 => {
+            let mut index = 0;
+            while index < area {
+                let pixel = cursor.compressed_pixel()?;
+                let length = zrle_run_length(cursor)?;
+                if index + length > area {
+                    return Err("ZRLE run exceeds the tile".into());
+                }
+                for offset in index..index + length {
+                    let row = offset / width;
+                    let column = offset % width;
+                    pixels[(y0 + row) * stride + x0 + column] = pixel;
+                }
+                index += length;
+            }
+        }
+        130..=255 => {
+            let size = usize::from(subencoding - 128);
+            let mut palette = Vec::with_capacity(size);
+            for _ in 0..size {
+                palette.push(cursor.compressed_pixel()?);
+            }
+            let mut index = 0;
+            while index < area {
+                let entry = usize::from(cursor.u8()?);
+                let pixel = *palette
+                    .get(entry)
+                    .ok_or("ZRLE palette index out of range")?;
+                let length = zrle_run_length(cursor)?;
+                if index + length > area {
+                    return Err("ZRLE run exceeds the tile".into());
+                }
+                for offset in index..index + length {
+                    let row = offset / width;
+                    let column = offset % width;
+                    pixels[(y0 + row) * stride + x0 + column] = pixel;
+                }
+                index += length;
+            }
+        }
+        other => return Err(format!("invalid ZRLE subencoding {other}").into()),
+    }
+    Ok(())
+}
+
+/// Reads a run length: every 255 byte continues the run, the final byte adds to it.
+fn zrle_run_length(cursor: &mut Cursor<'_>) -> Result<usize> {
+    let mut length = 1;
+    loop {
+        let byte = cursor.u8()?;
+        length += usize::from(byte);
+        if byte != 255 {
+            return Ok(length);
+        }
+    }
+}
+
+async fn decode_hextile<R: AsyncRead + Unpin>(
+    read: &mut R,
+    width: usize,
+    height: usize,
+) -> Result<Vec<u32>> {
+    let mut pixels = vec![0; width * height];
+    // Background and foreground persist across tiles until they are redefined.
+    let mut background = 0;
+    let mut foreground = 0;
+    let mut y = 0;
+    while y < height {
+        let tile_height = (height - y).min(HEXTILE_TILE);
+        let mut x = 0;
+        while x < width {
+            let tile_width = (width - x).min(HEXTILE_TILE);
+            let subencoding = read.read_u8().await?;
+            if subencoding & 1 != 0 {
+                for row in 0..tile_height {
+                    let start = (y + row) * width + x;
+                    for pixel in &mut pixels[start..start + tile_width] {
+                        *pixel = read_pixel(read).await?;
+                    }
+                }
+            } else {
+                if subencoding & 2 != 0 {
+                    background = read_pixel(read).await?;
+                }
+                if subencoding & 4 != 0 {
+                    foreground = read_pixel(read).await?;
+                }
+                fill_tile(
+                    &mut pixels,
+                    width,
+                    x,
+                    y,
+                    tile_width,
+                    tile_height,
+                    background,
+                );
+                if subencoding & 8 != 0 {
+                    let count = read.read_u8().await?;
+                    let coloured = subencoding & 16 != 0;
+                    for _ in 0..count {
+                        let position = read.read_u8().await?;
+                        let size = read.read_u8().await?;
+                        let sub_x = usize::from(position >> 4);
+                        let sub_y = usize::from(position & 0x0f);
+                        let sub_width = usize::from(size >> 4) + 1;
+                        let sub_height = usize::from(size & 0x0f) + 1;
+                        if sub_x + sub_width > tile_width || sub_y + sub_height > tile_height {
+                            return Err("hextile subrectangle exceeds its tile".into());
+                        }
+                        let pixel = if coloured {
+                            read_pixel(read).await?
+                        } else {
+                            foreground
+                        };
+                        for row in sub_y..sub_y + sub_height {
+                            let start = (y + row) * width + x + sub_x;
+                            pixels[start..start + sub_width].fill(pixel);
+                        }
+                    }
+                }
+            }
+            x += tile_width;
+        }
+        y += tile_height;
+    }
+    Ok(pixels)
+}
+
+/// Reads a 32-bit pixel in the negotiated format and drops the unused byte.
+async fn read_pixel<R: AsyncRead + Unpin>(read: &mut R) -> Result<u32> {
+    Ok(read.read_u32_le().await? & 0x00ff_ffff)
 }
 
 async fn protocol(
@@ -535,6 +898,7 @@ fn display(state: State, send: mpsc::Sender<Vec<u8>>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use miniz_oxide::deflate::compress_to_vec_zlib;
 
     #[tokio::test]
     async fn negotiates_and_decodes_fragmented_frame() {
@@ -551,7 +915,7 @@ mod tests {
             server.write_all(&[0, 2, 0, 1]).await.unwrap();
             server.write_all(&[0; 16]).await.unwrap();
             server.write_all(&[0; 4]).await.unwrap();
-            let mut setup = [0; 38];
+            let mut setup = [0; 46];
             server.read_exact(&mut setup).await.unwrap();
             assert_eq!(
                 &setup[..20],
@@ -559,8 +923,11 @@ mod tests {
                     0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0
                 ]
             );
-            assert_eq!(&setup[20..28], &[2, 0, 0, 1, 0, 0, 0, 0]);
-            assert_eq!(&setup[28..], &update_request(2, 1, false));
+            assert_eq!(&setup[20..24], &[2, 0, 0, 3]);
+            assert_eq!(&setup[24..28], &16i32.to_be_bytes());
+            assert_eq!(&setup[28..32], &5i32.to_be_bytes());
+            assert_eq!(&setup[32..36], &0i32.to_be_bytes());
+            assert_eq!(&setup[36..], &update_request(2, 1, false));
             // Two pixels split into separate writes, independent of WebSocket boundaries.
             for byte in [
                 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0x33, 0x22, 0x11, 0, 0x66, 0x55,
@@ -578,6 +945,141 @@ mod tests {
         assert!(read_updates(client, state.clone(), send).await.is_err()); // peer closes
         assert_eq!(state.lock().unwrap().frame.pixels, [0x112233, 0x445566]);
         fake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn inflates_zrle_updates_from_the_server() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        // One solid 2x1 ZRLE tile.
+        let compressed = compress_to_vec_zlib(&[1, 0x56, 0x34, 0x12], 6);
+        let fake = tokio::spawn(async move {
+            server.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut version = [0; 12];
+            server.read_exact(&mut version).await.unwrap();
+            server.write_all(&[1, 1]).await.unwrap();
+            server.read_u8().await.unwrap();
+            server.write_all(&[0; 4]).await.unwrap();
+            server.read_u8().await.unwrap();
+            server.write_all(&[0, 2, 0, 1]).await.unwrap();
+            server.write_all(&[0; 16]).await.unwrap();
+            server.write_all(&[0; 4]).await.unwrap();
+            let mut setup = [0; 46];
+            server.read_exact(&mut setup).await.unwrap();
+            let mut update = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1];
+            update.extend(16i32.to_be_bytes());
+            update.extend((compressed.len() as u32).to_be_bytes());
+            update.extend(&compressed);
+            server.write_all(&update).await.unwrap();
+        });
+        let frame = handshake(&mut client).await.unwrap();
+        let state = Arc::new(Mutex::new(Shared {
+            session: RemoteSession::new("ws://localhost/vnc").unwrap(),
+            frame,
+        }));
+        let (send, _receive) = mpsc::channel(8);
+        assert!(read_updates(client, state.clone(), send).await.is_err()); // peer closes
+        assert_eq!(state.lock().unwrap().frame.pixels, [0x123456, 0x123456]);
+        fake.await.unwrap();
+    }
+
+    fn compressed_pixel(pixel: u32) -> [u8; 3] {
+        [pixel as u8, (pixel >> 8) as u8, (pixel >> 16) as u8]
+    }
+
+    #[test]
+    fn zrle_decodes_every_subencoding() {
+        // Raw 4x2 tile.
+        let mut raw = vec![0];
+        for pixel in 1..=8 {
+            raw.extend(compressed_pixel(pixel));
+        }
+        assert_eq!(decode_zrle(&raw, 4, 2).unwrap(), [1, 2, 3, 4, 5, 6, 7, 8]);
+
+        // Solid 3x2 tile.
+        let mut solid = vec![1];
+        solid.extend(compressed_pixel(0x123456));
+        assert_eq!(decode_zrle(&solid, 3, 2).unwrap(), vec![0x123456; 6]);
+
+        // Packed palette with three colours, two bits per pixel, rows byte aligned.
+        let mut packed = vec![3];
+        for pixel in [0xaa, 0xbb, 0xcc] {
+            packed.extend(compressed_pixel(pixel));
+        }
+        packed.extend([0b00_01_10_00, 0b01_10_00_00]);
+        assert_eq!(
+            decode_zrle(&packed, 3, 2).unwrap(),
+            [0xaa, 0xbb, 0xcc, 0xbb, 0xcc, 0xaa]
+        );
+
+        // Plain RLE: three pixels of one colour, then one of another.
+        let mut plain = vec![128];
+        plain.extend(compressed_pixel(0x11));
+        plain.push(2);
+        plain.extend(compressed_pixel(0x22));
+        plain.push(0);
+        assert_eq!(decode_zrle(&plain, 2, 2).unwrap(), [0x11, 0x11, 0x11, 0x22]);
+
+        // Palette RLE: two runs of two pixels.
+        let mut paletted = vec![130];
+        paletted.extend(compressed_pixel(0x33));
+        paletted.extend(compressed_pixel(0x44));
+        paletted.extend([0, 1, 1, 1]);
+        assert_eq!(
+            decode_zrle(&paletted, 2, 2).unwrap(),
+            [0x33, 0x33, 0x44, 0x44]
+        );
+
+        // A run length continues while the encoded byte is 255.
+        let run = [255, 255, 4];
+        let mut cursor = Cursor::new(&run);
+        assert_eq!(zrle_run_length(&mut cursor).unwrap(), 1 + 255 + 255 + 4);
+
+        // Truncated data must be rejected rather than panic.
+        assert!(decode_zrle(&[0], 1, 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn hextile_decodes_raw_and_constructed_tiles() {
+        // One raw 16x16 tile.
+        let mut raw = vec![1u8];
+        for pixel in 0..256u32 {
+            raw.extend(pixel.to_le_bytes());
+        }
+        let mut data: &[u8] = &raw;
+        let pixels = decode_hextile(&mut data, 16, 16).await.unwrap();
+        assert_eq!(pixels, (0..256).collect::<Vec<u32>>());
+
+        // Background plus a single coloured subrectangle covering the whole tile.
+        let mut constructed = vec![2 | 4 | 8 | 16];
+        constructed.extend(0x000001u32.to_le_bytes());
+        constructed.extend(0x000002u32.to_le_bytes());
+        constructed.push(1); // one subrectangle
+        constructed.push(0); // at 0,0
+        constructed.push(0xff); // 16x16
+        constructed.extend(0x000003u32.to_le_bytes());
+        let mut data: &[u8] = &constructed;
+        let pixels = decode_hextile(&mut data, 16, 16).await.unwrap();
+        assert_eq!(pixels, vec![3; 256]);
+
+        // Background only: the tile is filled without subrectangles.
+        let mut filled = vec![2];
+        filled.extend(0x000004u32.to_le_bytes());
+        let mut data: &[u8] = &filled;
+        let pixels = decode_hextile(&mut data, 16, 16).await.unwrap();
+        assert_eq!(pixels, vec![4; 256]);
+    }
+
+    #[test]
+    fn zrle_zlib_stream_continues_across_rectangles() {
+        let mut stream = ZlibStream::new();
+        let payload: Vec<u8> = (0..4096u32)
+            .flat_map(|value| [(value & 0xff) as u8, 0, 0])
+            .collect();
+        let compressed = compress_to_vec_zlib(&payload, 6);
+        let (first, second) = compressed.split_at(compressed.len() / 2);
+        let mut decoded = stream.inflate(first, 1 << 20).unwrap();
+        decoded.extend(stream.inflate(second, 1 << 20).unwrap());
+        assert_eq!(decoded, payload);
     }
 
     #[test]

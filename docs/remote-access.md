@@ -286,7 +286,7 @@ kubectl -n velink get endpointslices -l kubernetes.io/service-name=velink-remote
 | 接続拒否・タイムアウト | Ready 状態と EndpointSlice、URL のポート、VPN・ファイアウォールを確認する。port-forward で経路を切り分ける |
 | HTTP 404 / ハンドシェイク失敗 | URL を `ws://接続先:ポート/vnc` または `wss://ホスト/vnc` にする。`http://` は非対応。`wss://` は Keycloak ログイン（Device Flow）が必要 |
 | HTTP 409 | 既存のクライアントを閉じてから再接続する |
-| 画面表示が遅い | Raw 形式の転送のため帯域を消費する。解像度を下げて Pod を再作成する |
+| 画面表示が遅い | 既定で ZRLE を受信する。それでも追いつかない場合は帯域・遅延と解像度を確認し、`VELINK_WIDTH` / `VELINK_HEIGHT` を下げて Pod を再作成する |
 | ローカルウィンドウが開かない | Linux の `DISPLAY`、X11/XWayland、X11 ライブラリを確認する |
 
 IME、クリップボード同期、音声、動的な解像度変更は未対応です。

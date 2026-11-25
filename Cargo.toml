@@ -32,3 +32,4 @@ tar = "0.4"
 tokio = { version = "=1.43.0", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
 tokio-tungstenite = "=0.26.2"
 futures-util = { version = "=0.3.31", features = ["sink"] }
+miniz_oxide = "=0.8.9"

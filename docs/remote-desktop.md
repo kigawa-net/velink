@@ -2,8 +2,9 @@
 
 Kubernetes 1.25+、Rust 1.85+ を対象にした単一セッションの開発用リモートデスクトップ。
 Pod 内で Xvfb → XFCE → TigerVNC scraping server を起動し、RFB 3.8 を
-WebSocket のバイナリメッセージで転送する。クライアントは Raw エンコーディングの
-32-bit RGB を専用ウィンドウに表示し、キー・ポインター・スクロールを送信する。
+WebSocket のバイナリメッセージで転送する。クライアントは ZRLE・Hextile・Raw のうち
+サーバーが選んだエンコーディングで画面を受信し、32-bit RGB を専用ウィンドウに
+表示する。キー・ポインター・スクロールを送信する。
 既存の `firefox <url>` / `chromium <url>` コマンドは従来どおり利用できる。
 
 ## ビルドと配置
@@ -59,7 +60,9 @@ Kubernetes が Pod のコンテナを再起動する。SIGTERM / Ctrl+C で所�
 - TigerVNC は `127.0.0.1` のみで待受。WebSocket 接続は一度に 1 つ。
 - 解像度は起動時固定。複数セッション、画面サイズ自動変更は未対応。
 - キーボードは US 配列。IME/preedit、クリップボード同期、音声転送は未対応。
-- 画面は非圧縮 Raw 形式。高解像度・遠距離接続の帯域最適化は今後の範囲。
+- 画面は ZRLE・Hextile・Raw に対応し、TigerVNC は通常 ZRLE を選ぶ。ZRLE は
+  zlib 圧縮のため、Raw のみだった頃より帯域と遅延が大きく減る。それでも
+  足りない場合は解像度を下げる。動的な解像度変更は未対応。
 - Pod 再作成時にデスクトップ状態は失われる。
 
 プロトコル仕様: [RFB 3.8 (RFC 6143)](https://www.rfc-editor.org/rfc/rfc6143.html)、
