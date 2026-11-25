@@ -4,6 +4,7 @@ members = [
     "crates/velink-core",
     "crates/wayland-compositor",
     "apps/desktop",
+    "apps/shell",
     "crates/velink-remote",
 ]
 

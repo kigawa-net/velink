@@ -16,6 +16,7 @@ macro_rules! id_type {
     };
 }
 
+id_type!(WorkspaceId);
 id_type!(TabId);
 id_type!(ContentId);
 id_type!(LaunchRequestId);
@@ -58,6 +59,19 @@ pub enum ContentTarget {
         window_id: Option<ManagedWindowId>,
         surface_id: Option<SurfaceId>,
     },
+    /// A page rendered by the shell itself. The Velink web engine is not wired
+    /// up yet, so these tabs currently show the internal start page or a
+    /// placeholder for the requested URL.
+    InternalPage { url: String },
+}
+
+impl ContentTarget {
+    pub fn url(&self) -> Option<&str> {
+        match self {
+            Self::InternalPage { url } => Some(url),
+            Self::ExternalBrowser { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -106,6 +120,78 @@ impl LayoutNode {
             Self::Split { first, second, .. } => first.contains(target) || second.contains(target),
         }
     }
+
+    /// Replace the leaf holding `target` with a split of `target` and `new_tab`.
+    pub fn split_leaf(
+        &mut self,
+        target: TabId,
+        new_tab: TabId,
+        axis: SplitAxis,
+        ratio: f32,
+    ) -> Result<(), ModelError> {
+        if !ratio.is_finite() || !(0.1..=0.9).contains(&ratio) {
+            return Err(ModelError::InvalidSplitRatio);
+        }
+        match self {
+            Self::Leaf { tab_id } if *tab_id == target => {
+                let first = *tab_id;
+                *self = Self::Split {
+                    axis,
+                    ratio,
+                    first: Box::new(Self::Leaf { tab_id: first }),
+                    second: Box::new(Self::Leaf { tab_id: new_tab }),
+                };
+                Ok(())
+            }
+            Self::Leaf { .. } => Err(ModelError::UnknownTab),
+            Self::Split { first, second, .. } => {
+                if first.contains(target) {
+                    first.split_leaf(target, new_tab, axis, ratio)
+                } else if second.contains(target) {
+                    second.split_leaf(target, new_tab, axis, ratio)
+                } else {
+                    Err(ModelError::UnknownTab)
+                }
+            }
+        }
+    }
+
+    /// Show `new_tab` in the pane currently showing `old`.
+    pub fn replace_leaf(&mut self, old: TabId, new_tab: TabId) -> Result<(), ModelError> {
+        match self {
+            Self::Leaf { tab_id } if *tab_id == old => {
+                *tab_id = new_tab;
+                Ok(())
+            }
+            Self::Leaf { .. } => Err(ModelError::UnknownTab),
+            Self::Split { first, second, .. } => {
+                if first.contains(old) {
+                    first.replace_leaf(old, new_tab)
+                } else if second.contains(old) {
+                    second.replace_leaf(old, new_tab)
+                } else {
+                    Err(ModelError::UnknownTab)
+                }
+            }
+        }
+    }
+
+    /// Tab IDs in display order (left to right, top to bottom).
+    pub fn leaves(&self) -> Vec<TabId> {
+        let mut ids = Vec::new();
+        self.collect_leaves(&mut ids);
+        ids
+    }
+
+    fn collect_leaves(&self, ids: &mut Vec<TabId>) {
+        match self {
+            Self::Leaf { tab_id } => ids.push(*tab_id),
+            Self::Split { first, second, .. } => {
+                first.collect_leaves(ids);
+                second.collect_leaves(ids);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -116,6 +202,10 @@ pub enum ModelError {
     DuplicateTab,
     UnknownTab,
     LayoutReferencesUnknownTab,
+    UnknownWorkspace,
+    EmptyWorkspaceName,
+    LastWorkspace,
+    WorkspaceIdExhausted,
 }
 
 #[derive(Debug)]
@@ -230,7 +320,7 @@ fn executable_on_path(name: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BrowserState {
     tabs: BTreeMap<TabId, Tab>,
     layout: Option<LayoutNode>,
@@ -239,6 +329,29 @@ pub struct BrowserState {
 impl BrowserState {
     pub fn tabs(&self) -> impl Iterator<Item = &Tab> {
         self.tabs.values()
+    }
+
+    pub fn tab(&self, id: TabId) -> Option<&Tab> {
+        self.tabs.get(&id)
+    }
+
+    pub fn tab_mut(&mut self, id: TabId) -> Option<&mut Tab> {
+        self.tabs.get_mut(&id)
+    }
+
+    pub fn tabs_in_order(&self) -> Vec<&Tab> {
+        self.tabs.values().collect()
+    }
+
+    pub fn visible_tabs(&self) -> Vec<&Tab> {
+        match &self.layout {
+            Some(layout) => layout
+                .leaves()
+                .into_iter()
+                .filter_map(|id| self.tabs.get(&id))
+                .collect(),
+            None => Vec::new(),
+        }
     }
 
     pub fn layout(&self) -> Option<&LayoutNode> {
@@ -266,6 +379,35 @@ impl BrowserState {
         }
         self.layout = Some(layout);
         Ok(())
+    }
+
+    /// Display `new_tab` next to `target` (both must already be registered).
+    pub fn split_tab(
+        &mut self,
+        target: TabId,
+        new_tab: TabId,
+        axis: SplitAxis,
+        ratio: f32,
+    ) -> Result<(), ModelError> {
+        if !self.tabs.contains_key(&target) || !self.tabs.contains_key(&new_tab) {
+            return Err(ModelError::UnknownTab);
+        }
+        match self.layout.as_mut() {
+            Some(layout) => layout.split_leaf(target, new_tab, axis, ratio),
+            None => Err(ModelError::UnknownTab),
+        }
+    }
+
+    /// Show an existing background tab in the pane currently showing `current`.
+    pub fn show_tab(&mut self, current: TabId, target: TabId) -> Result<(), ModelError> {
+        if !self.tabs.contains_key(&target) {
+            return Err(ModelError::UnknownTab);
+        }
+        let layout = self.layout.as_mut().ok_or(ModelError::UnknownTab)?;
+        if layout.contains(target) {
+            return Ok(());
+        }
+        layout.replace_leaf(current, target)
     }
 
     pub fn close_tab(&mut self, id: TabId) -> Result<Tab, ModelError> {
@@ -313,5 +455,236 @@ fn prune_layout(node: LayoutNode, removed: TabId) -> Option<LayoutNode> {
                 (None, None) => None,
             }
         }
+    }
+}
+
+/// A logical work area: its own tabs, split layout and (in later phases)
+/// runtime and browser policies.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Workspace {
+    pub id: WorkspaceId,
+    pub name: String,
+    pub browser: BrowserState,
+}
+
+impl Workspace {
+    pub fn new(id: WorkspaceId, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            browser: BrowserState::default(),
+        }
+    }
+}
+
+/// Ordered collection of workspaces with a single active workspace.
+#[derive(Default)]
+pub struct WorkspaceSet {
+    workspaces: BTreeMap<WorkspaceId, Workspace>,
+    order: Vec<WorkspaceId>,
+    active: Option<WorkspaceId>,
+    next_id: u64,
+}
+
+impl WorkspaceSet {
+    pub fn with_default() -> Self {
+        let mut set = Self::default();
+        set.create("Workspace 1")
+            .expect("default workspace name is valid");
+        set
+    }
+
+    pub fn create(&mut self, name: impl AsRef<str>) -> Result<WorkspaceId, ModelError> {
+        let name = name.as_ref().trim();
+        if name.is_empty() {
+            return Err(ModelError::EmptyWorkspaceName);
+        }
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or(ModelError::WorkspaceIdExhausted)?;
+        let id = WorkspaceId(self.next_id);
+        self.workspaces
+            .insert(id, Workspace::new(id, name.to_owned()));
+        self.order.push(id);
+        self.active.get_or_insert(id);
+        Ok(id)
+    }
+
+    pub fn remove(&mut self, id: WorkspaceId) -> Result<Workspace, ModelError> {
+        if self.workspaces.len() <= 1 {
+            return Err(ModelError::LastWorkspace);
+        }
+        let index = self
+            .order
+            .iter()
+            .position(|candidate| *candidate == id)
+            .ok_or(ModelError::UnknownWorkspace)?;
+        let workspace = self
+            .workspaces
+            .remove(&id)
+            .ok_or(ModelError::UnknownWorkspace)?;
+        self.order.remove(index);
+        if self.active == Some(id) {
+            let next_index = index.min(self.order.len() - 1);
+            self.active = self.order.get(next_index).copied();
+        }
+        Ok(workspace)
+    }
+
+    pub fn switch(&mut self, id: WorkspaceId) -> Result<(), ModelError> {
+        if !self.workspaces.contains_key(&id) {
+            return Err(ModelError::UnknownWorkspace);
+        }
+        self.active = Some(id);
+        Ok(())
+    }
+
+    pub fn active_id(&self) -> Option<WorkspaceId> {
+        self.active
+    }
+
+    pub fn active(&self) -> Option<&Workspace> {
+        self.active.and_then(|id| self.workspaces.get(&id))
+    }
+
+    pub fn active_mut(&mut self) -> Option<&mut Workspace> {
+        self.active.and_then(|id| self.workspaces.get_mut(&id))
+    }
+
+    pub fn get(&self, id: WorkspaceId) -> Option<&Workspace> {
+        self.workspaces.get(&id)
+    }
+
+    pub fn get_mut(&mut self, id: WorkspaceId) -> Option<&mut Workspace> {
+        self.workspaces.get_mut(&id)
+    }
+
+    pub fn rename(&mut self, id: WorkspaceId, name: impl AsRef<str>) -> Result<(), ModelError> {
+        let name = name.as_ref().trim();
+        if name.is_empty() {
+            return Err(ModelError::EmptyWorkspaceName);
+        }
+        let workspace = self
+            .workspaces
+            .get_mut(&id)
+            .ok_or(ModelError::UnknownWorkspace)?;
+        workspace.name = name.to_owned();
+        Ok(())
+    }
+
+    /// Workspaces in creation order.
+    pub fn iter(&self) -> impl Iterator<Item = &Workspace> {
+        self.order.iter().filter_map(|id| self.workspaces.get(id))
+    }
+
+    pub fn len(&self) -> usize {
+        self.workspaces.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.workspaces.is_empty()
+    }
+
+    /// Switch to the workspace after `current` in creation order.
+    pub fn next_workspace(&mut self) -> Option<WorkspaceId> {
+        self.cycle(1)
+    }
+
+    pub fn previous_workspace(&mut self) -> Option<WorkspaceId> {
+        self.cycle(-1)
+    }
+
+    fn cycle(&mut self, step: isize) -> Option<WorkspaceId> {
+        let current = self.active?;
+        let index = self.order.iter().position(|id| *id == current)?;
+        let len = self.order.len() as isize;
+        let next = (index as isize + step).rem_euclid(len) as usize;
+        let id = *self.order.get(next)?;
+        self.active = Some(id);
+        Some(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn internal_tab(id: u64, url: &str) -> Tab {
+        Tab {
+            id: TabId(id),
+            content_id: ContentId(id),
+            title: url.to_owned(),
+            target: ContentTarget::InternalPage {
+                url: url.to_owned(),
+            },
+        }
+    }
+
+    #[test]
+    fn split_leaf_replaces_only_the_target() {
+        let mut layout = LayoutNode::Leaf { tab_id: TabId(1) };
+        layout
+            .split_leaf(TabId(1), TabId(2), SplitAxis::Horizontal, 0.5)
+            .unwrap();
+        assert_eq!(layout.leaves(), vec![TabId(1), TabId(2)]);
+        assert!(layout.contains(TabId(2)));
+    }
+
+    #[test]
+    fn split_leaf_rejects_unknown_target() {
+        let mut layout = LayoutNode::Leaf { tab_id: TabId(1) };
+        assert_eq!(
+            layout.split_leaf(TabId(9), TabId(2), SplitAxis::Vertical, 0.5),
+            Err(ModelError::UnknownTab)
+        );
+    }
+
+    #[test]
+    fn closing_a_tab_prunes_its_pane() {
+        let mut state = BrowserState::default();
+        state.add_tab(internal_tab(1, "https://a.example")).unwrap();
+        state.add_tab(internal_tab(2, "https://b.example")).unwrap();
+        state
+            .split_tab(TabId(1), TabId(2), SplitAxis::Horizontal, 0.5)
+            .unwrap();
+        state.close_tab(TabId(2)).unwrap();
+        assert_eq!(state.layout(), Some(&LayoutNode::Leaf { tab_id: TabId(1) }));
+    }
+
+    #[test]
+    fn workspaces_keep_one_active_workspace() {
+        let mut set = WorkspaceSet::with_default();
+        let first = set.active_id().unwrap();
+        let second = set.create("Development").unwrap();
+        set.switch(second).unwrap();
+        assert_eq!(set.active_id(), Some(second));
+        assert!(set.remove(second).is_ok());
+        assert_eq!(set.active_id(), Some(first));
+        assert_eq!(set.remove(first), Err(ModelError::LastWorkspace));
+    }
+
+    #[test]
+    fn workspace_names_must_not_be_blank() {
+        let mut set = WorkspaceSet::default();
+        assert_eq!(set.create("  "), Err(ModelError::EmptyWorkspaceName));
+        let id = set.create("Work").unwrap();
+        assert_eq!(set.rename(id, ""), Err(ModelError::EmptyWorkspaceName));
+    }
+
+    #[test]
+    fn split_and_background_tabs_keep_their_order() {
+        let mut state = BrowserState::default();
+        state.add_tab(internal_tab(1, "https://a.example")).unwrap();
+        state.add_tab(internal_tab(2, "https://b.example")).unwrap();
+        state.add_tab(internal_tab(3, "https://c.example")).unwrap();
+        state.show_tab(TabId(1), TabId(2)).unwrap();
+        state
+            .split_tab(TabId(2), TabId(3), SplitAxis::Vertical, 0.5)
+            .unwrap();
+        let visible: Vec<_> = state.visible_tabs().iter().map(|tab| tab.id).collect();
+        assert_eq!(visible, vec![TabId(2), TabId(3)]);
+        let all: Vec<_> = state.tabs_in_order().iter().map(|tab| tab.id).collect();
+        assert_eq!(all, vec![TabId(1), TabId(2), TabId(3)]);
     }
 }

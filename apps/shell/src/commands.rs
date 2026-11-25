@@ -1,0 +1,211 @@
+//! Command palette entries and filtering.
+//!
+//! Items are rebuilt every frame from the current workspaces and tabs, so the
+//! palette never holds stale IDs.
+
+use velink_core::{SplitAxis, TabId, WorkspaceId};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    NewTab,
+    CloseFocusedTab,
+    CloseTab(TabId),
+    ActivateTab(TabId),
+    NextTab,
+    PreviousTab,
+    FocusUrl,
+    Navigate(String),
+    Split(SplitAxis),
+    NewWorkspace,
+    SwitchWorkspace(WorkspaceId),
+    CloseWorkspace(WorkspaceId),
+    NextWorkspace,
+    PreviousWorkspace,
+    ToggleSecurity,
+    Quit,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaletteItem {
+    pub label: String,
+    pub detail: String,
+    pub action: Action,
+}
+
+impl PaletteItem {
+    fn new(label: impl Into<String>, detail: impl Into<String>, action: Action) -> Self {
+        Self {
+            label: label.into(),
+            detail: detail.into(),
+            action,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PaletteMode {
+    Command,
+    Url,
+}
+
+#[derive(Clone, Debug)]
+pub struct Palette {
+    pub mode: PaletteMode,
+    pub query: String,
+    pub selected: usize,
+    pub focus_pending: bool,
+}
+
+impl Palette {
+    pub fn command() -> Self {
+        Self {
+            mode: PaletteMode::Command,
+            query: String::new(),
+            selected: 0,
+            focus_pending: true,
+        }
+    }
+
+    pub fn url(prefill: String) -> Self {
+        Self {
+            mode: PaletteMode::Url,
+            query: prefill,
+            selected: 0,
+            focus_pending: true,
+        }
+    }
+}
+
+/// Static commands. Workspace and tab entries are appended by the shell.
+pub fn static_items() -> Vec<PaletteItem> {
+    vec![
+        PaletteItem::new("New Tab", "Ctrl+T", Action::NewTab),
+        PaletteItem::new("Close Tab", "Ctrl+W", Action::CloseFocusedTab),
+        PaletteItem::new("Open URL", "Ctrl+L", Action::FocusUrl),
+        PaletteItem::new("Next Tab", "Ctrl+Tab", Action::NextTab),
+        PaletteItem::new("Previous Tab", "Ctrl+Shift+Tab", Action::PreviousTab),
+        PaletteItem::new(
+            "Split Right",
+            "Ctrl+D",
+            Action::Split(SplitAxis::Horizontal),
+        ),
+        PaletteItem::new(
+            "Split Down",
+            "Ctrl+Shift+D",
+            Action::Split(SplitAxis::Vertical),
+        ),
+        PaletteItem::new("New Workspace", "Ctrl+Shift+N", Action::NewWorkspace),
+        PaletteItem::new("Next Workspace", "", Action::NextWorkspace),
+        PaletteItem::new("Previous Workspace", "", Action::PreviousWorkspace),
+        PaletteItem::new("Security Details", "Ctrl+Shift+S", Action::ToggleSecurity),
+        PaletteItem::new("Quit Velink", "Ctrl+Q", Action::Quit),
+    ]
+}
+
+/// Case-insensitive subsequence/word-aware filtering, best matches first.
+pub fn filter_items<'a>(items: &'a [PaletteItem], query: &str) -> Vec<&'a PaletteItem> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return items.iter().collect();
+    }
+    let mut scored: Vec<(u32, usize, &PaletteItem)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let score = score(&item.label, &query)
+                .or_else(|| score(&item.detail, &query).map(|s| s + 3))?;
+            Some((score, index, item))
+        })
+        .collect();
+    scored.sort_by_key(|(score, index, _)| (*score, *index));
+    scored.into_iter().map(|(_, _, item)| item).collect()
+}
+
+fn score(haystack: &str, query: &str) -> Option<u32> {
+    let haystack = haystack.to_lowercase();
+    if haystack.starts_with(query) {
+        return Some(0);
+    }
+    if haystack
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| !word.is_empty() && word.starts_with(query))
+    {
+        return Some(1);
+    }
+    if haystack.contains(query) {
+        return Some(2);
+    }
+    // Subsequence match for abbreviated queries such as "nt" -> "New Tab".
+    let mut chars = haystack.chars();
+    for wanted in query.chars() {
+        if !chars.any(|candidate| candidate == wanted) {
+            return None;
+        }
+    }
+    Some(4)
+}
+
+/// Tab and workspace entries for the current shell state.
+pub fn dynamic_items(
+    workspaces: impl Iterator<Item = (WorkspaceId, String, bool)>,
+    tabs: impl Iterator<Item = (TabId, String, bool)>,
+) -> Vec<PaletteItem> {
+    let mut items = Vec::new();
+    for (id, name, active) in workspaces {
+        items.push(PaletteItem::new(
+            format!("Workspace: {name}"),
+            if active { "current" } else { "switch" },
+            Action::SwitchWorkspace(id),
+        ));
+    }
+    for (id, title, active) in tabs {
+        items.push(PaletteItem::new(
+            format!("Tab: {title}"),
+            if active { "current" } else { "activate" },
+            Action::ActivateTab(id),
+        ));
+    }
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn items() -> Vec<PaletteItem> {
+        vec![
+            PaletteItem::new("New Tab", "Ctrl+T", Action::NewTab),
+            PaletteItem::new("New Workspace", "Ctrl+Shift+N", Action::NewWorkspace),
+            PaletteItem::new("Split Right", "Ctrl+D", Action::NewTab),
+        ]
+    }
+
+    #[test]
+    fn empty_query_preserves_order() {
+        let items = items();
+        assert_eq!(filter_items(&items, "").len(), 3);
+    }
+
+    #[test]
+    fn prefix_matches_rank_before_substring() {
+        let items = items();
+        let found = filter_items(&items, "new");
+        assert_eq!(found[0].label, "New Tab");
+        assert_eq!(found[1].label, "New Workspace");
+    }
+
+    #[test]
+    fn word_and_subsequence_matches_work() {
+        let items = items();
+        let found = filter_items(&items, "workspace");
+        assert_eq!(found[0].label, "New Workspace");
+        let found = filter_items(&items, "sr");
+        assert_eq!(found[0].label, "Split Right");
+    }
+
+    #[test]
+    fn unmatched_queries_return_nothing() {
+        let items = items();
+        assert!(filter_items(&items, "zzz").is_empty());
+    }
+}

@@ -1,0 +1,161 @@
+//! Address-bar input handling.
+//!
+//! The shell has no permanent toolbar, so every navigation starts from the
+//! command palette's URL mode. This module keeps the URL rules independent of
+//! the UI so they can be tested without a window.
+
+pub const START_URL: &str = "velink://start";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NavError {
+    Empty,
+    Whitespace,
+    UnsupportedScheme,
+    MissingHost,
+}
+
+impl std::fmt::Display for NavError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::Empty => "URL is empty",
+            Self::Whitespace => "URL must not contain spaces",
+            Self::UnsupportedScheme => "only http, https and velink://start are supported",
+            Self::MissingHost => "URL has no host",
+        };
+        f.write_str(message)
+    }
+}
+
+/// Normalize user input into an absolute URL.
+///
+/// Scheme-less input is treated as HTTPS. The internal `velink:` scheme is
+/// restricted to the start page so a page cannot impersonate shell UI.
+pub fn normalize(input: &str) -> Result<String, NavError> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err(NavError::Empty);
+    }
+    if input.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(NavError::Whitespace);
+    }
+    if input.starts_with("velink:") {
+        return if input == START_URL {
+            Ok(START_URL.to_owned())
+        } else {
+            Err(NavError::UnsupportedScheme)
+        };
+    }
+
+    let candidate = if input.contains("://") {
+        input.to_owned()
+    } else {
+        format!("https://{input}")
+    };
+    let scheme_end = candidate
+        .find("://")
+        .expect("candidate always contains a scheme separator");
+    let scheme = candidate[..scheme_end].to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(NavError::UnsupportedScheme);
+    }
+    let rest = &candidate[scheme_end + 3..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() {
+        return Err(NavError::MissingHost);
+    }
+    Ok(candidate)
+}
+
+/// Host part of an absolute URL, without userinfo or port.
+pub fn host_of(url: &str) -> Option<&str> {
+    let scheme_end = url.find("://")?;
+    let rest = &url[scheme_end + 3..];
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        return Some(&authority[..=end]);
+    }
+    Some(authority.split(':').next().unwrap_or(authority))
+}
+
+/// Title shown in the tab strip and window title.
+pub fn title_for(url: &str) -> String {
+    if url == START_URL {
+        return "New Tab".to_owned();
+    }
+    host_of(url)
+        .map(str::to_owned)
+        .unwrap_or_else(|| url.to_owned())
+}
+
+/// Short, honest security label for the native security overlay.
+pub fn security_label(url: &str) -> (&'static str, String) {
+    if url == START_URL {
+        return ("VELINK", "Internal start page".to_owned());
+    }
+    match url.split("://").next() {
+        Some("https") => ("TLS UNVERIFIED", host_of(url).unwrap_or(url).to_owned()),
+        Some("http") => ("NOT SECURE", host_of(url).unwrap_or(url).to_owned()),
+        _ => ("UNKNOWN", url.to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adds_https_to_bare_hosts() {
+        assert_eq!(
+            normalize("example.com/path").unwrap(),
+            "https://example.com/path"
+        );
+    }
+
+    #[test]
+    fn keeps_explicit_schemes() {
+        assert_eq!(
+            normalize("http://localhost:8080").unwrap(),
+            "http://localhost:8080"
+        );
+    }
+
+    #[test]
+    fn accepts_only_the_internal_start_page() {
+        assert_eq!(normalize(START_URL).unwrap(), START_URL);
+        assert_eq!(
+            normalize("velink://settings"),
+            Err(NavError::UnsupportedScheme)
+        );
+    }
+
+    #[test]
+    fn rejects_empty_and_non_web_input() {
+        assert_eq!(normalize("   "), Err(NavError::Empty));
+        assert_eq!(normalize("two words"), Err(NavError::Whitespace));
+        assert_eq!(
+            normalize("file:///etc/passwd"),
+            Err(NavError::UnsupportedScheme)
+        );
+        assert_eq!(normalize("https://"), Err(NavError::MissingHost));
+    }
+
+    #[test]
+    fn extracts_hosts_for_titles() {
+        assert_eq!(
+            host_of("https://user@example.com:8443/a"),
+            Some("example.com")
+        );
+        assert_eq!(host_of("https://[::1]:8443/"), Some("[::1]"));
+        assert_eq!(title_for("https://example.com/a"), "example.com");
+        assert_eq!(title_for(START_URL), "New Tab");
+    }
+
+    #[test]
+    fn security_labels_reflect_the_scheme() {
+        assert_eq!(security_label("https://example.com").0, "TLS UNVERIFIED");
+        assert_eq!(security_label("http://example.com").0, "NOT SECURE");
+        assert_eq!(security_label(START_URL).0, "VELINK");
+    }
+}
