@@ -81,6 +81,7 @@ pub struct Shell {
     textures: HashMap<TabId, TextureEntry>,
     closed_tabs: HashSet<TabId>,
     last_resize: HashMap<TabId, (u32, u32)>,
+    window_tabs: HashMap<u64, TabId>,
     input_focus: Option<u64>,
     sent_modifiers: [bool; 4],
     pointer_inside: bool,
@@ -106,6 +107,7 @@ impl Shell {
             textures: HashMap::new(),
             closed_tabs: HashSet::new(),
             last_resize: HashMap::new(),
+            window_tabs: HashMap::new(),
             input_focus: None,
             sent_modifiers: [false; 4],
             pointer_inside: false,
@@ -161,20 +163,26 @@ impl Shell {
         id
     }
 
-    fn add_external_tab(&mut self, kind: BrowserKind, launch: u64, url: String) -> TabId {
+    fn add_external_tab(
+        &mut self,
+        launch: u64,
+        window: Option<u64>,
+        url: String,
+        title: String,
+    ) -> TabId {
         self.next_tab_id += 1;
         self.next_content_id += 1;
         let id = TabId(self.next_tab_id);
         let tab = Tab {
             id,
             content_id: ContentId(self.next_content_id),
-            title: format!("{}: starting", browser_name(kind)),
+            title,
             target: ContentTarget::ExternalBrowser {
                 launch_request_id: LaunchRequestId(launch),
                 runtime_instance_id: RuntimeInstanceId(1),
                 session_id: None,
-                window_id: None,
-                surface_id: None,
+                window_id: window.map(ManagedWindowId),
+                surface_id: window.map(SurfaceId),
                 url,
             },
         };
@@ -219,7 +227,12 @@ impl Shell {
                 return;
             }
         };
-        let tab = self.add_external_tab(kind, launch, url);
+        let tab = self.add_external_tab(
+            launch,
+            None,
+            url,
+            format!("{}: starting", browser_name(kind)),
+        );
         self.activate_tab(tab);
         self.toast(format!("Starting {}...", browser_name(kind)));
         self.chrome_hold_until = self.now + 1.5;
@@ -253,6 +266,7 @@ impl Shell {
         self.textures.remove(&id);
         self.last_resize.remove(&id);
         self.closed_tabs.remove(&id);
+        self.window_tabs.retain(|_, tab| *tab != id);
 
         let was_focused = self.focused == Some(id);
         let empty = {
@@ -370,6 +384,7 @@ impl Shell {
                     self.textures.remove(&tab);
                     self.last_resize.remove(&tab);
                     self.closed_tabs.remove(&tab);
+                    self.window_tabs.retain(|_, bound| *bound != tab);
                 }
                 if was_active {
                     self.focused = self
@@ -594,6 +609,7 @@ impl Shell {
             .collect();
 
         let mut bound: Vec<(TabId, u64)> = Vec::new();
+        let mut associations: Vec<(u64, TabId)> = Vec::new();
         let mut failure: Option<String> = None;
         for (tab_id, launch, window_id) in tabs {
             let window = match window_id {
@@ -625,6 +641,7 @@ impl Shell {
                         if window_id.is_none() {
                             *window_id = Some(ManagedWindowId(window.id));
                             *surface_id = Some(SurfaceId(window.id));
+                            associations.push((window.id, tab_id));
                         }
                     }
                     if !window.title.is_empty() && tab.title != window.title {
@@ -684,6 +701,28 @@ impl Shell {
             self.pointer_inside = false;
             self.toast(format!("Browser runtime stopped: {message}"));
             return;
+        }
+
+        for (window, tab) in associations {
+            self.window_tabs.insert(window, tab);
+        }
+
+        // A browser can open additional toplevels (new windows, dialogs).
+        // Give each one a tab instead of dropping it.
+        for window in &windows {
+            if !window.mapped || window.generation == 0 {
+                continue;
+            }
+            if self.window_tabs.contains_key(&window.id) || window.launch.is_some() {
+                continue;
+            }
+            let title = if window.title.is_empty() {
+                "Browser window".to_owned()
+            } else {
+                window.title.clone()
+            };
+            let tab = self.add_external_tab(0, Some(window.id), "about:blank".to_owned(), title);
+            self.window_tabs.insert(window.id, tab);
         }
 
         let desired = self.focused_tab().and_then(external_window_id);
