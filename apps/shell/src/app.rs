@@ -4,16 +4,19 @@
 //! internal page until the compositor and web engine land; the model, layout
 //! and input rules are the parts that later phases plug into.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use eframe::egui::{
     self, Align2, Button, Color32, CornerRadius, Frame, Id, Key, Label, Margin, Modifiers, Order,
-    Rect, RichText, Sense, Stroke, TextEdit, Ui, UiBuilder, ViewportCommand, vec2,
+    Rect, RichText, Sense, Stroke, TextEdit, Ui, UiBuilder, ViewportCommand, pos2, vec2,
 };
 use velink_core::{
-    ContentId, ContentTarget, SplitAxis, Tab, TabId, Workspace, WorkspaceId, WorkspaceSet,
+    BrowserKind, ContentId, ContentTarget, LaunchRequestId, ManagedWindowId, RuntimeInstanceId,
+    SplitAxis, SurfaceId, Tab, TabId, Workspace, WorkspaceId, WorkspaceSet,
 };
 
+use crate::browser::BrowserSession;
 use crate::commands::{self, Action, Palette, PaletteItem, PaletteMode};
 use crate::layout;
 use crate::navigation::{self, START_URL};
@@ -34,6 +37,31 @@ struct Toast {
     until: f64,
 }
 
+struct TextureEntry {
+    generation: u64,
+    size: (u32, u32),
+    texture: egui::TextureHandle,
+}
+
+enum PaneContent {
+    Internal {
+        url: String,
+    },
+    External {
+        url: String,
+        texture: Option<egui::TextureId>,
+        size: (u32, u32),
+        closed: bool,
+    },
+}
+
+struct PaneView {
+    tab_id: TabId,
+    rect: Rect,
+    title: String,
+    content: PaneContent,
+}
+
 pub struct Shell {
     workspaces: WorkspaceSet,
     focused: Option<TabId>,
@@ -47,6 +75,10 @@ pub struct Shell {
     toast: Option<Toast>,
     now: f64,
     last_window_title: String,
+    session: Option<BrowserSession>,
+    textures: HashMap<TabId, TextureEntry>,
+    closed_tabs: HashSet<TabId>,
+    last_resize: HashMap<TabId, (u32, u32)>,
 }
 
 impl Shell {
@@ -65,6 +97,10 @@ impl Shell {
             toast: None,
             now: 0.0,
             last_window_title: String::new(),
+            session: None,
+            textures: HashMap::new(),
+            closed_tabs: HashSet::new(),
+            last_resize: HashMap::new(),
         };
         shell.open_internal_tab(START_URL);
         shell
@@ -117,6 +153,70 @@ impl Shell {
         id
     }
 
+    fn add_external_tab(&mut self, kind: BrowserKind, launch: u64, url: String) -> TabId {
+        self.next_tab_id += 1;
+        self.next_content_id += 1;
+        let id = TabId(self.next_tab_id);
+        let tab = Tab {
+            id,
+            content_id: ContentId(self.next_content_id),
+            title: format!("{}: starting", browser_name(kind)),
+            target: ContentTarget::ExternalBrowser {
+                launch_request_id: LaunchRequestId(launch),
+                runtime_instance_id: RuntimeInstanceId(1),
+                session_id: None,
+                window_id: None,
+                surface_id: None,
+                url,
+            },
+        };
+        self.workspaces
+            .active_mut()
+            .expect("the shell always has an active workspace")
+            .browser
+            .add_tab(tab)
+            .expect("tab IDs are allocated monotonically");
+        id
+    }
+
+    fn open_browser(&mut self, kind: BrowserKind) {
+        if self.session.is_none() {
+            match BrowserSession::start() {
+                Ok(session) => self.session = Some(session),
+                Err(error) => {
+                    self.toast(format!("Browser runtime unavailable: {error}"));
+                    return;
+                }
+            }
+        }
+        let url = self
+            .focused_url()
+            .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+            .unwrap_or_else(|| "about:blank".to_owned());
+        let browser = match kind {
+            BrowserKind::Firefox => velink_ipc::Browser::Firefox,
+            BrowserKind::Chromium => velink_ipc::Browser::Chromium,
+        };
+        let launch = match self
+            .session
+            .as_mut()
+            .expect("session was created above")
+            .client()
+            .launch(browser, &url)
+        {
+            Ok(launch) => launch,
+            Err(error) => {
+                self.session = None;
+                self.toast(format!("Could not start {}: {error}", browser_name(kind)));
+                return;
+            }
+        };
+        let tab = self.add_external_tab(kind, launch, url);
+        self.activate_tab(tab);
+        self.toast(format!("Starting {}...", browser_name(kind)));
+        self.chrome_hold_until = self.now + 1.5;
+    }
+
     /// Show `target` in the focused pane, replacing a background tab if needed.
     fn activate_tab(&mut self, target: TabId) {
         let current = self.focused;
@@ -137,6 +237,15 @@ impl Shell {
     }
 
     fn close_tab(&mut self, id: TabId) {
+        if let Some(window) = self.active_browser().tab(id).and_then(external_window_id) {
+            if let Some(session) = self.session.as_mut() {
+                let _ = session.client().close_window(window);
+            }
+        }
+        self.textures.remove(&id);
+        self.last_resize.remove(&id);
+        self.closed_tabs.remove(&id);
+
         let was_focused = self.focused == Some(id);
         let empty = {
             let browser = &mut self
@@ -242,8 +351,18 @@ impl Shell {
 
     fn close_workspace(&mut self, id: WorkspaceId) {
         let was_active = self.workspaces.active_id() == Some(id);
+        let tab_ids: Vec<TabId> = self
+            .workspaces
+            .get(id)
+            .map(|workspace| workspace.browser.tabs().map(|tab| tab.id).collect())
+            .unwrap_or_default();
         match self.workspaces.remove(id) {
             Ok(_) => {
+                for tab in tab_ids {
+                    self.textures.remove(&tab);
+                    self.last_resize.remove(&tab);
+                    self.closed_tabs.remove(&tab);
+                }
                 if was_active {
                     self.focused = self
                         .workspaces
@@ -313,6 +432,7 @@ impl Shell {
                 self.open_internal_tab(START_URL);
                 self.chrome_hold_until = self.now + 1.2;
             }
+            Action::OpenBrowser(kind) => self.open_browser(kind),
             Action::CloseFocusedTab => {
                 if let Some(focused) = self.focused {
                     self.close_tab(focused);
@@ -433,7 +553,146 @@ impl Shell {
             || ctx.input(|input| input.modifiers.ctrl)
     }
 
-    fn panes(&self, area: Rect) -> Vec<(TabId, Rect, String, String)> {
+    fn sync_browser(&mut self, ctx: &egui::Context) {
+        if self.session.is_none() {
+            return;
+        }
+        let mut session = self.session.take().expect("session was checked");
+        let windows = match session.client().list_windows() {
+            Ok(windows) => windows,
+            Err(error) => {
+                self.session = None;
+                drop(session);
+                self.toast(format!("Browser runtime stopped: {error}"));
+                return;
+            }
+        };
+
+        let tabs: Vec<(TabId, u64, Option<u64>)> = self
+            .active_browser()
+            .tabs_in_order()
+            .iter()
+            .filter_map(|tab| match &tab.target {
+                ContentTarget::ExternalBrowser {
+                    launch_request_id,
+                    window_id,
+                    ..
+                } => Some((tab.id, launch_request_id.0, window_id.map(|id| id.0))),
+                ContentTarget::InternalPage { .. } => None,
+            })
+            .collect();
+
+        let mut bound: Vec<(TabId, u64)> = Vec::new();
+        let mut failure: Option<String> = None;
+        for (tab_id, launch, window_id) in tabs {
+            let window = match window_id {
+                Some(id) => windows.iter().find(|window| window.id == id),
+                None => windows.iter().find(|window| window.launch == Some(launch)),
+            };
+            let Some(window) = window else {
+                if window_id.is_some() {
+                    self.closed_tabs.insert(tab_id);
+                }
+                continue;
+            };
+            self.closed_tabs.remove(&tab_id);
+            bound.push((tab_id, window.id));
+
+            {
+                let browser = &mut self
+                    .workspaces
+                    .active_mut()
+                    .expect("the shell always has an active workspace")
+                    .browser;
+                if let Some(tab) = browser.tab_mut(tab_id) {
+                    if let ContentTarget::ExternalBrowser {
+                        window_id,
+                        surface_id,
+                        ..
+                    } = &mut tab.target
+                    {
+                        if window_id.is_none() {
+                            *window_id = Some(ManagedWindowId(window.id));
+                            *surface_id = Some(SurfaceId(window.id));
+                        }
+                    }
+                    if !window.title.is_empty() && tab.title != window.title {
+                        tab.title.clone_from(&window.title);
+                    }
+                }
+            }
+
+            let current = self.textures.get(&tab_id).map(|entry| entry.generation);
+            if current == Some(window.generation) {
+                continue;
+            }
+            match session.client().frame(window.id) {
+                Ok(Some(frame)) => {
+                    let Some(rgba) = frame.to_rgba_opaque() else {
+                        continue;
+                    };
+                    let width = frame.header.width as usize;
+                    let height = frame.header.height as usize;
+                    if width == 0 || height == 0 {
+                        continue;
+                    }
+                    let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+                    if let Some(entry) = self.textures.get_mut(&tab_id) {
+                        entry.texture.set(image, egui::TextureOptions::LINEAR);
+                        entry.generation = frame.header.generation;
+                        entry.size = (width as u32, height as u32);
+                    } else {
+                        let texture = ctx.load_texture(
+                            format!("velink-frame-{}", tab_id.0),
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        self.textures.insert(
+                            tab_id,
+                            TextureEntry {
+                                generation: frame.header.generation,
+                                size: (width as u32, height as u32),
+                                texture,
+                            },
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    failure = Some(error.to_string());
+                    break;
+                }
+            }
+        }
+
+        if let Some(message) = failure {
+            self.session = None;
+            drop(session);
+            self.toast(format!("Browser runtime stopped: {message}"));
+            return;
+        }
+
+        if let Some(layout) = self.active_browser().layout() {
+            let panes = layout::panes(layout, ctx.screen_rect());
+            for pane in panes {
+                let Some((_, window)) = bound.iter().find(|(tab, _)| *tab == pane.tab_id) else {
+                    continue;
+                };
+                let width = pane.rect.width().round().max(64.0) as u32;
+                let height = pane.rect.height().round().max(64.0) as u32;
+                if self.last_resize.get(&pane.tab_id) == Some(&(width, height)) {
+                    continue;
+                }
+                if session.client().resize(*window, width, height).is_ok() {
+                    self.last_resize.insert(pane.tab_id, (width, height));
+                }
+            }
+        }
+
+        self.session = Some(session);
+    }
+
+    fn panes(&self, area: Rect) -> Vec<PaneView> {
         let Some(layout) = self.active_browser().layout() else {
             return Vec::new();
         };
@@ -441,12 +700,26 @@ impl Shell {
             .into_iter()
             .filter_map(|pane| {
                 let tab = self.active_browser().tab(pane.tab_id)?;
-                Some((
-                    pane.tab_id,
-                    pane.rect,
-                    tab.title.clone(),
-                    tab.target.url().unwrap_or_default().to_owned(),
-                ))
+                let content = match &tab.target {
+                    ContentTarget::InternalPage { url } => {
+                        PaneContent::Internal { url: url.clone() }
+                    }
+                    ContentTarget::ExternalBrowser { url, .. } => {
+                        let texture = self.textures.get(&tab.id);
+                        PaneContent::External {
+                            url: url.clone(),
+                            texture: texture.map(|entry| entry.texture.id()),
+                            size: texture.map(|entry| entry.size).unwrap_or((0, 0)),
+                            closed: self.closed_tabs.contains(&tab.id),
+                        }
+                    }
+                };
+                Some(PaneView {
+                    tab_id: pane.tab_id,
+                    rect: pane.rect,
+                    title: tab.title.clone(),
+                    content,
+                })
             })
             .collect()
     }
@@ -460,14 +733,30 @@ impl Shell {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG))
             .show(ctx, |ui| {
-                for (tab_id, rect, title, url) in &panes {
-                    if rect.width() < 2.0 || rect.height() < 2.0 {
+                for pane in &panes {
+                    if pane.rect.width() < 2.0 || pane.rect.height() < 2.0 {
                         continue;
                     }
-                    let is_focused = focused == Some(*tab_id);
-                    ui.scope_builder(UiBuilder::new().max_rect(*rect), |ui| {
-                        ui.set_clip_rect(*rect);
-                        draw_page(ui, *rect, title, url, is_focused, &mut pending);
+                    let is_focused = focused == Some(pane.tab_id);
+                    ui.scope_builder(UiBuilder::new().max_rect(pane.rect), |ui| {
+                        ui.set_clip_rect(pane.rect);
+                        draw_page(
+                            ui,
+                            pane.tab_id,
+                            pane.rect,
+                            &pane.title,
+                            &pane.content,
+                            is_focused,
+                            &mut pending,
+                        );
+                        let response = ui.interact(
+                            pane.rect,
+                            Id::new(("velink-pane", pane.tab_id.0)),
+                            Sense::click(),
+                        );
+                        if response.clicked() && !is_focused {
+                            pending = Some(Action::ActivateTab(pane.tab_id));
+                        }
                     });
                 }
             });
@@ -773,6 +1062,7 @@ impl eframe::App for Shell {
         self.now = ctx.input(|input| input.time);
         self.update_chrome_state(ctx);
         self.handle_shortcuts(ctx);
+        self.sync_browser(ctx);
         self.draw_content(ctx);
         self.draw_security(ctx);
         if self.chrome_visible(ctx) {
@@ -786,8 +1076,9 @@ impl eframe::App for Shell {
         if self.toast.is_some()
             || self.now < self.switcher_until
             || self.now < self.chrome_hold_until
+            || self.session.is_some()
         {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
 }
@@ -814,20 +1105,53 @@ fn pressed(ctx: &egui::Context, modifiers: Modifiers, key: Key) -> bool {
     ctx.input_mut(|input| input.consume_key(modifiers, key))
 }
 
+fn browser_name(kind: BrowserKind) -> &'static str {
+    match kind {
+        BrowserKind::Firefox => "Firefox",
+        BrowserKind::Chromium => "Chromium",
+    }
+}
+
+fn external_window_id(tab: &Tab) -> Option<u64> {
+    match &tab.target {
+        ContentTarget::ExternalBrowser {
+            window_id: Some(id),
+            ..
+        } => Some(id.0),
+        _ => None,
+    }
+}
+
 fn draw_page(
     ui: &mut Ui,
+    tab_id: TabId,
     rect: Rect,
     title: &str,
-    url: &str,
+    content: &PaneContent,
     focused: bool,
     pending: &mut Option<Action>,
 ) {
     ui.painter().rect_filled(rect, CornerRadius::ZERO, PAGE_BG);
 
-    if url == START_URL {
-        draw_start_page(ui, rect, pending);
-    } else {
-        draw_unconnected_page(ui, rect, title, url, pending);
+    match content {
+        PaneContent::Internal { url } if url == START_URL => {
+            draw_start_page(ui, rect, pending);
+        }
+        PaneContent::Internal { url } => {
+            draw_unconnected_page(ui, rect, title, url, pending);
+        }
+        PaneContent::External {
+            url: _,
+            texture: Some(texture),
+            size,
+            closed: false,
+        } => draw_texture_page(ui, rect, *texture, *size),
+        PaneContent::External {
+            url, closed: true, ..
+        } => draw_closed_page(ui, rect, title, url, tab_id, pending),
+        PaneContent::External {
+            url, texture: None, ..
+        } => draw_starting_page(ui, rect, title, url, tab_id, pending),
     }
 
     if focused {
@@ -838,6 +1162,96 @@ fn draw_page(
             egui::StrokeKind::Inside,
         );
     }
+}
+
+fn draw_texture_page(ui: &mut Ui, rect: Rect, texture: egui::TextureId, size: (u32, u32)) {
+    ui.painter()
+        .rect_filled(rect, CornerRadius::ZERO, Color32::BLACK);
+    let (width, height) = size;
+    if width == 0 || height == 0 {
+        return;
+    }
+    let scale = (rect.width() / width as f32).min(rect.height() / height as f32);
+    if !scale.is_finite() || scale <= 0.0 {
+        return;
+    }
+    let image_size = vec2(width as f32 * scale, height as f32 * scale);
+    let image_rect = Rect::from_center_size(rect.center(), image_size);
+    ui.painter().image(
+        texture,
+        image_rect,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
+
+fn draw_starting_page(
+    ui: &mut Ui,
+    rect: Rect,
+    title: &str,
+    url: &str,
+    tab_id: TabId,
+    pending: &mut Option<Action>,
+) {
+    ui.add_space(48.0);
+    ui.vertical_centered(|ui| {
+        ui.set_max_width((rect.width() - 96.0).clamp(240.0, 720.0));
+        ui.label(RichText::new(title).size(26.0).strong().color(TEXT));
+        ui.add_space(4.0);
+        ui.label(RichText::new(url).size(11.0).color(DIM));
+        ui.add_space(18.0);
+        Frame::new()
+            .fill(Color32::from_rgb(30, 33, 45))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("STARTING VIRTUAL BROWSER")
+                        .size(10.0)
+                        .color(ACCENT),
+                );
+            });
+        ui.add_space(14.0);
+        ui.label(
+            RichText::new(
+                "The browser is running on Velink's virtual Wayland display. \
+                 Its first committed frame will appear in this pane.",
+            )
+            .size(12.0)
+            .color(DIM),
+        );
+        ui.add_space(18.0);
+        if ui.button("Close tab").clicked() {
+            *pending = Some(Action::CloseTab(tab_id));
+        }
+    });
+}
+
+fn draw_closed_page(
+    ui: &mut Ui,
+    rect: Rect,
+    title: &str,
+    url: &str,
+    tab_id: TabId,
+    pending: &mut Option<Action>,
+) {
+    ui.add_space(48.0);
+    ui.vertical_centered(|ui| {
+        ui.set_max_width((rect.width() - 96.0).clamp(240.0, 720.0));
+        ui.label(RichText::new(title).size(26.0).strong().color(TEXT));
+        ui.add_space(4.0);
+        ui.label(RichText::new(url).size(11.0).color(DIM));
+        ui.add_space(18.0);
+        ui.label(
+            RichText::new("The browser window was closed. This tab keeps the last known URL.")
+                .size(12.0)
+                .color(DIM),
+        );
+        ui.add_space(18.0);
+        if ui.button("Close tab").clicked() {
+            *pending = Some(Action::CloseTab(tab_id));
+        }
+    });
 }
 
 fn draw_start_page(ui: &mut Ui, rect: Rect, pending: &mut Option<Action>) {

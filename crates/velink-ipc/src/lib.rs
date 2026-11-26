@@ -1,0 +1,456 @@
+//! Wire protocol between the Velink shell and the virtual Wayland compositor.
+//!
+//! Messages are a JSON header followed by an optional binary payload:
+//!
+//! ```text
+//! u32 header_len (big endian) | JSON header | u32 payload_len (big endian) | payload
+//! ```
+//!
+//! The payload is only used for pixel data. Keeping it out of JSON avoids the
+//! base64 and parse cost of transferring frames as text.
+
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+use serde::{Serialize, de::DeserializeOwned};
+
+/// Upper bound for the JSON header.
+pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// Upper bound for a single frame payload (256 MiB).
+pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Browser {
+    Firefox,
+    Chromium,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PixelFormat {
+    Argb8888,
+    Xrgb8888,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
+pub struct WindowInfo {
+    pub id: u64,
+    /// Launch request that produced this window, when known.
+    pub launch: Option<u64>,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    /// Incremented for every committed frame.
+    pub generation: u64,
+    pub mapped: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
+pub struct FrameHeader {
+    pub window: u64,
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: PixelFormat,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Frame {
+    pub header: FrameHeader,
+    pub data: Vec<u8>,
+}
+
+impl Frame {
+    /// Convert SHM ARGB8888/XRGB8888 bytes to opaque RGBA for the shell.
+    ///
+    /// Browser toplevels are opaque, so alpha is forced to 255. Converting
+    /// instead of uploading ARGB avoids premultiplication artifacts in egui.
+    pub fn to_rgba_opaque(&self) -> Option<Vec<u8>> {
+        let width = self.header.width as usize;
+        let height = self.header.height as usize;
+        let stride = self.header.stride as usize;
+        if width == 0 || height == 0 || stride < width * 4 {
+            return None;
+        }
+        if self.data.len() < stride.checked_mul(height)? {
+            return None;
+        }
+        let mut rgba = vec![255_u8; width * height * 4];
+        for y in 0..height {
+            let row = &self.data[y * stride..y * stride + width * 4];
+            for x in 0..width {
+                let pixel = &row[x * 4..x * 4 + 4];
+                let out = &mut rgba[(y * width + x) * 4..(y * width + x) * 4 + 4];
+                out[0] = pixel[2];
+                out[1] = pixel[1];
+                out[2] = pixel[0];
+                out[3] = 255;
+            }
+        }
+        Some(rgba)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Request {
+    ListWindows,
+    Launch {
+        browser: Browser,
+        url: String,
+    },
+    GetFrame {
+        window: u64,
+    },
+    Resize {
+        window: u64,
+        width: u32,
+        height: u32,
+    },
+    CloseWindow {
+        window: u64,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Response {
+    Windows { windows: Vec<WindowInfo> },
+    Frame { frame: FrameHeader },
+    Launched { launch: u64 },
+    Ok,
+    Error { message: String },
+}
+
+pub fn write_message<W: Write, T: Serialize>(
+    writer: &mut W,
+    value: &T,
+    payload: &[u8],
+) -> io::Result<()> {
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "payload exceeds protocol limit",
+        ));
+    }
+    let header = serde_json::to_vec(value).map_err(io::Error::other)?;
+    if header.is_empty() || header.len() > MAX_HEADER_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "header exceeds protocol limit",
+        ));
+    }
+    writer.write_all(&(header.len() as u32).to_be_bytes())?;
+    writer.write_all(&header)?;
+    writer.write_all(&(payload.len() as u32).to_be_bytes())?;
+    writer.write_all(payload)?;
+    writer.flush()
+}
+
+pub fn read_message<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Result<(T, Vec<u8>)> {
+    let header_len = read_u32(reader)? as usize;
+    if header_len == 0 || header_len > MAX_HEADER_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid header length",
+        ));
+    }
+    let mut header = vec![0_u8; header_len];
+    reader.read_exact(&mut header)?;
+    let value = serde_json::from_slice(&header).map_err(io::Error::other)?;
+    let payload_len = read_u32(reader)? as usize;
+    if payload_len > MAX_PAYLOAD_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "payload exceeds protocol limit",
+        ));
+    }
+    let mut payload = vec![0_u8; payload_len];
+    reader.read_exact(&mut payload)?;
+    Ok((value, payload))
+}
+
+fn read_u32<R: Read>(reader: &mut R) -> io::Result<u32> {
+    let mut bytes = [0_u8; 4];
+    reader.read_exact(&mut bytes)?;
+    Ok(u32::from_be_bytes(bytes))
+}
+
+/// Blocking client for the compositor socket.
+pub struct Client {
+    stream: UnixStream,
+}
+
+impl Client {
+    pub fn connect(path: &Path) -> io::Result<Self> {
+        let stream = UnixStream::connect(path)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        Ok(Self { stream })
+    }
+
+    pub fn request(&mut self, request: &Request) -> io::Result<Response> {
+        let (response, payload) = self.request_with_payload(request)?;
+        if !payload.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected payload in response",
+            ));
+        }
+        Ok(response)
+    }
+
+    pub fn request_with_payload(&mut self, request: &Request) -> io::Result<(Response, Vec<u8>)> {
+        write_message(&mut self.stream, request, &[])?;
+        read_message(&mut self.stream)
+    }
+
+    pub fn list_windows(&mut self) -> io::Result<Vec<WindowInfo>> {
+        match self.request(&Request::ListWindows)? {
+            Response::Windows { windows } => Ok(windows),
+            Response::Error { message } => Err(io::Error::other(message)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    pub fn launch(&mut self, browser: Browser, url: &str) -> io::Result<u64> {
+        match self.request(&Request::Launch {
+            browser,
+            url: url.to_owned(),
+        })? {
+            Response::Launched { launch } => Ok(launch),
+            Response::Error { message } => Err(io::Error::other(message)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Fetch the latest committed frame, or `None` if the window is gone.
+    pub fn frame(&mut self, window: u64) -> io::Result<Option<Frame>> {
+        let (response, payload) = self.request_with_payload(&Request::GetFrame { window })?;
+        match response {
+            Response::Frame { frame } => {
+                let expected = (frame.stride as usize)
+                    .checked_mul(frame.height as usize)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame too large"))?;
+                if payload.len() != expected {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "frame payload size mismatch",
+                    ));
+                }
+                Ok(Some(Frame {
+                    header: frame,
+                    data: payload,
+                }))
+            }
+            Response::Error { message } => {
+                if message == "unknown window" {
+                    Ok(None)
+                } else {
+                    Err(io::Error::other(message))
+                }
+            }
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    pub fn resize(&mut self, window: u64, width: u32, height: u32) -> io::Result<()> {
+        expect_ok(self.request(&Request::Resize {
+            window,
+            width,
+            height,
+        })?)
+    }
+
+    pub fn close_window(&mut self, window: u64) -> io::Result<()> {
+        expect_ok(self.request(&Request::CloseWindow { window })?)
+    }
+}
+
+fn expect_ok(response: Response) -> io::Result<()> {
+    match response {
+        Response::Ok => Ok(()),
+        Response::Error { message } => Err(io::Error::other(message)),
+        other => Err(unexpected(&other)),
+    }
+}
+
+fn unexpected(response: &Response) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("unexpected response: {response:?}"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn messages_round_trip_without_payload() {
+        let request = Request::Launch {
+            browser: Browser::Firefox,
+            url: "https://example.com".into(),
+        };
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, &request, &[]).unwrap();
+        let (decoded, payload): (Request, Vec<u8>) = read_message(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(decoded, request);
+        assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn frame_payload_round_trips() {
+        let header = FrameHeader {
+            window: 3,
+            generation: 9,
+            width: 2,
+            height: 1,
+            stride: 8,
+            format: PixelFormat::Xrgb8888,
+        };
+        let payload = vec![1, 2, 3, 255, 4, 5, 6, 255];
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, &Response::Frame { frame: header }, &payload).unwrap();
+        let (decoded, decoded_payload): (Response, Vec<u8>) =
+            read_message(&mut Cursor::new(bytes)).unwrap();
+        assert!(matches!(decoded, Response::Frame { .. }));
+        assert_eq!(decoded_payload, payload);
+    }
+
+    #[test]
+    fn oversized_headers_are_rejected() {
+        let mut bytes = ((MAX_HEADER_BYTES + 1) as u32).to_be_bytes().to_vec();
+        bytes.extend_from_slice(&[0_u8; 8]);
+        let result: io::Result<(Request, Vec<u8>)> = read_message(&mut Cursor::new(bytes));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn argb_is_converted_to_opaque_rgba() {
+        let frame = Frame {
+            header: FrameHeader {
+                window: 1,
+                generation: 1,
+                width: 2,
+                height: 1,
+                stride: 8,
+                format: PixelFormat::Argb8888,
+            },
+            // B, G, R, A
+            data: vec![10, 20, 30, 255, 40, 50, 60, 128],
+        };
+        let rgba = frame.to_rgba_opaque().unwrap();
+        assert_eq!(rgba, vec![30, 20, 10, 255, 60, 50, 40, 255]);
+    }
+
+    #[test]
+    fn malformed_frames_are_rejected() {
+        let frame = Frame {
+            header: FrameHeader {
+                window: 1,
+                generation: 1,
+                width: 4,
+                height: 4,
+                stride: 16,
+                format: PixelFormat::Xrgb8888,
+            },
+            data: vec![0; 8],
+        };
+        assert!(frame.to_rgba_opaque().is_none());
+    }
+
+    #[test]
+    fn client_round_trips_window_list_over_unix_socket() {
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("test.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (request, payload): (Request, Vec<u8>) = read_message(&mut stream).unwrap();
+            assert!(payload.is_empty());
+            assert!(matches!(request, Request::ListWindows));
+            let response = Response::Windows {
+                windows: vec![WindowInfo {
+                    id: 7,
+                    launch: None,
+                    title: "Example".into(),
+                    width: 800,
+                    height: 600,
+                    generation: 3,
+                    mapped: true,
+                }],
+            };
+            write_message(&mut stream, &response, &[]).unwrap();
+        });
+
+        let mut client = Client::connect(&path).unwrap();
+        let windows = client.list_windows().unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].id, 7);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn client_receives_frame_payload() {
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("frame.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (request, _): (Request, Vec<u8>) = read_message(&mut stream).unwrap();
+            assert!(matches!(request, Request::GetFrame { window: 4 }));
+            let header = FrameHeader {
+                window: 4,
+                generation: 2,
+                width: 1,
+                height: 1,
+                stride: 4,
+                format: PixelFormat::Xrgb8888,
+            };
+            write_message(
+                &mut stream,
+                &Response::Frame { frame: header },
+                &[1, 2, 3, 255],
+            )
+            .unwrap();
+        });
+
+        let mut client = Client::connect(&path).unwrap();
+        let frame = client.frame(4).unwrap().unwrap();
+        assert_eq!(frame.header.generation, 2);
+        assert_eq!(frame.data, vec![1, 2, 3, 255]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn unknown_window_is_reported_as_none() {
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("missing.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (request, _): (Request, Vec<u8>) = read_message(&mut stream).unwrap();
+            let _ = request;
+            let response = Response::Error {
+                message: "unknown window".into(),
+            };
+            write_message(&mut stream, &response, &[]).unwrap();
+        });
+
+        let mut client = Client::connect(&path).unwrap();
+        assert!(client.frame(99).unwrap().is_none());
+        server.join().unwrap();
+    }
+}

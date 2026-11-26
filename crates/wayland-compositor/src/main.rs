@@ -1,6 +1,151 @@
-use std::sync::{Arc, Mutex};
+//! Velink virtual Wayland compositor daemon.
+//!
+//! Starts a Smithay display, launches browsers into it, and serves window
+//! frames and control requests to the shell over a Unix socket.
 
-fn main() -> std::io::Result<()> {
-    let frames = Arc::new(Mutex::new(Vec::new()));
-    wayland_compositor::server::serve(None, frames)
+use std::io;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use velink_ipc::{Request, Response, read_message, write_message};
+use wayland_compositor::windows::Shared;
+
+fn main() -> io::Result<()> {
+    let (socket_path, display_name) = match parse_args() {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("velink-compositor: {message}");
+            eprintln!("usage: velink-compositor [--socket PATH] [--wayland-display NAME]");
+            std::process::exit(2);
+        }
+    };
+
+    if let Some(parent) = socket_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let shared = Arc::new(Shared::new());
+    let wayland = wayland_compositor::server::spawn(Arc::clone(&shared), display_name.as_deref())?;
+
+    // Bind the IPC socket only after the display is ready, so a successful
+    // connect also means `Launch` can use the display name.
+    let _ = std::fs::remove_file(&socket_path);
+    let listener = UnixListener::bind(&socket_path)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    eprintln!(
+        "velink-compositor: WAYLAND_DISPLAY={wayland} socket={}",
+        socket_path.display()
+    );
+
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                let shared = Arc::clone(&shared);
+                thread::spawn(move || {
+                    if let Err(error) = handle_client(stream, shared) {
+                        eprintln!("velink-compositor: client disconnected: {error}");
+                    }
+                });
+            }
+            Err(error) => eprintln!("velink-compositor: accept failed: {error}"),
+        }
+    }
+    Ok(())
+}
+
+fn parse_args() -> Result<(PathBuf, Option<String>), String> {
+    let mut socket = default_socket_path();
+    let mut display = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--socket" => socket = PathBuf::from(args.next().ok_or("--socket needs a path")?),
+            "--wayland-display" => {
+                display = Some(args.next().ok_or("--wayland-display needs a name")?)
+            }
+            "--help" | "-h" => {
+                return Err("help requested".to_owned());
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok((socket, display))
+}
+
+fn default_socket_path() -> PathBuf {
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        return PathBuf::from(runtime).join("velink-compositor.sock");
+    }
+    std::env::temp_dir().join("velink-compositor.sock")
+}
+
+fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> {
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    loop {
+        let (request, payload) = match read_message::<_, Request>(&mut stream) {
+            Ok(message) => message,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !payload.is_empty() {
+            write_message(
+                &mut stream,
+                &Response::Error {
+                    message: "requests must not carry a payload".to_owned(),
+                },
+                &[],
+            )?;
+            continue;
+        }
+
+        let response = match request {
+            Request::GetFrame { window } => {
+                match shared.frame(window) {
+                    Some(frame) => write_message(
+                        &mut stream,
+                        &Response::Frame {
+                            frame: frame.header.clone(),
+                        },
+                        &frame.data,
+                    )?,
+                    None => write_message(
+                        &mut stream,
+                        &Response::Error {
+                            message: "unknown window".to_owned(),
+                        },
+                        &[],
+                    )?,
+                }
+                continue;
+            }
+            Request::ListWindows => Response::Windows {
+                windows: shared.list_windows(),
+            },
+            Request::Launch { browser, url } => match shared.launch(browser, &url) {
+                Ok(launch) => Response::Launched { launch },
+                Err(error) => Response::Error {
+                    message: error.to_string(),
+                },
+            },
+            Request::Resize {
+                window,
+                width,
+                height,
+            } => {
+                shared.resize(window, width, height);
+                Response::Ok
+            }
+            Request::CloseWindow { window } => {
+                shared.close_window(window);
+                Response::Ok
+            }
+        };
+        write_message(&mut stream, &response, &[])?;
+    }
 }

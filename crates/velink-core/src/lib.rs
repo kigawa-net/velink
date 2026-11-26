@@ -58,6 +58,8 @@ pub enum ContentTarget {
         session_id: Option<GuiSessionId>,
         window_id: Option<ManagedWindowId>,
         surface_id: Option<SurfaceId>,
+        /// Requested URL. The browser itself owns the live address after launch.
+        url: String,
     },
     /// A page rendered by the shell itself. The Velink web engine is not wired
     /// up yet, so these tabs currently show the internal start page or a
@@ -69,7 +71,7 @@ impl ContentTarget {
     pub fn url(&self) -> Option<&str> {
         match self {
             Self::InternalPage { url } => Some(url),
-            Self::ExternalBrowser { .. } => None,
+            Self::ExternalBrowser { url, .. } => Some(url),
         }
     }
 }
@@ -257,6 +259,18 @@ impl BrowserProcess {
 }
 
 pub fn launch_local_browser(request: &BrowserLaunch) -> Result<BrowserProcess, LaunchError> {
+    launch_local_browser_with(request, &[], &[])
+}
+
+/// Launch a browser with extra environment variables and arguments.
+///
+/// The compositor adapter uses this to point the browser at its virtual
+/// Wayland display without duplicating executable discovery.
+pub fn launch_local_browser_with(
+    request: &BrowserLaunch,
+    envs: &[(&str, &str)],
+    extra_args: &[&str],
+) -> Result<BrowserProcess, LaunchError> {
     request.validate().map_err(LaunchError::InvalidRequest)?;
     let candidates: &[&str] = match request.kind {
         BrowserKind::Firefox => &["firefox", "firefox.exe"],
@@ -276,6 +290,8 @@ pub fn launch_local_browser(request: &BrowserLaunch) -> Result<BrowserProcess, L
         })?;
 
     let mut command = Command::new(executable);
+    command.envs(envs.iter().copied());
+    command.args(extra_args);
     if request.kind == BrowserKind::Firefox {
         command.arg("--new-window");
     }

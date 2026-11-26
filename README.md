@@ -32,8 +32,29 @@ cargo run -p velink-shell
 タブバーは画面上端にポインタを移動するか、`Ctrl` を押している間だけ表示されます。
 ネイティブセキュリティオーバーレイは右下に常時表示されます。
 
-この段階ではページ内容は描画されません。URL はタブに保持され、Web Engine（Phase 05）と
-外部ブラウザの埋め込み（Phase 02）は未接続であることを画面に明示します。
+この段階では内部タブのページ内容は描画されません。URL はタブに保持され、Web Engine（Phase 05）は
+未接続であることを画面に明示します。外部ブラウザのタブは下記の Phase 2 経路で映像を表示します。
+
+## 外部ブラウザの埋め込み（Phase 2 / 途中）
+
+Shell は `velink-compositor` を子プロセスとして起動し、仮想 Wayland 上で Firefox / Chromium を
+実行して、そのウィンドウをタブとして表示します。
+
+```sh
+cargo build -p wayland-compositor
+cargo run -p velink-shell
+```
+
+`Ctrl+K` から **Open in Firefox** または **Open in Chromium** を選ぶと、起動要求が
+コンポジターに送られ、最初に生成されたトップレベルウィンドウが新しいタブに結び付きます。
+`velink-compositor` が Shell の隣にない場合は `VELINK_COMPOSITOR=/path/to/velink-compositor`
+を設定してください。
+
+現時点の制限:
+
+- 取り込むのはトップレベルウィンドウの SHM バッファのみ（Popup / Subsurface は未合成）
+- キーボード・マウス入力の転送は未実装（映像の表示まで）
+- ウィンドウのリサイズはペインサイズに追従
 
 ## Remote Desktop
 
@@ -51,7 +72,8 @@ cargo run -p velink-desktop -- remote ws://接続先:8080/vnc
 | パッケージ | 説明 |
 | --- | --- |
 | velink-core | タブ・Workspace・分割レイアウトの共有モデル、リモートセッション |
-| velink-shell | Phase 1 のブラウザシェル（egui） |
+| velink-ipc | Shell とコンポジター間の Unix socket プロトコル |
+| velink-shell | Phase 1/2 のブラウザシェル（egui） |
 | velink-remote | VNC サーバー、WebSocket ブリッジ、Dockerfile |
 | velink-desktop | VNC クライアント（minifb 描画） |
-| wayland-compositor | Wayland コンポジター（Smithay、SHM キャプチャ） |
+| wayland-compositor | 仮想 Wayland コンポジター（Smithay、ウィンドウ単位の SHM キャプチャ、`velink-compositor` デーモン） |

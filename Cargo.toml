@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/velink-core",
+    "crates/velink-ipc",
     "crates/wayland-compositor",
     "apps/desktop",
     "apps/shell",
@@ -15,6 +16,7 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 velink-core = { path = "crates/velink-core" }
+velink-ipc = { path = "crates/velink-ipc" }
 wayland-compositor = { path = "crates/wayland-compositor" }
 tokio = { version = "=1.43.0", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
 tokio-tungstenite = "=0.26.2"

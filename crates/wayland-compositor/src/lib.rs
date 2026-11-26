@@ -1,10 +1,11 @@
-//! Protocol-independent registry for the future Smithay-backed headless server.
-//! Smithay Wayland events will be translated into these state transitions.
+//! Protocol-independent registry and Smithay-backed headless Wayland server.
+//! Smithay Wayland events are translated into window-table state transitions.
 
 use std::collections::BTreeMap;
 use velink_core::{LaunchRequestId, ManagedWindowId, RuntimeInstanceId, SurfaceId};
 
 pub mod server;
+pub mod windows;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WindowRole {

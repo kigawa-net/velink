@@ -3118,6 +3118,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "velink-ipc"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "velink-remote"
 version = "0.1.4"
 dependencies = [
@@ -3134,6 +3143,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "velink-core",
+ "velink-ipc",
 ]
 
 [[package]]
@@ -3263,6 +3273,7 @@ dependencies = [
  "calloop 0.14.5",
  "smithay",
  "velink-core",
+ "velink-ipc",
  "wayland-protocols",
 ]
 

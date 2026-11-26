@@ -1,4 +1,5 @@
 mod app;
+mod browser;
 mod commands;
 mod layout;
 mod navigation;

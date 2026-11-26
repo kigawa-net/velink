@@ -3,7 +3,7 @@
 //! Items are rebuilt every frame from the current workspaces and tabs, so the
 //! palette never holds stale IDs.
 
-use velink_core::{SplitAxis, TabId, WorkspaceId};
+use velink_core::{BrowserKind, SplitAxis, TabId, WorkspaceId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -11,6 +11,7 @@ pub enum Action {
     CloseFocusedTab,
     CloseTab(TabId),
     ActivateTab(TabId),
+    OpenBrowser(BrowserKind),
     NextTab,
     PreviousTab,
     FocusUrl,
@@ -80,6 +81,16 @@ impl Palette {
 pub fn static_items() -> Vec<PaletteItem> {
     vec![
         PaletteItem::new("New Tab", "Ctrl+T", Action::NewTab),
+        PaletteItem::new(
+            "Open in Firefox",
+            "virtual Wayland",
+            Action::OpenBrowser(BrowserKind::Firefox),
+        ),
+        PaletteItem::new(
+            "Open in Chromium",
+            "virtual Wayland",
+            Action::OpenBrowser(BrowserKind::Chromium),
+        ),
         PaletteItem::new("Close Tab", "Ctrl+W", Action::CloseFocusedTab),
         PaletteItem::new("Open URL", "Ctrl+L", Action::FocusUrl),
         PaletteItem::new("Next Tab", "Ctrl+Tab", Action::NextTab),
