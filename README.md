@@ -60,6 +60,7 @@ cargo run -p velink-shell
 - Ubuntu の snap 版 Firefox / Chromium は独自の Wayland ソケットへ接続できないため、
   deb 版または公式ビルドのブラウザを使用する（snap では起動してもウィンドウが届かない）
 - Chromium は SHM 経路を使うため `--disable-gpu` で起動する
+- ブラウザの標準エラーを確認するには `VELINK_BROWSER_LOG=1` を設定する
 
 ## Remote Desktop
 
