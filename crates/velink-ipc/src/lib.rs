@@ -95,7 +95,7 @@ impl Frame {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     ListWindows,
@@ -112,6 +112,38 @@ pub enum Request {
         height: u32,
     },
     CloseWindow {
+        window: u64,
+    },
+    Focus {
+        window: u64,
+    },
+    Key {
+        window: u64,
+        /// Linux evdev keycode (KEY_A = 30).
+        keycode: u32,
+        pressed: bool,
+    },
+    PointerMotion {
+        window: u64,
+        x: f64,
+        y: f64,
+    },
+    PointerButton {
+        window: u64,
+        /// Linux evdev button code (BTN_LEFT = 0x110).
+        button: u32,
+        pressed: bool,
+        x: f64,
+        y: f64,
+    },
+    PointerAxis {
+        window: u64,
+        x: f64,
+        y: f64,
+        vertical: f64,
+        horizontal: f64,
+    },
+    PointerLeave {
         window: u64,
     },
 }
@@ -207,6 +239,29 @@ impl Client {
     pub fn request_with_payload(&mut self, request: &Request) -> io::Result<(Response, Vec<u8>)> {
         write_message(&mut self.stream, request, &[])?;
         read_message(&mut self.stream)
+    }
+
+    /// Send several control requests and wait for their responses.
+    ///
+    /// Input events are batched per frame to keep pointer motion from costing
+    /// one socket round trip per event.
+    pub fn batch(&mut self, requests: &[Request]) -> io::Result<()> {
+        for request in requests {
+            write_message(&mut self.stream, request, &[])?;
+        }
+        for _ in requests {
+            let (response, payload) = read_message::<_, Response>(&mut self.stream)?;
+            if !payload.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected payload in response",
+                ));
+            }
+            if let Response::Error { message } = response {
+                return Err(io::Error::other(message));
+            }
+        }
+        Ok(())
     }
 
     pub fn list_windows(&mut self) -> io::Result<Vec<WindowInfo>> {
@@ -429,6 +484,64 @@ mod tests {
         let frame = client.frame(4).unwrap().unwrap();
         assert_eq!(frame.header.generation, 2);
         assert_eq!(frame.data, vec![1, 2, 3, 255]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn pointer_input_round_trips() {
+        let request = Request::PointerAxis {
+            window: 2,
+            x: 12.5,
+            y: 8.25,
+            vertical: -15.0,
+            horizontal: 0.0,
+        };
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, &request, &[]).unwrap();
+        let (decoded, payload): (Request, Vec<u8>) = read_message(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(decoded, request);
+        assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn client_batches_requests() {
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("batch.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            for expected in 0..2 {
+                let (request, payload): (Request, Vec<u8>) = read_message(&mut stream).unwrap();
+                assert!(payload.is_empty());
+                match (expected, request) {
+                    (0, Request::Focus { window: 5 }) => {}
+                    (
+                        1,
+                        Request::Key {
+                            keycode: 30,
+                            pressed: true,
+                            ..
+                        },
+                    ) => {}
+                    (_, other) => panic!("unexpected request: {other:?}"),
+                }
+                write_message(&mut stream, &Response::Ok, &[]).unwrap();
+            }
+        });
+
+        let mut client = Client::connect(&path).unwrap();
+        client
+            .batch(&[
+                Request::Focus { window: 5 },
+                Request::Key {
+                    window: 5,
+                    keycode: 30,
+                    pressed: true,
+                },
+            ])
+            .unwrap();
         server.join().unwrap();
     }
 

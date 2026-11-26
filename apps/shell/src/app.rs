@@ -8,8 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align2, Button, Color32, CornerRadius, Frame, Id, Key, Label, Margin, Modifiers, Order,
-    Rect, RichText, Sense, Stroke, TextEdit, Ui, UiBuilder, ViewportCommand, pos2, vec2,
+    self, Align2, Button, Color32, CornerRadius, Event, Frame, Id, Key, Label, Margin, Modifiers,
+    MouseWheelUnit, Order, PointerButton, Rect, RichText, Sense, Stroke, TextEdit, Ui, UiBuilder,
+    ViewportCommand, pos2, vec2,
 };
 use velink_core::{
     BrowserKind, ContentId, ContentTarget, LaunchRequestId, ManagedWindowId, RuntimeInstanceId,
@@ -18,6 +19,7 @@ use velink_core::{
 
 use crate::browser::BrowserSession;
 use crate::commands::{self, Action, Palette, PaletteItem, PaletteMode};
+use crate::keymap;
 use crate::layout;
 use crate::navigation::{self, START_URL};
 
@@ -79,6 +81,9 @@ pub struct Shell {
     textures: HashMap<TabId, TextureEntry>,
     closed_tabs: HashSet<TabId>,
     last_resize: HashMap<TabId, (u32, u32)>,
+    input_focus: Option<u64>,
+    sent_modifiers: [bool; 4],
+    pointer_inside: bool,
 }
 
 impl Shell {
@@ -101,6 +106,9 @@ impl Shell {
             textures: HashMap::new(),
             closed_tabs: HashSet::new(),
             last_resize: HashMap::new(),
+            input_focus: None,
+            sent_modifiers: [false; 4],
+            pointer_inside: false,
         };
         shell.open_internal_tab(START_URL);
         shell
@@ -563,6 +571,9 @@ impl Shell {
             Err(error) => {
                 self.session = None;
                 drop(session);
+                self.input_focus = None;
+                self.sent_modifiers = [false; 4];
+                self.pointer_inside = false;
                 self.toast(format!("Browser runtime stopped: {error}"));
                 return;
             }
@@ -668,8 +679,37 @@ impl Shell {
         if let Some(message) = failure {
             self.session = None;
             drop(session);
+            self.input_focus = None;
+            self.sent_modifiers = [false; 4];
+            self.pointer_inside = false;
             self.toast(format!("Browser runtime stopped: {message}"));
             return;
+        }
+
+        let desired = self.focused_tab().and_then(external_window_id);
+        if desired != self.input_focus {
+            if let Some(previous) = self.input_focus {
+                for (index, code) in [29_u32, 42, 56, 125].into_iter().enumerate() {
+                    if self.sent_modifiers[index] {
+                        let _ = session.client().request(&velink_ipc::Request::Key {
+                            window: previous,
+                            keycode: code,
+                            pressed: false,
+                        });
+                    }
+                }
+                let _ = session
+                    .client()
+                    .request(&velink_ipc::Request::PointerLeave { window: previous });
+            }
+            self.sent_modifiers = [false; 4];
+            self.pointer_inside = false;
+            if let Some(window) = desired {
+                let _ = session
+                    .client()
+                    .request(&velink_ipc::Request::Focus { window });
+            }
+            self.input_focus = desired;
         }
 
         if let Some(layout) = self.active_browser().layout() {
@@ -690,6 +730,183 @@ impl Shell {
         }
 
         self.session = Some(session);
+    }
+
+    fn focused_external(&self, area: Rect) -> Option<(u64, Rect)> {
+        let tab = self.focused_tab()?;
+        let window = external_window_id(tab)?;
+        let panes = layout::panes(self.active_browser().layout()?, area);
+        let pane = panes.into_iter().find(|pane| pane.tab_id == tab.id)?;
+        Some((window, pane.rect))
+    }
+
+    fn queue_modifier_changes(
+        &mut self,
+        requests: &mut Vec<velink_ipc::Request>,
+        window: u64,
+        modifiers: Modifiers,
+    ) {
+        const CODES: [u32; 4] = [29, 42, 56, 125];
+        let wanted = [
+            modifiers.ctrl,
+            modifiers.shift,
+            modifiers.alt,
+            modifiers.mac_cmd,
+        ];
+        for (index, code) in CODES.into_iter().enumerate() {
+            if wanted[index] != self.sent_modifiers[index] {
+                requests.push(velink_ipc::Request::Key {
+                    window,
+                    keycode: code,
+                    pressed: wanted[index],
+                });
+                self.sent_modifiers[index] = wanted[index];
+            }
+        }
+    }
+
+    fn release_modifiers(&mut self) {
+        if self.sent_modifiers.iter().all(|pressed| !pressed) {
+            return;
+        }
+        let Some(window) = self.input_focus else {
+            self.sent_modifiers = [false; 4];
+            return;
+        };
+        let Some(mut session) = self.session.take() else {
+            self.sent_modifiers = [false; 4];
+            return;
+        };
+        for (index, code) in [29_u32, 42, 56, 125].into_iter().enumerate() {
+            if self.sent_modifiers[index] {
+                let _ = session.client().request(&velink_ipc::Request::Key {
+                    window,
+                    keycode: code,
+                    pressed: false,
+                });
+            }
+        }
+        self.sent_modifiers = [false; 4];
+        self.session = Some(session);
+    }
+
+    fn capture_input(&mut self, ctx: &egui::Context) {
+        let Some((window, rect)) = self.focused_external(ctx.screen_rect()) else {
+            self.release_modifiers();
+            return;
+        };
+        if self.palette.is_some() {
+            self.release_modifiers();
+            return;
+        }
+        if !ctx.input(|input| input.focused) {
+            self.release_modifiers();
+            return;
+        }
+        let Some(mut session) = self.session.take() else {
+            return;
+        };
+
+        let modifiers = ctx.input(|input| input.modifiers);
+        let hover = ctx.input(|input| input.pointer.hover_pos());
+        let events = ctx.input(|input| input.events.clone());
+        let mut requests = Vec::new();
+        let mut pointer_inside = self.pointer_inside;
+        self.queue_modifier_changes(&mut requests, window, modifiers);
+
+        let local = |position: egui::Pos2| {
+            (
+                (position.x - rect.left()) as f64,
+                (position.y - rect.top()) as f64,
+            )
+        };
+
+        for event in events {
+            match event {
+                Event::Key {
+                    key,
+                    physical_key,
+                    pressed,
+                    modifiers,
+                    ..
+                } => {
+                    self.queue_modifier_changes(&mut requests, window, modifiers);
+                    if let Some(keycode) = keymap::evdev(physical_key.unwrap_or(key)) {
+                        requests.push(velink_ipc::Request::Key {
+                            window,
+                            keycode,
+                            pressed,
+                        });
+                    }
+                }
+                Event::PointerMoved(position) => {
+                    if rect.contains(position) {
+                        let (x, y) = local(position);
+                        push_motion(&mut requests, window, x, y);
+                        pointer_inside = true;
+                    } else if pointer_inside {
+                        requests.push(velink_ipc::Request::PointerLeave { window });
+                        pointer_inside = false;
+                    }
+                }
+                Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                    ..
+                } => {
+                    if rect.contains(pos) {
+                        self.queue_modifier_changes(&mut requests, window, modifiers);
+                        let (x, y) = local(pos);
+                        push_motion(&mut requests, window, x, y);
+                        requests.push(velink_ipc::Request::PointerButton {
+                            window,
+                            button: evdev_button(button),
+                            pressed,
+                            x,
+                            y,
+                        });
+                    }
+                }
+                Event::MouseWheel { unit, delta, .. } => {
+                    if let Some(position) = hover.filter(|position| rect.contains(*position)) {
+                        let factor = match unit {
+                            MouseWheelUnit::Point => 0.3,
+                            MouseWheelUnit::Line => 15.0,
+                            MouseWheelUnit::Page => 120.0,
+                        };
+                        let (x, y) = local(position);
+                        push_motion(&mut requests, window, x, y);
+                        requests.push(velink_ipc::Request::PointerAxis {
+                            window,
+                            x,
+                            y,
+                            vertical: -f64::from(delta.y) * factor,
+                            horizontal: -f64::from(delta.x) * factor,
+                        });
+                    }
+                }
+                Event::PointerGone if pointer_inside => {
+                    requests.push(velink_ipc::Request::PointerLeave { window });
+                    pointer_inside = false;
+                }
+                _ => {}
+            }
+        }
+
+        let modifiers = ctx.input(|input| input.modifiers);
+        self.queue_modifier_changes(&mut requests, window, modifiers);
+
+        if session.client().batch(&requests).is_err() {
+            self.input_focus = None;
+            self.sent_modifiers = [false; 4];
+            self.pointer_inside = false;
+            self.session = None;
+        } else {
+            self.session = Some(session);
+            self.pointer_inside = pointer_inside;
+        }
     }
 
     fn panes(&self, area: Rect) -> Vec<PaneView> {
@@ -1063,6 +1280,7 @@ impl eframe::App for Shell {
         self.update_chrome_state(ctx);
         self.handle_shortcuts(ctx);
         self.sync_browser(ctx);
+        self.capture_input(ctx);
         self.draw_content(ctx);
         self.draw_security(ctx);
         if self.chrome_visible(ctx) {
@@ -1120,6 +1338,27 @@ fn external_window_id(tab: &Tab) -> Option<u64> {
         } => Some(id.0),
         _ => None,
     }
+}
+
+fn evdev_button(button: PointerButton) -> u32 {
+    match button {
+        PointerButton::Primary => 0x110,
+        PointerButton::Secondary => 0x111,
+        PointerButton::Middle => 0x112,
+        PointerButton::Extra1 => 0x113,
+        PointerButton::Extra2 => 0x114,
+    }
+}
+
+/// Keep at most one queued motion in a row; the latest position is enough.
+fn push_motion(requests: &mut Vec<velink_ipc::Request>, window: u64, x: f64, y: f64) {
+    if matches!(
+        requests.last(),
+        Some(velink_ipc::Request::PointerMotion { .. })
+    ) {
+        requests.pop();
+    }
+    requests.push(velink_ipc::Request::PointerMotion { window, x, y });
 }
 
 fn draw_page(

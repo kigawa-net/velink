@@ -8,10 +8,14 @@ use std::io;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState};
+use smithay::input::Seat;
+use smithay::input::keyboard::{FilterResult, KeyboardHandle, Keycode, XkbConfig};
+use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent, PointerHandle};
 use smithay::reexports::wayland_server::protocol::{wl_seat, wl_shm};
-use smithay::utils::{Serial, Size};
+use smithay::utils::{Point, Serial, Size};
 use smithay::wayland::compositor::CompositorClientState as ClientCompositorState;
 use smithay::{
     backend::renderer::utils::on_commit_buffer_handler,
@@ -53,10 +57,138 @@ struct State {
     xdg: XdgShellState,
     shm: ShmState,
     seat_state: SeatState<Self>,
+    _seat: Seat<Self>,
+    keyboard: Option<KeyboardHandle<Self>>,
+    pointer: PointerHandle<Self>,
+    started: Instant,
+    serial: u32,
+    focused_window: Option<u64>,
     shared: Arc<Shared>,
     /// Maps a client surface to the window table entry it belongs to.
     surfaces: HashMap<WlSurface, u64>,
     toplevels: HashMap<u64, ToplevelSurface>,
+}
+
+impl State {
+    fn time(&self) -> u32 {
+        self.started.elapsed().as_millis() as u32
+    }
+
+    fn next_serial(&mut self) -> Serial {
+        self.serial = self.serial.wrapping_add(1);
+        Serial::from(self.serial)
+    }
+
+    fn surface_for(&self, window: u64) -> Option<WlSurface> {
+        self.toplevels
+            .get(&window)
+            .map(|toplevel| toplevel.wl_surface().clone())
+    }
+
+    fn focus_window(&mut self, window: u64) {
+        let Some(surface) = self.surface_for(window) else {
+            return;
+        };
+        let serial = self.next_serial();
+        if let Some(keyboard) = self.keyboard.clone() {
+            keyboard.set_focus(self, Some(surface), serial);
+        }
+        self.focused_window = Some(window);
+    }
+
+    fn key(&mut self, window: u64, keycode: u32, pressed: bool) {
+        if self.focused_window != Some(window) {
+            self.focus_window(window);
+        }
+        let Some(keyboard) = self.keyboard.clone() else {
+            return;
+        };
+        let time = self.time();
+        let serial = self.next_serial();
+        let state = if pressed {
+            KeyState::Pressed
+        } else {
+            KeyState::Released
+        };
+        keyboard.input::<(), _>(
+            self,
+            Keycode::new(keycode.saturating_add(8)),
+            state,
+            serial,
+            time,
+            |_, _, _| FilterResult::Forward,
+        );
+    }
+
+    fn pointer_motion(&mut self, window: u64, x: f64, y: f64) {
+        if self.focused_window != Some(window) {
+            self.focus_window(window);
+        }
+        let Some(surface) = self.surface_for(window) else {
+            return;
+        };
+        let time = self.time();
+        let serial = self.next_serial();
+        self.pointer.clone().motion(
+            self,
+            Some((surface, Point::from((0.0, 0.0)))),
+            &MotionEvent {
+                location: Point::from((x, y)),
+                serial,
+                time,
+            },
+        );
+    }
+
+    fn pointer_button(&mut self, window: u64, button: u32, pressed: bool, x: f64, y: f64) {
+        self.pointer_motion(window, x, y);
+        let time = self.time();
+        let serial = self.next_serial();
+        let state = if pressed {
+            ButtonState::Pressed
+        } else {
+            ButtonState::Released
+        };
+        self.pointer.clone().button(
+            self,
+            &ButtonEvent {
+                serial,
+                time,
+                button,
+                state,
+            },
+        );
+    }
+
+    fn pointer_axis(&mut self, window: u64, x: f64, y: f64, vertical: f64, horizontal: f64) {
+        self.pointer_motion(window, x, y);
+        let mut frame = AxisFrame::new(self.time()).source(AxisSource::Wheel);
+        if vertical != 0.0 {
+            frame = frame.value(Axis::Vertical, vertical);
+        }
+        if horizontal != 0.0 {
+            frame = frame.value(Axis::Horizontal, horizontal);
+        }
+        self.pointer.clone().axis(self, frame);
+        self.pointer.clone().frame(self);
+    }
+
+    fn pointer_leave(&mut self, window: u64) {
+        if self.focused_window != Some(window) {
+            return;
+        }
+        let time = self.time();
+        let serial = self.next_serial();
+        self.pointer.clone().motion(
+            self,
+            None,
+            &MotionEvent {
+                location: Point::from((0.0, 0.0)),
+                serial,
+                time,
+            },
+        );
+    }
 }
 
 impl BufferHandler for State {
@@ -264,11 +396,27 @@ fn run(
 ) -> io::Result<()> {
     let mut display: Display<State> = Display::new().map_err(io::Error::other)?;
     let handle = display.handle();
+    let mut seat_state = SeatState::new();
+    let mut seat = seat_state.new_wl_seat(&handle, "velink");
+    let keyboard = match seat.add_keyboard(XkbConfig::default(), 200, 25) {
+        Ok(keyboard) => Some(keyboard),
+        Err(error) => {
+            eprintln!("velink-compositor: keyboard unavailable: {error}");
+            None
+        }
+    };
+    let pointer = seat.add_pointer();
     let mut state = State {
         compositor: CompositorState::new::<State>(&handle),
         xdg: XdgShellState::new::<State>(&handle),
         shm: ShmState::new::<State>(&handle, vec![]),
-        seat_state: SeatState::new(),
+        seat_state,
+        _seat: seat,
+        keyboard,
+        pointer,
+        started: Instant::now(),
+        serial: 0,
+        focused_window: None,
         shared,
         surfaces: HashMap::new(),
         toplevels: HashMap::new(),
@@ -309,7 +457,7 @@ fn run(
                     width,
                     height,
                 } => {
-                    if let Some(toplevel) = state.toplevels.get(&window) {
+                    if let Some(toplevel) = state.toplevels.get(&window).cloned() {
                         let width = width.clamp(64, 8192) as i32;
                         let height = height.clamp(64, 8192) as i32;
                         toplevel.with_pending_state(|pending| {
@@ -319,10 +467,34 @@ fn run(
                     }
                 }
                 CompositorCommand::Close { window } => {
-                    if let Some(toplevel) = state.toplevels.get(&window) {
+                    if let Some(toplevel) = state.toplevels.get(&window).cloned() {
                         toplevel.send_close();
                     }
                 }
+                CompositorCommand::Focus { window } => state.focus_window(window),
+                CompositorCommand::Key {
+                    window,
+                    keycode,
+                    pressed,
+                } => state.key(window, keycode, pressed),
+                CompositorCommand::PointerMotion { window, x, y } => {
+                    state.pointer_motion(window, x, y);
+                }
+                CompositorCommand::PointerButton {
+                    window,
+                    button,
+                    pressed,
+                    x,
+                    y,
+                } => state.pointer_button(window, button, pressed, x, y),
+                CompositorCommand::PointerAxis {
+                    window,
+                    x,
+                    y,
+                    vertical,
+                    horizontal,
+                } => state.pointer_axis(window, x, y, vertical, horizontal),
+                CompositorCommand::PointerLeave { window } => state.pointer_leave(window),
             }
         }
 

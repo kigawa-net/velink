@@ -145,6 +145,46 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> 
                 shared.close_window(window);
                 Response::Ok
             }
+            Request::Focus { window } => {
+                shared.focus(window);
+                Response::Ok
+            }
+            Request::Key {
+                window,
+                keycode,
+                pressed,
+            } => {
+                shared.key(window, keycode, pressed);
+                Response::Ok
+            }
+            Request::PointerMotion { window, x, y } => {
+                shared.pointer_motion(window, x, y);
+                Response::Ok
+            }
+            Request::PointerButton {
+                window,
+                button,
+                pressed,
+                x,
+                y,
+            } => {
+                shared.pointer_button(window, button, pressed, x, y);
+                Response::Ok
+            }
+            Request::PointerAxis {
+                window,
+                x,
+                y,
+                vertical,
+                horizontal,
+            } => {
+                shared.pointer_axis(window, x, y, vertical, horizontal);
+                Response::Ok
+            }
+            Request::PointerLeave { window } => {
+                shared.pointer_leave(window);
+                Response::Ok
+            }
         };
         write_message(&mut stream, &response, &[])?;
     }

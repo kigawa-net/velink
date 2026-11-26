@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use velink_core::{BrowserKind, BrowserLaunch, BrowserProcess, launch_local_browser_with};
 use velink_ipc::{Browser, Frame, FrameHeader, PixelFormat, WindowInfo};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CompositorCommand {
     Resize {
         window: u64,
@@ -15,6 +15,36 @@ pub enum CompositorCommand {
         height: u32,
     },
     Close {
+        window: u64,
+    },
+    Focus {
+        window: u64,
+    },
+    Key {
+        window: u64,
+        keycode: u32,
+        pressed: bool,
+    },
+    PointerMotion {
+        window: u64,
+        x: f64,
+        y: f64,
+    },
+    PointerButton {
+        window: u64,
+        button: u32,
+        pressed: bool,
+        x: f64,
+        y: f64,
+    },
+    PointerAxis {
+        window: u64,
+        x: f64,
+        y: f64,
+        vertical: f64,
+        horizontal: f64,
+    },
+    PointerLeave {
         window: u64,
     },
 }
@@ -318,6 +348,64 @@ impl Shared {
             .lock()
             .expect("commands")
             .push_back(CompositorCommand::Close { window });
+    }
+
+    pub fn focus(&self, window: u64) {
+        self.commands
+            .lock()
+            .expect("commands")
+            .push_back(CompositorCommand::Focus { window });
+    }
+
+    pub fn key(&self, window: u64, keycode: u32, pressed: bool) {
+        self.commands
+            .lock()
+            .expect("commands")
+            .push_back(CompositorCommand::Key {
+                window,
+                keycode,
+                pressed,
+            });
+    }
+
+    pub fn pointer_motion(&self, window: u64, x: f64, y: f64) {
+        self.commands
+            .lock()
+            .expect("commands")
+            .push_back(CompositorCommand::PointerMotion { window, x, y });
+    }
+
+    pub fn pointer_button(&self, window: u64, button: u32, pressed: bool, x: f64, y: f64) {
+        self.commands
+            .lock()
+            .expect("commands")
+            .push_back(CompositorCommand::PointerButton {
+                window,
+                button,
+                pressed,
+                x,
+                y,
+            });
+    }
+
+    pub fn pointer_axis(&self, window: u64, x: f64, y: f64, vertical: f64, horizontal: f64) {
+        self.commands
+            .lock()
+            .expect("commands")
+            .push_back(CompositorCommand::PointerAxis {
+                window,
+                x,
+                y,
+                vertical,
+                horizontal,
+            });
+    }
+
+    pub fn pointer_leave(&self, window: u64) {
+        self.commands
+            .lock()
+            .expect("commands")
+            .push_back(CompositorCommand::PointerLeave { window });
     }
 
     pub fn drain_commands(&self) -> Vec<CompositorCommand> {
