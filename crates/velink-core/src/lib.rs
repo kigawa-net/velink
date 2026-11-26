@@ -295,11 +295,16 @@ pub fn launch_local_browser_with(
     if request.kind == BrowserKind::Firefox {
         command.arg("--new-window");
     }
+    let browser_stderr = if std::env::var_os("VELINK_BROWSER_LOG").is_some() {
+        Stdio::inherit()
+    } else {
+        Stdio::null()
+    };
     command
         .arg(request.url.trim())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(browser_stderr);
     let child = command.spawn().map_err(LaunchError::Spawn)?;
     Ok(BrowserProcess { child })
 }

@@ -14,15 +14,16 @@ use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState};
 use smithay::input::Seat;
 use smithay::input::keyboard::{FilterResult, KeyboardHandle, Keycode, XkbConfig};
 use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent, PointerHandle};
+use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::wayland_server::protocol::{wl_seat, wl_shm};
-use smithay::utils::{Point, Serial, Size};
+use smithay::utils::{Point, Serial, Size, Transform};
 use smithay::wayland::compositor::CompositorClientState as ClientCompositorState;
 use smithay::{
     backend::renderer::utils::on_commit_buffer_handler,
     input::{SeatHandler, SeatState},
 };
 use smithay::{
-    delegate_compositor, delegate_seat, delegate_shm, delegate_xdg_shell,
+    delegate_compositor, delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell,
     reexports::wayland_server::{
         Client, Display, ListeningSocket,
         backend::{ClientData, ClientId, DisconnectReason},
@@ -31,6 +32,7 @@ use smithay::{
     wayland::{
         buffer::BufferHandler,
         compositor::{CompositorClientState, CompositorHandler, CompositorState, with_states},
+        output::{OutputHandler, OutputManagerState},
         shell::xdg::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
             XdgToplevelSurfaceData,
@@ -63,6 +65,8 @@ struct State {
     started: Instant,
     serial: u32,
     focused_window: Option<u64>,
+    output: Output,
+    _output_manager: OutputManagerState,
     shared: Arc<Shared>,
     /// Maps a client surface to the window table entry it belongs to.
     surfaces: HashMap<WlSurface, u64>,
@@ -199,6 +203,7 @@ impl ShmHandler for State {
         &self.shm
     }
 }
+impl OutputHandler for State {}
 impl XdgShellHandler for State {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.xdg
@@ -208,6 +213,7 @@ impl XdgShellHandler for State {
         let id = self.shared.open_window();
         self.surfaces.insert(surface.wl_surface().clone(), id);
         self.toplevels.insert(id, surface.clone());
+        self.output.enter(surface.wl_surface());
         let title = toplevel_title(&surface);
         self.shared.set_title(id, &title);
         surface.with_pending_state(|state| {
@@ -245,42 +251,44 @@ impl CompositorHandler for State {
             .compositor
     }
     fn commit(&mut self, surface: &WlSurface) {
-        on_commit_buffer_handler::<Self>(surface);
-        let Some(window_id) = self.surfaces.get(surface).copied() else {
-            return;
-        };
-        let buffer = with_states(surface, |states| {
-            states
+        let window_id = self.surfaces.get(surface).copied();
+        let assignment = with_states(surface, |states| {
+            match states
                 .cached_state
                 .get::<smithay::wayland::compositor::SurfaceAttributes>()
                 .current()
                 .buffer
                 .as_ref()
-                .and_then(|buffer| match buffer {
-                    smithay::wayland::compositor::BufferAssignment::NewBuffer(buffer) => {
-                        Some(buffer.clone())
-                    }
-                    smithay::wayland::compositor::BufferAssignment::Removed => None,
-                })
+            {
+                Some(smithay::wayland::compositor::BufferAssignment::NewBuffer(buffer)) => {
+                    BufferState::New(buffer.clone())
+                }
+                Some(smithay::wayland::compositor::BufferAssignment::Removed) => {
+                    BufferState::Removed
+                }
+                None => BufferState::Unchanged,
+            }
         });
-        let Some(buffer) = buffer else {
-            self.shared.set_mapped(window_id, false);
-            return;
-        };
-        let Ok(captured) = with_buffer_contents(&buffer, copy_shm) else {
-            return;
-        };
-        let Some(captured) = captured else {
-            return;
-        };
-        self.shared.push_frame(
-            window_id,
-            captured.width,
-            captured.height,
-            captured.stride,
-            captured.format,
-            captured.pixels,
-        );
+
+        if let Some(window_id) = window_id {
+            match assignment {
+                BufferState::New(buffer) => {
+                    if let Ok(Some(captured)) = with_buffer_contents(&buffer, copy_shm) {
+                        self.shared.push_frame(
+                            window_id,
+                            captured.width,
+                            captured.height,
+                            captured.stride,
+                            captured.format,
+                            captured.pixels,
+                        );
+                    }
+                }
+                BufferState::Removed => self.shared.set_mapped(window_id, false),
+                BufferState::Unchanged => {}
+            }
+        }
+
         // The shell consumed this commit; let the client render the next one.
         with_states(surface, |states| {
             for callback in states
@@ -293,6 +301,9 @@ impl CompositorHandler for State {
                 callback.done(0);
             }
         });
+
+        // Takes the buffer into renderer state and releases the previous one.
+        on_commit_buffer_handler::<Self>(surface);
     }
 }
 impl SeatHandler for State {
@@ -317,6 +328,12 @@ struct CapturedFrame {
     stride: u32,
     format: PixelFormat,
     pixels: Vec<u8>,
+}
+
+enum BufferState {
+    New(wl_buffer::WlBuffer),
+    Removed,
+    Unchanged,
 }
 
 fn copy_shm(ptr: *const u8, len: usize, data: BufferData) -> Option<CapturedFrame> {
@@ -358,6 +375,7 @@ delegate_compositor!(State);
 delegate_seat!(State);
 delegate_xdg_shell!(State);
 delegate_shm!(State);
+delegate_output!(State);
 
 /// Start the Wayland server on a background thread and return its display name.
 ///
@@ -406,6 +424,28 @@ fn run(
         }
     };
     let pointer = seat.add_pointer();
+    let output = Output::new(
+        "velink-0".to_owned(),
+        PhysicalProperties {
+            size: (300, 200).into(),
+            subpixel: Subpixel::Unknown,
+            make: "Velink".to_owned(),
+            model: "Virtual Display".to_owned(),
+        },
+    );
+    output.create_global::<State>(&handle);
+    let mode = Mode {
+        size: (1280, 800).into(),
+        refresh: 60_000,
+    };
+    output.change_current_state(
+        Some(mode),
+        Some(Transform::Normal),
+        Some(Scale::Integer(1)),
+        Some((0, 0).into()),
+    );
+    output.set_preferred(mode);
+    let output_manager = OutputManagerState::new_with_xdg_output::<State>(&handle);
     let mut state = State {
         compositor: CompositorState::new::<State>(&handle),
         xdg: XdgShellState::new::<State>(&handle),
@@ -417,6 +457,8 @@ fn run(
         started: Instant::now(),
         serial: 0,
         focused_window: None,
+        output,
+        _output_manager: output_manager,
         shared,
         surfaces: HashMap::new(),
         toplevels: HashMap::new(),
@@ -501,5 +543,95 @@ fn run(
         display.flush_clients().map_err(io::Error::other)?;
         // Avoid spinning while still servicing socket clients promptly.
         thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::windows::Shared;
+
+    #[test]
+    fn starts_and_advertises_a_display() {
+        if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+            return;
+        }
+        let shared = Arc::new(Shared::new());
+        let name = spawn(std::sync::Arc::clone(&shared), None).expect("display starts");
+        assert!(
+            name.starts_with("velink-"),
+            "unexpected display name: {name}"
+        );
+        assert_eq!(shared.wayland_display(), name);
+    }
+
+    /// End-to-end smoke test for the SHM capture path. Ignored by default
+    /// because it needs a real browser and can take tens of seconds.
+    ///
+    /// Snap-packaged browsers cannot reach a compositor socket outside their
+    /// private XDG_RUNTIME_DIR, so this test uses a host Chrome build.
+    #[test]
+    #[ignore = "requires a non-snap browser on the host"]
+    fn captures_a_browser_frame() {
+        use std::process::{Command, Stdio};
+
+        if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+            return;
+        }
+        let shared = Arc::new(Shared::new());
+        let display = spawn(std::sync::Arc::clone(&shared), None).expect("display starts");
+        let profile = std::env::temp_dir().join(format!("velink-test-{}", std::process::id()));
+        let mut child = None;
+        for candidate in [
+            "google-chrome",
+            "google-chrome-stable",
+            "/opt/google/chrome/chrome",
+        ] {
+            let spawned = Command::new(candidate)
+                .args([
+                    "--ozone-platform=wayland",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                ])
+                .arg(format!("--user-data-dir={}", profile.display()))
+                .arg("about:blank")
+                .env("WAYLAND_DISPLAY", &display)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn();
+            if let Ok(process) = spawned {
+                child = Some(process);
+                break;
+            }
+        }
+        let Some(mut child) = child else {
+            eprintln!("no host Chrome build found; skipping");
+            return;
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let windows = shared.list_windows();
+            if let Some(window) = windows.iter().find(|window| window.generation > 0) {
+                let frame = shared.frame(window.id).expect("frame is stored");
+                assert_eq!(frame.header.window, window.id);
+                assert!(frame.header.width > 0 && frame.header.height > 0);
+                assert_eq!(
+                    frame.data.len(),
+                    frame.header.stride as usize * frame.header.height as usize
+                );
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_dir_all(&profile);
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no frame arrived; windows: {windows:?}"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 }

@@ -57,6 +57,9 @@ cargo run -p velink-shell
 - キーボードは evdev キーコードを送るため、配列はコンポジター側の XKB 設定（既定 US）に従う
 - ブラウザが追加で開いたトップレベルウィンドウは自動的に別タブになる
 - ウィンドウのリサイズはペインサイズに追従
+- Ubuntu の snap 版 Firefox / Chromium は独自の Wayland ソケットへ接続できないため、
+  deb 版または公式ビルドのブラウザを使用する（snap では起動してもウィンドウが届かない）
+- Chromium は SHM 経路を使うため `--disable-gpu` で起動する
 
 ## Remote Desktop
 

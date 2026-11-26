@@ -250,6 +250,7 @@ impl Shared {
         let chromium_args = [
             "--ozone-platform=wayland",
             "--enable-features=UseOzonePlatform",
+            "--disable-gpu",
             chromium_profile.as_str(),
         ];
         let (args, envs): (&[&str], Vec<(&str, &str)>) = match kind {
