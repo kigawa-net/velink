@@ -486,6 +486,21 @@ impl BrowserState {
         }
     }
 
+    /// Insert a tab at a specific position in the tab strip.
+    pub fn insert_tab_at(&mut self, tab: Tab, index: usize) -> Result<(), ModelError> {
+        if self.tabs.contains_key(&tab.id) {
+            return Err(ModelError::DuplicateTab);
+        }
+        let id = tab.id;
+        self.tabs.insert(id, tab);
+        let index = index.min(self.order.len());
+        self.order.insert(index, id);
+        if self.layout.is_none() {
+            self.layout = Some(LayoutNode::Leaf { tab_id: id });
+        }
+        Ok(())
+    }
+
     /// Show an existing background tab in the pane currently showing `current`.
     pub fn show_tab(&mut self, current: TabId, target: TabId) -> Result<(), ModelError> {
         if !self.tabs.contains_key(&target) {
@@ -772,6 +787,22 @@ mod tests {
         state.close_tab(TabId(1)).unwrap();
         assert_eq!(ids(&state), vec![TabId(2), TabId(3)]);
         assert_eq!(state.move_tab(TabId(9), 0), Err(ModelError::UnknownTab));
+    }
+
+    #[test]
+    fn tabs_can_be_inserted_at_an_index() {
+        let mut state = BrowserState::default();
+        state.add_tab(internal_tab(1, "https://a.example")).unwrap();
+        state.add_tab(internal_tab(2, "https://b.example")).unwrap();
+        state
+            .insert_tab_at(internal_tab(3, "https://c.example"), 1)
+            .unwrap();
+        let ids: Vec<_> = state.tabs_in_order().iter().map(|tab| tab.id).collect();
+        assert_eq!(ids, vec![TabId(1), TabId(3), TabId(2)]);
+        assert_eq!(
+            state.insert_tab_at(internal_tab(3, "https://c.example"), 0),
+            Err(ModelError::DuplicateTab)
+        );
     }
 
     #[test]

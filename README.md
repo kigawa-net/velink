@@ -22,6 +22,7 @@ cargo run -p velink-shell
 | URL を開く | `Ctrl+L` |
 | 新しいタブ | `Ctrl+T` |
 | タブを閉じる | `Ctrl+W` |
+| 閉じたタブを復元 | `Ctrl+Shift+T` |
 | 次 / 前のタブ | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
 | タブを左右へ移動 | `Ctrl+Shift+Left` / `Ctrl+Shift+Right` |
 

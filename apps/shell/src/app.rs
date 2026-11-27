@@ -52,6 +52,12 @@ struct PopupInfo {
     grabbed: bool,
 }
 
+struct ClosedTab {
+    tab: Tab,
+    workspace: WorkspaceId,
+    index: usize,
+}
+
 struct PopupView {
     texture: egui::TextureId,
     offset: (i32, i32),
@@ -122,6 +128,7 @@ pub struct Shell {
     settings_theme: Theme,
     fullscreen: bool,
     pending_launches: HashMap<TabId, f64>,
+    closed_history: Vec<ClosedTab>,
     audit: AuditLog,
 }
 
@@ -193,6 +200,7 @@ impl Shell {
             settings_theme,
             fullscreen: false,
             pending_launches: HashMap::new(),
+            closed_history: Vec::new(),
             audit: AuditLog::new(),
         };
         if shell
@@ -731,11 +739,24 @@ impl Shell {
     }
 
     fn close_tab(&mut self, id: TabId) {
-        if let Some(tab) = self.active_browser().tab(id) {
+        if let Some(tab) = self.active_browser().tab(id).cloned() {
             self.audit.log(
                 "tab_close",
                 &format!("{} {}", tab.title, tab.target.url().unwrap_or("")),
             );
+            let index = self.active_browser().tab_index(id).unwrap_or(0);
+            let workspace = self
+                .workspaces
+                .active_id()
+                .expect("the shell always has an active workspace");
+            self.closed_history.push(ClosedTab {
+                tab,
+                workspace,
+                index,
+            });
+            if self.closed_history.len() > 20 {
+                self.closed_history.remove(0);
+            }
         }
         let window = self.active_browser().tab(id).and_then(external_window_id);
         if let Some(window) = window {
@@ -770,6 +791,56 @@ impl Shell {
             self.focused = None;
             self.open_internal_tab(START_URL);
         }
+    }
+
+    fn restore_closed_tab(&mut self) {
+        let Some(closed) = self.closed_history.pop() else {
+            self.toast("No closed tab to restore".to_owned());
+            return;
+        };
+        let mut tab = closed.tab;
+        let workspace = if self.workspaces.get(closed.workspace).is_some() {
+            closed.workspace
+        } else {
+            self.workspaces
+                .active_id()
+                .expect("the shell always has an active workspace")
+        };
+        if self.workspaces.switch(workspace).is_err() {
+            return;
+        }
+        self.focused = self
+            .workspaces
+            .active()
+            .and_then(|workspace| workspace.browser.layout())
+            .and_then(|layout| layout.leaves().first().copied());
+        if let ContentTarget::ExternalBrowser {
+            launch_request_id,
+            window_id,
+            surface_id,
+            ..
+        } = &mut tab.target
+        {
+            *launch_request_id = LaunchRequestId(0);
+            *window_id = None;
+            *surface_id = None;
+            self.closed_tabs.insert(tab.id);
+        }
+        let id = tab.id;
+        let inserted = self
+            .workspaces
+            .get_mut(workspace)
+            .expect("workspace was checked")
+            .browser
+            .insert_tab_at(tab, closed.index);
+        if inserted.is_err() {
+            self.toast("Could not restore the tab".to_owned());
+            return;
+        }
+        self.activate_tab(id);
+        self.pending_launches.remove(&id);
+        self.audit.log("tab_restore", &format!("{id:?}"));
+        self.toast("Restored tab".to_owned());
     }
 
     fn cycle_tab(&mut self, step: isize) {
@@ -1036,6 +1107,7 @@ impl Shell {
                 }
             }
             Action::CloseTab(id) => self.close_tab(id),
+            Action::RestoreClosedTab => self.restore_closed_tab(),
             Action::ActivateTab(id) => self.activate_tab(id),
             Action::ReopenTab { tab, browser } => self.reopen_tab(tab, browser),
             Action::NextTab => self.cycle_tab(1),
@@ -1159,6 +1231,8 @@ impl Shell {
             self.show_security = !self.show_security;
         } else if pressed(ctx, ctrl_shift, Key::B) {
             self.toggle_bookmark();
+        } else if pressed(ctx, ctrl_shift, Key::T) {
+            self.restore_closed_tab();
         } else if pressed(ctx, ctrl_shift, Key::R) {
             let name = self
                 .workspaces
