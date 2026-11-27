@@ -114,6 +114,7 @@ pub struct Shell {
     host_clipboard_generation: u64,
     next_cursor_check: f64,
     cursor_name: String,
+    dragging_tab: Option<TabId>,
 }
 
 impl Shell {
@@ -162,6 +163,7 @@ impl Shell {
             host_clipboard_generation: 0,
             next_cursor_check: 0.0,
             cursor_name: "default".to_owned(),
+            dragging_tab: None,
         };
         if shell
             .workspaces
@@ -566,6 +568,19 @@ impl Shell {
         self.toast(format!("Tab moved to {}", target + 1));
     }
 
+    fn move_tab_to(&mut self, tab: TabId, index: usize) {
+        let browser = &mut self
+            .workspaces
+            .active_mut()
+            .expect("the shell always has an active workspace")
+            .browser;
+        if browser.move_tab(tab, index).is_err() {
+            return;
+        }
+        self.chrome_hold_until = self.now + 1.2;
+        self.toast(format!("Tab moved to {}", index + 1));
+    }
+
     fn split(&mut self, axis: SplitAxis) {
         let Some(current) = self.focused else {
             return;
@@ -716,6 +731,7 @@ impl Shell {
             Action::PreviousTab => self.cycle_tab(-1),
             Action::MoveTabLeft => self.move_tab(-1),
             Action::MoveTabRight => self.move_tab(1),
+            Action::ReorderTab { tab, index } => self.move_tab_to(tab, index),
             Action::FocusUrl => self.open_palette(PaletteMode::Url),
             Action::Navigate(input) => self.navigate(&input),
             Action::Split(axis) => self.split(axis),
@@ -1494,6 +1510,9 @@ impl Shell {
             .map(|tab| (tab.id, tab.title.clone(), Some(tab.id) == self.focused))
             .collect();
         let mut pending: Option<Action> = None;
+        let dragging = self.dragging_tab;
+        let mut drag_started: Option<TabId> = None;
+        let mut reorder: Option<(TabId, usize)> = None;
 
         egui::Area::new(Id::new("velink-chrome"))
             .order(Order::Foreground)
@@ -1540,7 +1559,9 @@ impl Shell {
                                 .max_width(max_tab_width)
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        for (id, title, selected) in &tabs {
+                                        for (index, (id, title, selected)) in
+                                            tabs.iter().enumerate()
+                                        {
                                             let frame = Frame::new()
                                                 .fill(if *selected {
                                                     TAB_ACTIVE
@@ -1551,18 +1572,51 @@ impl Shell {
                                                 .inner_margin(Margin::symmetric(8, 3));
                                             frame.show(ui, |ui| {
                                                 ui.horizontal(|ui| {
-                                                    if ui
-                                                        .add(
-                                                            Label::new(
-                                                                RichText::new(title)
-                                                                    .size(12.0)
-                                                                    .color(TEXT),
-                                                            )
-                                                            .sense(Sense::click()),
+                                                    let response = ui.add(
+                                                        Label::new(
+                                                            RichText::new(title)
+                                                                .size(12.0)
+                                                                .color(TEXT),
                                                         )
-                                                        .clicked()
-                                                    {
+                                                        .sense(Sense::click_and_drag()),
+                                                    );
+                                                    if response.clicked() {
                                                         pending = Some(Action::ActivateTab(*id));
+                                                    }
+                                                    if response.drag_started() {
+                                                        drag_started = Some(*id);
+                                                    }
+                                                    if dragging.is_some_and(|drag| drag != *id)
+                                                        && response.hovered()
+                                                    {
+                                                        let rect = response.rect;
+                                                        let right = ui.input(|input| {
+                                                            input.pointer.hover_pos().is_some_and(
+                                                                |position| {
+                                                                    position.x > rect.center().x
+                                                                },
+                                                            )
+                                                        });
+                                                        let x = if right {
+                                                            rect.right()
+                                                        } else {
+                                                            rect.left()
+                                                        };
+                                                        ui.painter().line_segment(
+                                                            [
+                                                                pos2(x, rect.top()),
+                                                                pos2(x, rect.bottom()),
+                                                            ],
+                                                            Stroke::new(2.0_f32, ACCENT),
+                                                        );
+                                                        if ui.input(|input| {
+                                                            input.pointer.any_released()
+                                                        }) {
+                                                            reorder = Some((
+                                                                dragging.expect("checked above"),
+                                                                index,
+                                                            ));
+                                                        }
                                                     }
                                                     if ui
                                                         .add(
@@ -1590,6 +1644,15 @@ impl Shell {
                     });
             });
 
+        if let Some(id) = drag_started {
+            self.dragging_tab = Some(id);
+        }
+        if let Some((tab, index)) = reorder {
+            pending = Some(Action::ReorderTab { tab, index });
+        }
+        if ctx.input(|input| input.pointer.any_released()) {
+            self.dragging_tab = None;
+        }
         if let Some(action) = pending {
             self.execute(action, ctx);
         }

@@ -17,6 +17,7 @@ pub enum Action {
     PreviousTab,
     MoveTabLeft,
     MoveTabRight,
+    ReorderTab { tab: TabId, index: usize },
     FocusUrl,
     Navigate(String),
     Split(SplitAxis),

@@ -24,6 +24,8 @@ cargo run -p velink-shell
 | タブを閉じる | `Ctrl+W` |
 | 次 / 前のタブ | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
 | タブを左右へ移動 | `Ctrl+Shift+Left` / `Ctrl+Shift+Right` |
+
+タブはドラッグ＆ドロップでも並べ替えできます。
 | タブを指定 | `Ctrl+1`〜`Ctrl+9` |
 | 右 / 下に分割 | `Ctrl+D` / `Ctrl+Shift+D` |
 | 新しい Workspace | `Ctrl+Shift+N` |
