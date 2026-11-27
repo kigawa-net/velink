@@ -757,21 +757,49 @@ impl Shell {
 
         let mut popups: HashMap<u64, Vec<PopupInfo>> = HashMap::new();
         let mut live: HashSet<u64> = HashSet::new();
+        let by_id: HashMap<u64, &velink_ipc::WindowInfo> =
+            windows.iter().map(|window| (window.id, window)).collect();
         for window in &windows {
             live.insert(window.id);
             if !window.popup {
                 continue;
             }
-            if let Some(parent) = window.parent {
-                popups.entry(parent).or_default().push(PopupInfo {
-                    id: window.id,
-                    x: window.x,
-                    y: window.y,
-                    width: window.width,
-                    height: window.height,
-                    grabbed: window.grabbed,
-                });
+            // Flatten nested popups (submenus) onto the owning toplevel.
+            let mut x = window.x;
+            let mut y = window.y;
+            let mut parent = window.parent;
+            let mut depth = 0;
+            while let Some(id) = parent {
+                let Some(info) = by_id.get(&id) else {
+                    parent = None;
+                    break;
+                };
+                if !info.popup {
+                    break;
+                }
+                x += info.x;
+                y += info.y;
+                parent = info.parent;
+                depth += 1;
+                if depth > 16 {
+                    parent = None;
+                    break;
+                }
             }
+            let Some(root) = parent else {
+                continue;
+            };
+            if !by_id.get(&root).is_some_and(|info| !info.popup) {
+                continue;
+            }
+            popups.entry(root).or_default().push(PopupInfo {
+                id: window.id,
+                x,
+                y,
+                width: window.width,
+                height: window.height,
+                grabbed: window.grabbed,
+            });
         }
         for list in popups.values_mut() {
             list.sort_by_key(|popup| popup.id);
