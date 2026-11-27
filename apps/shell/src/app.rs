@@ -5,6 +5,7 @@
 //! and input rules are the parts that later phases plug into.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use eframe::egui::{
@@ -22,6 +23,7 @@ use crate::commands::{self, Action, Palette, PaletteItem, PaletteMode};
 use crate::keymap;
 use crate::layout;
 use crate::navigation::{self, START_URL};
+use crate::session;
 
 const BG: Color32 = Color32::from_rgb(15, 17, 23);
 const PAGE_BG: Color32 = Color32::from_rgb(18, 20, 27);
@@ -103,16 +105,33 @@ pub struct Shell {
     input_focus: Option<u64>,
     sent_modifiers: [bool; 4],
     pointer_inside: bool,
+    session_path: PathBuf,
+    last_saved: String,
+    next_save_check: f64,
+    save_failed: bool,
 }
 
 impl Shell {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_theme(&cc.egui_ctx);
+        let session_path = session::path();
+        let restored =
+            session::load(&session_path).and_then(|snapshot| session::restore(&snapshot));
+        let (workspaces, focused, closed, next_tab_id, next_content_id) = match restored {
+            Some(restored) => (
+                restored.workspaces,
+                restored.focused,
+                restored.closed,
+                restored.next_tab_id,
+                restored.next_content_id,
+            ),
+            None => (WorkspaceSet::with_default(), None, HashSet::new(), 0, 0),
+        };
         let mut shell = Self {
-            workspaces: WorkspaceSet::with_default(),
-            focused: None,
-            next_tab_id: 0,
-            next_content_id: 0,
+            workspaces,
+            focused,
+            next_tab_id,
+            next_content_id,
             palette: None,
             chrome_open: false,
             chrome_hold_until: 0.0,
@@ -123,16 +142,65 @@ impl Shell {
             last_window_title: String::new(),
             session: None,
             textures: HashMap::new(),
-            closed_tabs: HashSet::new(),
+            closed_tabs: closed,
             last_resize: HashMap::new(),
             window_tabs: HashMap::new(),
             popups: HashMap::new(),
             input_focus: None,
             sent_modifiers: [false; 4],
             pointer_inside: false,
+            session_path,
+            last_saved: String::new(),
+            next_save_check: 0.0,
+            save_failed: false,
         };
-        shell.open_internal_tab(START_URL);
+        if shell
+            .workspaces
+            .active()
+            .is_none_or(|workspace| workspace.browser.tabs().next().is_none())
+        {
+            shell.focused = None;
+            shell.open_internal_tab(START_URL);
+        }
+        shell.last_saved = shell.snapshot_json();
         shell
+    }
+
+    fn snapshot_json(&self) -> String {
+        serde_json::to_string(&session::snapshot(
+            &self.workspaces,
+            self.focused,
+            self.next_tab_id,
+            self.next_content_id,
+        ))
+        .unwrap_or_default()
+    }
+
+    fn persist_now(&mut self) {
+        let json = self.snapshot_json();
+        match session::save(&self.session_path, &json) {
+            Ok(()) => {
+                self.last_saved = json;
+                self.save_failed = false;
+            }
+            Err(error) => {
+                if !self.save_failed {
+                    self.save_failed = true;
+                    self.toast(format!("Could not save session: {error}"));
+                }
+            }
+        }
+    }
+
+    fn update_persistence(&mut self) {
+        if self.now < self.next_save_check {
+            return;
+        }
+        self.next_save_check = self.now + 1.0;
+        if self.snapshot_json() == self.last_saved {
+            return;
+        }
+        self.persist_now();
     }
 
     fn active_workspace(&self) -> &Workspace {
@@ -1520,6 +1588,7 @@ impl eframe::App for Shell {
         self.draw_switcher(ctx);
         self.draw_palette(ctx);
         self.update_window_title(ctx);
+        self.update_persistence();
 
         if self.toast.is_some()
             || self.now < self.switcher_until
@@ -1527,6 +1596,13 @@ impl eframe::App for Shell {
             || self.session.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let json = self.snapshot_json();
+        if let Err(error) = session::save(&self.session_path, &json) {
+            eprintln!("velink: could not save session: {error}");
         }
     }
 }

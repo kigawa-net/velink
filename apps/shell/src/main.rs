@@ -4,6 +4,7 @@ mod commands;
 mod keymap;
 mod layout;
 mod navigation;
+mod session;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
