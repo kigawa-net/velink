@@ -282,6 +282,7 @@ pub struct Shared {
     commands: Mutex<VecDeque<CompositorCommand>>,
     wayland_display: Mutex<String>,
     host_clipboard: Mutex<(u64, String)>,
+    cursor: Mutex<String>,
     children: Mutex<Vec<BrowserProcess>>,
 }
 
@@ -298,6 +299,7 @@ impl Shared {
             commands: Mutex::new(VecDeque::new()),
             wayland_display: Mutex::new(String::new()),
             host_clipboard: Mutex::new((0, String::new())),
+            cursor: Mutex::new("default".to_owned()),
             children: Mutex::new(Vec::new()),
         }
     }
@@ -545,6 +547,14 @@ impl Shared {
 
     pub fn host_clipboard(&self) -> (u64, String) {
         self.host_clipboard.lock().expect("host clipboard").clone()
+    }
+
+    pub fn set_cursor(&self, name: &str) {
+        *self.cursor.lock().expect("cursor") = name.to_owned();
+    }
+
+    pub fn cursor(&self) -> String {
+        self.cursor.lock().expect("cursor").clone()
     }
 
     pub fn drain_commands(&self) -> Vec<CompositorCommand> {

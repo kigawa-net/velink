@@ -160,6 +160,8 @@ pub enum Request {
     /// Read the most recent text copied by a client. The text is returned as
     /// the binary payload.
     GetClipboard,
+    /// Current pointer cursor name (W3C cursor name).
+    GetCursor,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
@@ -169,6 +171,7 @@ pub enum Response {
     Frame { frame: FrameHeader },
     Launched { launch: u64 },
     Clipboard { generation: u64 },
+    Cursor { name: String },
     Ok,
     Error { message: String },
 }
@@ -359,6 +362,14 @@ impl Client {
             Response::Clipboard { generation } => {
                 Ok((generation, String::from_utf8_lossy(&payload).into_owned()))
             }
+            Response::Error { message } => Err(io::Error::other(message)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    pub fn cursor(&mut self) -> io::Result<String> {
+        match self.request(&Request::GetCursor)? {
+            Response::Cursor { name } => Ok(name),
             Response::Error { message } => Err(io::Error::other(message)),
             other => Err(unexpected(&other)),
         }

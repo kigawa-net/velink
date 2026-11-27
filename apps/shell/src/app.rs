@@ -111,6 +111,8 @@ pub struct Shell {
     save_failed: bool,
     next_clipboard_check: f64,
     host_clipboard_generation: u64,
+    next_cursor_check: f64,
+    cursor_name: String,
 }
 
 impl Shell {
@@ -157,6 +159,8 @@ impl Shell {
             save_failed: false,
             next_clipboard_check: 0.0,
             host_clipboard_generation: 0,
+            next_cursor_check: 0.0,
+            cursor_name: "default".to_owned(),
         };
         if shell
             .workspaces
@@ -214,6 +218,28 @@ impl Shell {
                 }
             }
         }
+    }
+
+    fn sync_cursor(&mut self, ctx: &egui::Context) {
+        let Some((window, pane)) = self.focused_external(ctx.screen_rect()) else {
+            return;
+        };
+        let Some(position) = ctx.input(|input| input.pointer.hover_pos()) else {
+            return;
+        };
+        if self.pointer_target(window, pane, position).is_none() {
+            return;
+        }
+        if self.now >= self.next_cursor_check {
+            self.next_cursor_check = self.now + 0.1;
+            if let Some(mut session) = self.session.take() {
+                if let Ok(name) = session.client().cursor() {
+                    self.cursor_name = name;
+                }
+                self.session = Some(session);
+            }
+        }
+        ctx.set_cursor_icon(egui_cursor(&self.cursor_name));
     }
 
     fn update_persistence(&mut self) {
@@ -1625,6 +1651,7 @@ impl eframe::App for Shell {
         self.sync_browser(ctx);
         self.sync_host_clipboard(ctx);
         self.capture_input(ctx);
+        self.sync_cursor(ctx);
         self.draw_content(ctx);
         self.draw_security(ctx);
         if self.chrome_visible(ctx) {
@@ -1679,6 +1706,36 @@ fn browser_name(kind: BrowserKind) -> &'static str {
     match kind {
         BrowserKind::Firefox => "Firefox",
         BrowserKind::Chromium => "Chromium",
+    }
+}
+
+fn egui_cursor(name: &str) -> egui::CursorIcon {
+    match name {
+        "none" => egui::CursorIcon::None,
+        "context-menu" => egui::CursorIcon::ContextMenu,
+        "help" => egui::CursorIcon::Help,
+        "pointer" => egui::CursorIcon::PointingHand,
+        "progress" => egui::CursorIcon::Progress,
+        "wait" => egui::CursorIcon::Wait,
+        "cell" => egui::CursorIcon::Cell,
+        "crosshair" => egui::CursorIcon::Crosshair,
+        "text" => egui::CursorIcon::Text,
+        "vertical-text" => egui::CursorIcon::VerticalText,
+        "alias" => egui::CursorIcon::Alias,
+        "copy" => egui::CursorIcon::Copy,
+        "move" => egui::CursorIcon::Move,
+        "no-drop" => egui::CursorIcon::NoDrop,
+        "not-allowed" => egui::CursorIcon::NotAllowed,
+        "grab" => egui::CursorIcon::Grab,
+        "grabbing" => egui::CursorIcon::Grabbing,
+        "all-scroll" => egui::CursorIcon::AllScroll,
+        "col-resize" | "ew-resize" | "e-resize" | "w-resize" => egui::CursorIcon::ResizeHorizontal,
+        "row-resize" | "ns-resize" | "n-resize" | "s-resize" => egui::CursorIcon::ResizeVertical,
+        "nwse-resize" | "nw-resize" | "se-resize" => egui::CursorIcon::ResizeNwSe,
+        "nesw-resize" | "ne-resize" | "sw-resize" => egui::CursorIcon::ResizeNeSw,
+        "zoom-in" => egui::CursorIcon::ZoomIn,
+        "zoom-out" => egui::CursorIcon::ZoomOut,
+        _ => egui::CursorIcon::Default,
     }
 }
 
@@ -2078,4 +2135,20 @@ fn draw_palette(
         };
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_names_map_to_egui() {
+        assert_eq!(egui_cursor("pointer"), egui::CursorIcon::PointingHand);
+        assert_eq!(egui_cursor("text"), egui::CursorIcon::Text);
+        assert_eq!(
+            egui_cursor("col-resize"),
+            egui::CursorIcon::ResizeHorizontal
+        );
+        assert_eq!(egui_cursor("unknown-name"), egui::CursorIcon::Default);
+    }
 }

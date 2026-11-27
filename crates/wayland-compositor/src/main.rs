@@ -209,6 +209,9 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> 
             }
             Request::SetClipboard => Response::Ok,
             Request::GetClipboard => Response::Ok,
+            Request::GetCursor => Response::Cursor {
+                name: shared.cursor(),
+            },
         };
         write_message(&mut stream, &response, &[])?;
     }

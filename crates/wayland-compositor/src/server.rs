@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState};
 use smithay::input::Seat;
 use smithay::input::keyboard::{FilterResult, KeyboardHandle, Keycode, XkbConfig};
-use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent, PointerHandle};
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, PointerHandle,
+};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::{wl_seat, wl_shm};
@@ -485,11 +487,13 @@ impl SeatHandler for State {
         &mut self.seat_state
     }
     fn focus_changed(&mut self, _: &smithay::input::Seat<Self>, _: Option<&WlSurface>) {}
-    fn cursor_image(
-        &mut self,
-        _: &smithay::input::Seat<Self>,
-        _: smithay::input::pointer::CursorImageStatus,
-    ) {
+    fn cursor_image(&mut self, _: &smithay::input::Seat<Self>, image: CursorImageStatus) {
+        let name = match image {
+            CursorImageStatus::Hidden => "none",
+            CursorImageStatus::Named(icon) => icon.name(),
+            _ => "default",
+        };
+        self.shared.set_cursor(name);
     }
 }
 
