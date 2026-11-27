@@ -348,6 +348,8 @@ impl Shared {
             "--ozone-platform=wayland",
             "--enable-features=UseOzonePlatform",
             "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
             chromium_profile.as_str(),
         ];
         let (args, envs): (&[&str], Vec<(&str, &str)>) = match kind {
@@ -391,6 +393,14 @@ impl Shared {
 
     pub fn frame(&self, id: u64) -> Option<Arc<Frame>> {
         self.table.lock().expect("window table").frame(id)
+    }
+
+    pub fn terminate_browsers(&self) {
+        let mut children = self.children.lock().expect("children");
+        for process in children.iter_mut() {
+            let _ = process.terminate();
+        }
+        children.clear();
     }
 
     pub fn open_window(&self) -> u64 {
