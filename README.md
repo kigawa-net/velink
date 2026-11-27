@@ -55,8 +55,8 @@ cargo run -p velink-shell
 
 現時点の制限:
 
-- 取り込むのはトップレベルウィンドウと Popup の SHM バッファ（Subsurface は未対応）
-- Popup は親ウィンドウの上に重ねて表示し、ポインタ入力を Popup へ振り分ける
+- トップレベル・Popup・Subsurface の SHM バッファを取得し、子サーフェスは親の上に重ねて表示
+- Popup / Subsurface へのポインタ入力を子サーフェスへ振り分ける
 - キーボード・マウス・ホイールは転送するが、IME・タッチ・ペンは未対応
 - ブラウザが設定した名前付きカーソル（Text / Pointer / Resize など）を Velink 側に反映する
 - `wl_data_device_manager` を提供。ホストとブラウザ間のテキストのコピー＆ペーストに対応

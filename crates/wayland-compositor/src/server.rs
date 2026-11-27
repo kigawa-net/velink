@@ -39,7 +39,10 @@ use smithay::{
     },
     wayland::{
         buffer::BufferHandler,
-        compositor::{CompositorClientState, CompositorHandler, CompositorState, with_states},
+        compositor::{
+            CompositorClientState, CompositorHandler, CompositorState, SUBSURFACE_ROLE,
+            SubsurfaceCachedState, with_states,
+        },
         output::{OutputHandler, OutputManagerState},
         selection::SelectionHandler,
         selection::SelectionSource,
@@ -90,7 +93,8 @@ struct State {
     /// Maps a client surface to the window table entry it belongs to.
     surfaces: HashMap<WlSurface, u64>,
     toplevels: HashMap<u64, ToplevelSurface>,
-    popups: HashMap<u64, PopupSurface>,
+    /// Child surfaces (xdg popups and subsurfaces) by window ID.
+    children: HashMap<u64, WlSurface>,
 }
 
 impl State {
@@ -107,11 +111,7 @@ impl State {
         self.toplevels
             .get(&window)
             .map(|toplevel| toplevel.wl_surface().clone())
-            .or_else(|| {
-                self.popups
-                    .get(&window)
-                    .map(|popup| popup.wl_surface().clone())
-            })
+            .or_else(|| self.children.get(&window).cloned())
     }
 
     fn focus_window(&mut self, window: u64) {
@@ -223,7 +223,7 @@ impl State {
         self.surfaces.retain(|_, window| !removed.contains(window));
         for id in removed {
             self.toplevels.remove(id);
-            self.popups.remove(id);
+            self.children.remove(id);
         }
     }
 
@@ -350,7 +350,7 @@ impl XdgShellHandler for State {
             return;
         };
         self.surfaces.insert(surface.wl_surface().clone(), id);
-        self.popups.insert(id, surface.clone());
+        self.children.insert(id, surface.wl_surface().clone());
         self.output.enter(surface.wl_surface());
         surface.with_pending_state(|state| {
             state.geometry = geometry;
@@ -423,6 +423,26 @@ impl CompositorHandler for State {
             .expect("client state")
             .compositor
     }
+
+    fn new_subsurface(&mut self, surface: &WlSurface, parent: &WlSurface) {
+        let Some(parent_id) = self.surfaces.get(parent).copied() else {
+            return;
+        };
+        let Some(id) = self.shared.open_popup(parent_id, 0, 0) else {
+            return;
+        };
+        self.surfaces.insert(surface.clone(), id);
+        self.children.insert(id, surface.clone());
+        self.output.enter(surface);
+    }
+
+    fn destroyed(&mut self, surface: &WlSurface) {
+        if let Some(id) = self.surfaces.remove(surface) {
+            let removed = self.shared.remove_window(id);
+            self.drop_windows(&removed);
+        }
+    }
+
     fn commit(&mut self, surface: &WlSurface) {
         let window_id = self.surfaces.get(surface).copied();
         let assignment = with_states(surface, |states| {
@@ -455,6 +475,18 @@ impl CompositorHandler for State {
                             captured.format,
                             captured.pixels,
                         );
+                        let location = with_states(surface, |states| {
+                            (states.role == Some(SUBSURFACE_ROLE)).then(|| {
+                                states
+                                    .cached_state
+                                    .get::<SubsurfaceCachedState>()
+                                    .current()
+                                    .location
+                            })
+                        });
+                        if let Some(location) = location {
+                            self.shared.move_popup(window_id, location.x, location.y);
+                        }
                     }
                 }
                 BufferState::Removed => self.shared.set_mapped(window_id, false),
@@ -644,7 +676,7 @@ fn run(
         shared,
         surfaces: HashMap::new(),
         toplevels: HashMap::new(),
-        popups: HashMap::new(),
+        children: HashMap::new(),
     };
     let socket = match socket_name.as_deref() {
         Some(name) => ListeningSocket::bind(name),
