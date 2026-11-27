@@ -1250,6 +1250,17 @@ impl Shell {
                 ContentTarget::InternalPage { .. } => None,
             })
             .collect();
+        let visible: HashSet<TabId> = self
+            .active_browser()
+            .layout()
+            .map(|layout| layout.leaves().into_iter().collect())
+            .unwrap_or_default();
+        let visible_windows: HashSet<u64> = self
+            .active_browser()
+            .visible_tabs()
+            .iter()
+            .filter_map(|tab| external_window_id(tab))
+            .collect();
 
         let mut bound: Vec<(TabId, u64)> = Vec::new();
         let mut associations: Vec<(u64, TabId)> = Vec::new();
@@ -1296,6 +1307,9 @@ impl Shell {
                 }
             }
 
+            if !visible.contains(&tab_id) {
+                continue;
+            }
             let current = self.textures.get(&window.id).map(|entry| entry.generation);
             if current == Some(window.generation) {
                 continue;
@@ -1378,6 +1392,9 @@ impl Shell {
                 continue;
             };
             if !by_id.get(&root).is_some_and(|info| !info.popup) {
+                continue;
+            }
+            if !visible_windows.contains(&root) {
                 continue;
             }
             popups.entry(root).or_default().push(PopupInfo {
