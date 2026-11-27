@@ -34,6 +34,7 @@ cargo run -p velink-shell
 
 Workspace、タブ、分割レイアウト、フォーカスは `~/.config/velink/session.json`（`XDG_CONFIG_HOME` を尊重）に
 保存され、次回起動時に復元されます。外部ブラウザのプロセスは復元せず、タブは「closed」として表示します。
+閉じたブラウザタブは **Reopen in Firefox / Chromium** から同じタブで開き直せます。
 
 この段階では内部タブのページ内容は描画されません。URL はタブに保持され、Web Engine（Phase 05）は
 未接続であることを画面に明示します。外部ブラウザのタブは下記の Phase 2 経路で映像を表示します。

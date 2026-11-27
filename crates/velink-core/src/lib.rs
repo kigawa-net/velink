@@ -60,6 +60,8 @@ pub enum ContentTarget {
         surface_id: Option<SurfaceId>,
         /// Requested URL. The browser itself owns the live address after launch.
         url: String,
+        /// Browser used for this tab, when known.
+        browser: Option<BrowserKind>,
     },
     /// A page rendered by the shell itself. The Velink web engine is not wired
     /// up yet, so these tabs currently show the internal start page or a

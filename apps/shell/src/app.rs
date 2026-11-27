@@ -73,6 +73,7 @@ enum PaneContent {
         size: (u32, u32),
         closed: bool,
         popups: Vec<PopupView>,
+        browser: Option<BrowserKind>,
     },
 }
 
@@ -306,6 +307,7 @@ impl Shell {
         window: Option<u64>,
         url: String,
         title: String,
+        browser: Option<BrowserKind>,
     ) -> TabId {
         self.next_tab_id += 1;
         self.next_content_id += 1;
@@ -321,6 +323,7 @@ impl Shell {
                 window_id: window.map(ManagedWindowId),
                 surface_id: window.map(SurfaceId),
                 url,
+                browser,
             },
         };
         self.workspaces
@@ -330,6 +333,80 @@ impl Shell {
             .add_tab(tab)
             .expect("tab IDs are allocated monotonically");
         id
+    }
+
+    fn reopen_tab(&mut self, tab_id: TabId, browser: BrowserKind) {
+        let Some((url, old_window)) = self.active_browser().tab(tab_id).and_then(|tab| {
+            matches!(tab.target, ContentTarget::ExternalBrowser { .. }).then(|| {
+                (
+                    tab.target.url().unwrap_or("about:blank").to_owned(),
+                    external_window_id(tab),
+                )
+            })
+        }) else {
+            return;
+        };
+        if self.session.is_none() {
+            match BrowserSession::start() {
+                Ok(session) => self.session = Some(session),
+                Err(error) => {
+                    self.toast(format!("Browser runtime unavailable: {error}"));
+                    return;
+                }
+            }
+        }
+        let ipc_browser = match browser {
+            BrowserKind::Firefox => velink_ipc::Browser::Firefox,
+            BrowserKind::Chromium => velink_ipc::Browser::Chromium,
+        };
+        let launch = match self
+            .session
+            .as_mut()
+            .expect("session was created above")
+            .client()
+            .launch(ipc_browser, &url)
+        {
+            Ok(launch) => launch,
+            Err(error) => {
+                self.session = None;
+                self.toast(format!(
+                    "Could not start {}: {error}",
+                    browser_name(browser)
+                ));
+                return;
+            }
+        };
+        if let Some(window) = old_window {
+            self.textures.remove(&window);
+        }
+        self.window_tabs.retain(|_, tab| *tab != tab_id);
+        if let Some(tab) = self
+            .workspaces
+            .active_mut()
+            .expect("the shell always has an active workspace")
+            .browser
+            .tab_mut(tab_id)
+        {
+            tab.title = format!("{}: starting", browser_name(browser));
+            if let ContentTarget::ExternalBrowser {
+                launch_request_id,
+                window_id,
+                surface_id,
+                browser: tab_browser,
+                ..
+            } = &mut tab.target
+            {
+                *launch_request_id = LaunchRequestId(launch);
+                *window_id = None;
+                *surface_id = None;
+                *tab_browser = Some(browser);
+            }
+        }
+        self.closed_tabs.remove(&tab_id);
+        self.last_resize.remove(&tab_id);
+        self.activate_tab(tab_id);
+        self.toast(format!("Reopening in {}", browser_name(browser)));
+        self.chrome_hold_until = self.now + 1.2;
     }
 
     fn open_browser(&mut self, kind: BrowserKind) {
@@ -369,6 +446,7 @@ impl Shell {
             None,
             url,
             format!("{}: starting", browser_name(kind)),
+            Some(kind),
         );
         self.activate_tab(tab);
         self.toast(format!("Starting {}...", browser_name(kind)));
@@ -609,6 +687,7 @@ impl Shell {
             }
             Action::CloseTab(id) => self.close_tab(id),
             Action::ActivateTab(id) => self.activate_tab(id),
+            Action::ReopenTab { tab, browser } => self.reopen_tab(tab, browser),
             Action::NextTab => self.cycle_tab(1),
             Action::PreviousTab => self.cycle_tab(-1),
             Action::FocusUrl => self.open_palette(PaletteMode::Url),
@@ -869,7 +948,8 @@ impl Shell {
             } else {
                 window.title.clone()
             };
-            let tab = self.add_external_tab(0, Some(window.id), "about:blank".to_owned(), title);
+            let tab =
+                self.add_external_tab(0, Some(window.id), "about:blank".to_owned(), title, None);
             self.window_tabs.insert(window.id, tab);
         }
 
@@ -1287,7 +1367,12 @@ impl Shell {
                     ContentTarget::InternalPage { url } => {
                         PaneContent::Internal { url: url.clone() }
                     }
-                    ContentTarget::ExternalBrowser { url, window_id, .. } => {
+                    ContentTarget::ExternalBrowser {
+                        url,
+                        window_id,
+                        browser,
+                        ..
+                    } => {
                         let window = window_id.map(|id| id.0);
                         let texture = window.and_then(|id| self.textures.get(&id));
                         let popups = window.map(|id| self.popup_views(id)).unwrap_or_default();
@@ -1297,6 +1382,7 @@ impl Shell {
                             size: texture.map(|entry| entry.size).unwrap_or((0, 0)),
                             closed: self.closed_tabs.contains(&tab.id),
                             popups,
+                            browser: *browser,
                         }
                     }
                 };
@@ -1809,8 +1895,11 @@ fn draw_page(
             ..
         } => draw_texture_page(ui, rect, *texture, *size, popups),
         PaneContent::External {
-            url, closed: true, ..
-        } => draw_closed_page(ui, rect, title, url, tab_id, pending),
+            url,
+            closed: true,
+            browser,
+            ..
+        } => draw_closed_page(ui, rect, title, url, tab_id, *browser, pending),
         PaneContent::External {
             url, texture: None, ..
         } => draw_starting_page(ui, rect, title, url, tab_id, pending),
@@ -1911,6 +2000,7 @@ fn draw_closed_page(
     title: &str,
     url: &str,
     tab_id: TabId,
+    browser: Option<BrowserKind>,
     pending: &mut Option<Action>,
 ) {
     ui.add_space(48.0);
@@ -1925,10 +2015,32 @@ fn draw_closed_page(
                 .size(12.0)
                 .color(DIM),
         );
-        ui.add_space(18.0);
-        if ui.button("Close tab").clicked() {
-            *pending = Some(Action::CloseTab(tab_id));
+        if let Some(browser) = browser {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("Last browser: {}", browser_name(browser)))
+                    .size(10.0)
+                    .color(FAINT),
+            );
         }
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            if ui.button("Reopen in Firefox").clicked() {
+                *pending = Some(Action::ReopenTab {
+                    tab: tab_id,
+                    browser: BrowserKind::Firefox,
+                });
+            }
+            if ui.button("Reopen in Chromium").clicked() {
+                *pending = Some(Action::ReopenTab {
+                    tab: tab_id,
+                    browser: BrowserKind::Chromium,
+                });
+            }
+            if ui.button("Close tab").clicked() {
+                *pending = Some(Action::CloseTab(tab_id));
+            }
+        });
     });
 }
 

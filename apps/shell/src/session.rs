@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use velink_core::{
-    ContentId, ContentTarget, LaunchRequestId, LayoutNode, RuntimeInstanceId, SplitAxis, Tab,
-    TabId, WorkspaceSet,
+    BrowserKind, ContentId, ContentTarget, LaunchRequestId, LayoutNode, RuntimeInstanceId,
+    SplitAxis, Tab, TabId, WorkspaceSet,
 };
 
 pub const VERSION: u32 = 1;
@@ -47,6 +47,13 @@ pub enum TabKind {
     Browser,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserSnapshot {
+    Firefox,
+    Chromium,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TabSnapshot {
     pub id: u64,
@@ -56,6 +63,8 @@ pub struct TabSnapshot {
     pub url: String,
     #[serde(default)]
     pub launch: Option<u64>,
+    #[serde(default)]
+    pub browser: Option<BrowserSnapshot>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,18 +159,23 @@ pub fn snapshot(
                 .tabs_in_order()
                 .into_iter()
                 .map(|tab| {
-                    let (kind, url, launch) = match &tab.target {
+                    let (kind, url, launch, browser) = match &tab.target {
                         ContentTarget::InternalPage { url } => {
-                            (TabKind::Internal, url.clone(), None)
+                            (TabKind::Internal, url.clone(), None, None)
                         }
                         ContentTarget::ExternalBrowser {
                             launch_request_id,
                             url,
+                            browser,
                             ..
                         } => (
                             TabKind::Browser,
                             url.clone(),
                             (launch_request_id.0 != 0).then_some(launch_request_id.0),
+                            browser.map(|browser| match browser {
+                                BrowserKind::Firefox => BrowserSnapshot::Firefox,
+                                BrowserKind::Chromium => BrowserSnapshot::Chromium,
+                            }),
                         ),
                     };
                     TabSnapshot {
@@ -170,6 +184,7 @@ pub fn snapshot(
                         kind,
                         url,
                         launch,
+                        browser,
                     }
                 })
                 .collect();
@@ -230,6 +245,10 @@ pub fn restore(snapshot: &SessionSnapshot) -> Option<Restored> {
                         window_id: None,
                         surface_id: None,
                         url: tab.url.clone(),
+                        browser: tab.browser.map(|browser| match browser {
+                            BrowserSnapshot::Firefox => BrowserKind::Firefox,
+                            BrowserSnapshot::Chromium => BrowserKind::Chromium,
+                        }),
                     }
                 }
             };
@@ -338,6 +357,7 @@ mod tests {
                         window_id: Some(ManagedWindowId(3)),
                         surface_id: Some(SurfaceId(3)),
                         url: "https://example.com/".into(),
+                        browser: Some(BrowserKind::Firefox),
                     },
                 })
                 .unwrap();
@@ -382,6 +402,13 @@ mod tests {
         );
         assert_eq!(restored.next_tab_id, 5);
         assert_eq!(restored.next_content_id, 6);
+        let tab = workspace.browser.tab(TabId(2)).unwrap();
+        match &tab.target {
+            ContentTarget::ExternalBrowser { browser, .. } => {
+                assert_eq!(*browser, Some(BrowserKind::Firefox));
+            }
+            _ => panic!("expected an external browser tab"),
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub enum Action {
     CloseFocusedTab,
     CloseTab(TabId),
     ActivateTab(TabId),
+    ReopenTab { tab: TabId, browser: BrowserKind },
     OpenBrowser(BrowserKind),
     NextTab,
     PreviousTab,
