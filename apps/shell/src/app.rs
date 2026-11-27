@@ -18,6 +18,7 @@ use velink_core::{
     SplitAxis, SurfaceId, Tab, TabId, Workspace, WorkspaceId, WorkspaceSet,
 };
 
+use crate::bookmarks::{self, Bookmarks};
 use crate::browser::BrowserSession;
 use crate::commands::{self, Action, Palette, PaletteItem, PaletteMode};
 use crate::history::{self, History};
@@ -119,6 +120,8 @@ pub struct Shell {
     dragging_tab: Option<TabId>,
     history: History,
     history_path: PathBuf,
+    bookmarks: Bookmarks,
+    bookmarks_path: PathBuf,
 }
 
 impl Shell {
@@ -127,6 +130,8 @@ impl Shell {
         let session_path = session::path();
         let history_path = history::path();
         let history = History::load(&history_path);
+        let bookmarks_path = bookmarks::path();
+        let bookmarks = Bookmarks::load(&bookmarks_path);
         let restored =
             session::load(&session_path).and_then(|snapshot| session::restore(&snapshot));
         let (workspaces, focused, closed, next_tab_id, next_content_id) = match restored {
@@ -172,6 +177,8 @@ impl Shell {
             dragging_tab: None,
             history,
             history_path,
+            bookmarks,
+            bookmarks_path,
         };
         if shell
             .workspaces
@@ -251,6 +258,30 @@ impl Shell {
             }
         }
         ctx.set_cursor_icon(egui_cursor(&self.cursor_name));
+    }
+
+    fn toggle_bookmark(&mut self) {
+        let Some(url) = self.focused_url() else {
+            self.toast("No URL to bookmark".to_owned());
+            return;
+        };
+        if url == START_URL || url == "about:blank" {
+            self.toast("Nothing to bookmark".to_owned());
+            return;
+        }
+        let title = self
+            .focused_tab()
+            .map(|tab| tab.title.clone())
+            .unwrap_or_else(|| navigation::title_for(&url));
+        let added = self.bookmarks.toggle(&title, &url);
+        if let Err(error) = self.bookmarks.save(&self.bookmarks_path) {
+            eprintln!("velink: could not save bookmarks: {error}");
+        }
+        self.toast(if added {
+            format!("Bookmarked {url}")
+        } else {
+            "Bookmark removed".to_owned()
+        });
     }
 
     fn record_history(&mut self, url: &str) {
@@ -817,12 +848,20 @@ impl Shell {
                 }
             }
             Action::ToggleSecurity => self.show_security = !self.show_security,
+            Action::ToggleBookmark => self.toggle_bookmark(),
             Action::ClearHistory => {
                 self.history.clear();
                 if let Err(error) = self.history.save(&self.history_path) {
                     eprintln!("velink: could not save history: {error}");
                 }
                 self.toast("History cleared".to_owned());
+            }
+            Action::ClearBookmarks => {
+                self.bookmarks.clear();
+                if let Err(error) = self.bookmarks.save(&self.bookmarks_path) {
+                    eprintln!("velink: could not save bookmarks: {error}");
+                }
+                self.toast("Bookmarks cleared".to_owned());
             }
             Action::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
         }
@@ -858,6 +897,8 @@ impl Shell {
             self.split(SplitAxis::Vertical);
         } else if pressed(ctx, ctrl_shift, Key::S) {
             self.show_security = !self.show_security;
+        } else if pressed(ctx, ctrl_shift, Key::B) {
+            self.toggle_bookmark();
         } else if pressed(ctx, ctrl_shift, Key::ArrowLeft) {
             self.move_tab(-1);
         } else if pressed(ctx, ctrl_shift, Key::ArrowRight) {
@@ -1876,6 +1917,11 @@ impl Shell {
         ));
         items.extend(commands::history_items(
             self.history
+                .recent(20)
+                .map(|entry| (entry.title.clone(), entry.url.clone())),
+        ));
+        items.extend(commands::bookmark_items(
+            self.bookmarks
                 .recent(20)
                 .map(|entry| (entry.title.clone(), entry.url.clone())),
         ));

@@ -27,7 +27,9 @@ pub enum Action {
     NextWorkspace,
     PreviousWorkspace,
     ToggleSecurity,
+    ToggleBookmark,
     ClearHistory,
+    ClearBookmarks,
     Quit,
 }
 
@@ -116,7 +118,9 @@ pub fn static_items() -> Vec<PaletteItem> {
         PaletteItem::new("Next Workspace", "", Action::NextWorkspace),
         PaletteItem::new("Previous Workspace", "", Action::PreviousWorkspace),
         PaletteItem::new("Security Details", "Ctrl+Shift+S", Action::ToggleSecurity),
+        PaletteItem::new("Toggle Bookmark", "Ctrl+Shift+B", Action::ToggleBookmark),
         PaletteItem::new("Clear History", "", Action::ClearHistory),
+        PaletteItem::new("Clear Bookmarks", "", Action::ClearBookmarks),
         PaletteItem::new("Quit Velink", "Ctrl+Q", Action::Quit),
     ]
 }
@@ -193,6 +197,19 @@ pub fn history_items(entries: impl Iterator<Item = (String, String)>) -> Vec<Pal
         .map(|(title, url)| {
             PaletteItem::new(
                 format!("History: {title}"),
+                url.clone(),
+                Action::Navigate(url),
+            )
+        })
+        .collect()
+}
+
+/// Bookmark entries, newest first.
+pub fn bookmark_items(entries: impl Iterator<Item = (String, String)>) -> Vec<PaletteItem> {
+    entries
+        .map(|(title, url)| {
+            PaletteItem::new(
+                format!("Bookmark: {title}"),
                 url.clone(),
                 Action::Navigate(url),
             )

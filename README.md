@@ -42,6 +42,9 @@ Workspace、タブ、分割レイアウト、フォーカスは `~/.config/velin
 開いた URL は `~/.config/velink/history.json` に記録され、Command Palette の
 **History: …** から再利用できます（外部ブラウザ内部の履歴は取得しません）。
 
+`Ctrl+Shift+B` で現在のタブをブックマークできます（`~/.config/velink/bookmarks.json`）。
+ブックマークは Command Palette の **Bookmark: …** から開けます。
+
 この段階では内部タブのページ内容は描画されません。URL はタブに保持され、Web Engine（Phase 05）は
 未接続であることを画面に明示します。外部ブラウザのタブは下記の Phase 2 経路で映像を表示します。
 
