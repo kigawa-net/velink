@@ -129,6 +129,7 @@ pub struct Shell {
     settings_firefox: String,
     settings_chromium: String,
     fullscreen: bool,
+    pending_launches: HashMap<TabId, f64>,
 }
 
 impl Shell {
@@ -196,6 +197,7 @@ impl Shell {
             settings_firefox,
             settings_chromium,
             fullscreen: false,
+            pending_launches: HashMap::new(),
         };
         if shell
             .workspaces
@@ -308,6 +310,7 @@ impl Shell {
         self.input_focus = None;
         self.sent_modifiers = [false; 4];
         self.pointer_inside = false;
+        self.pending_launches.clear();
         let tabs: Vec<TabId> = self
             .workspaces
             .iter()
@@ -442,6 +445,29 @@ impl Shell {
         if let Err(error) = self.history.save(&self.history_path) {
             eprintln!("velink: could not save history: {error}");
         }
+    }
+
+    fn expire_launches(&mut self) {
+        if self.pending_launches.is_empty() {
+            return;
+        }
+        let expired: Vec<TabId> = self
+            .pending_launches
+            .iter()
+            .filter(|(_, deadline)| self.now >= **deadline)
+            .map(|(tab, _)| *tab)
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        for tab in &expired {
+            self.pending_launches.remove(tab);
+            self.closed_tabs.insert(*tab);
+        }
+        self.toast(format!(
+            "{} browser tab(s) did not create a window; see VELINK_BROWSER_LOG=1",
+            expired.len()
+        ));
     }
 
     fn update_persistence(&mut self) {
@@ -606,6 +632,7 @@ impl Shell {
         }
         self.closed_tabs.remove(&tab_id);
         self.last_resize.remove(&tab_id);
+        self.pending_launches.insert(tab_id, self.now + 30.0);
         self.activate_tab(tab_id);
         self.toast(format!("Reopening in {}", browser_name(browser)));
         self.chrome_hold_until = self.now + 1.2;
@@ -651,6 +678,7 @@ impl Shell {
             Some(kind),
         );
         self.record_history(&url);
+        self.pending_launches.insert(tab, self.now + 30.0);
         self.activate_tab(tab);
         self.toast(format!("Starting {}...", browser_name(kind)));
         self.chrome_hold_until = self.now + 1.5;
@@ -685,6 +713,7 @@ impl Shell {
         }
         self.last_resize.remove(&id);
         self.closed_tabs.remove(&id);
+        self.pending_launches.remove(&id);
         self.window_tabs.retain(|_, tab| *tab != id);
 
         let was_focused = self.focused == Some(id);
@@ -848,6 +877,7 @@ impl Shell {
                     }
                     self.last_resize.remove(&tab);
                     self.closed_tabs.remove(&tab);
+                    self.pending_launches.remove(&tab);
                     self.window_tabs.retain(|_, bound| *bound != tab);
                 }
                 if was_active {
@@ -1236,6 +1266,9 @@ impl Shell {
                 continue;
             };
             self.closed_tabs.remove(&tab_id);
+            if window.generation > 0 {
+                self.pending_launches.remove(&tab_id);
+            }
             bound.push((tab_id, window.id));
 
             {
@@ -2156,6 +2189,7 @@ impl eframe::App for Shell {
         self.sync_host_clipboard(ctx);
         self.capture_input(ctx);
         self.sync_cursor(ctx);
+        self.expire_launches();
         self.draw_content(ctx);
         self.draw_security(ctx);
         if self.chrome_visible(ctx) {

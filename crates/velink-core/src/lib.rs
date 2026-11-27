@@ -216,6 +216,7 @@ pub enum ModelError {
 pub enum LaunchError {
     InvalidRequest(ModelError),
     ExecutableNotFound(Vec<String>),
+    SnapBrowser(std::path::PathBuf),
     Spawn(std::io::Error),
 }
 
@@ -230,6 +231,12 @@ impl std::fmt::Display for LaunchError {
                     candidates.join(", ")
                 )
             }
+            Self::SnapBrowser(path) => write!(
+                f,
+                "{} is a snap-packaged browser and cannot access Velink's Wayland socket; \
+                 install a deb/official build or set VELINK_FIREFOX_BIN / VELINK_CHROMIUM_BIN",
+                path.display()
+            ),
             Self::Spawn(error) => write!(f, "failed to launch browser: {error}"),
         }
     }
@@ -300,6 +307,9 @@ pub fn launch_local_browser_with(
         .ok_or_else(|| {
             LaunchError::ExecutableNotFound(candidates.iter().map(|s| (*s).to_owned()).collect())
         })?;
+    if is_snap_wrapper(&executable) {
+        return Err(LaunchError::SnapBrowser(executable));
+    }
 
     let mut command = Command::new(executable);
     command.envs(envs.iter().copied());
@@ -322,6 +332,25 @@ pub fn launch_local_browser_with(
         .stderr(browser_stderr);
     let child = command.spawn().map_err(LaunchError::Spawn)?;
     Ok(BrowserProcess { child })
+}
+
+fn is_snap_wrapper(path: &std::path::Path) -> bool {
+    use std::io::Read;
+
+    let text = path.to_string_lossy();
+    if text.starts_with("/snap/") || text.contains("/snap/bin/") {
+        return true;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buffer = [0_u8; 8192];
+    let Ok(read) = file.read(&mut buffer) else {
+        return false;
+    };
+    String::from_utf8_lossy(&buffer[..read])
+        .lines()
+        .any(|line| line.contains("/snap/bin/"))
 }
 
 fn executable_on_path(name: &str) -> Option<std::path::PathBuf> {
@@ -669,6 +698,16 @@ impl WorkspaceSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snap_wrappers_are_detected() {
+        assert!(is_snap_wrapper(std::path::Path::new("/snap/bin/firefox")));
+        let path =
+            std::env::temp_dir().join(format!("velink-snap-wrapper-{}.sh", std::process::id()));
+        std::fs::write(&path, "#!/bin/sh\nexec /snap/bin/firefox \"$@\"\n").unwrap();
+        assert!(is_snap_wrapper(&path));
+        let _ = std::fs::remove_file(&path);
+    }
 
     fn internal_tab(id: u64, url: &str) -> Tab {
         Tab {

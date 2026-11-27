@@ -82,8 +82,9 @@ cargo run -p velink-shell
   `Ctrl+L` → 文字入力 → Enter を合成して移動する（US 配列で入力できる ASCII のみ）
 - ブラウザが追加で開いたトップレベルウィンドウは自動的に別タブになる
 - ウィンドウのリサイズはペインサイズに追従
-- Ubuntu の snap 版 Firefox / Chromium は独自の Wayland ソケットへ接続できないため、
-  deb 版または公式ビルドのブラウザを使用する（snap では起動してもウィンドウが届かない）
+- Ubuntu の snap 版 Firefox / Chromium は起動時に検出してエラーを表示する。
+  deb 版・公式ビルドを使うか、設定（または `VELINK_FIREFOX_BIN` / `VELINK_CHROMIUM_BIN`）でパスを指定する
+- ブラウザが 30 秒以内にウィンドウを作らない場合はタブを closed にし、診断を促す
 - Chromium は SHM 経路を使うため `--disable-gpu` で起動する
 - ブラウザの標準エラーを確認するには `VELINK_BROWSER_LOG=1` を設定する
 
