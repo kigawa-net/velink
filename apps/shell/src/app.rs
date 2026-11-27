@@ -939,6 +939,12 @@ impl Shell {
                     .unwrap_or_default();
                 Palette::url(prefill)
             }
+            PaletteMode::WorkspaceName => Palette::workspace_name(
+                self.workspaces
+                    .active()
+                    .map(|workspace| workspace.name.clone())
+                    .unwrap_or_default(),
+            ),
         });
         self.chrome_open = true;
     }
@@ -991,6 +997,24 @@ impl Shell {
             }
             Action::ToggleSecurity => self.show_security = !self.show_security,
             Action::ToggleBookmark => self.toggle_bookmark(),
+            Action::RenameWorkspacePrompt => {
+                let name = self
+                    .workspaces
+                    .active()
+                    .map(|workspace| workspace.name.clone())
+                    .unwrap_or_default();
+                self.palette = Some(Palette::workspace_name(name));
+                self.chrome_open = true;
+            }
+            Action::RenameWorkspace(name) => {
+                let Some(id) = self.workspaces.active_id() else {
+                    return;
+                };
+                match self.workspaces.rename(id, &name) {
+                    Ok(()) => self.toast("Workspace renamed".to_owned()),
+                    Err(_) => self.toast("Workspace name must not be empty".to_owned()),
+                }
+            }
             Action::OpenSettings => {
                 self.palette = None;
                 self.settings_firefox = self.settings.firefox_bin.clone().unwrap_or_default();
@@ -1064,6 +1088,14 @@ impl Shell {
             self.show_security = !self.show_security;
         } else if pressed(ctx, ctrl_shift, Key::B) {
             self.toggle_bookmark();
+        } else if pressed(ctx, ctrl_shift, Key::R) {
+            let name = self
+                .workspaces
+                .active()
+                .map(|workspace| workspace.name.clone())
+                .unwrap_or_default();
+            self.palette = Some(Palette::workspace_name(name));
+            self.chrome_open = true;
         } else if pressed(ctx, ctrl_shift, Key::ArrowLeft) {
             self.move_tab(-1);
         } else if pressed(ctx, ctrl_shift, Key::ArrowRight) {
@@ -2599,6 +2631,7 @@ fn draw_palette(
                     let hint = match palette.mode {
                         PaletteMode::Command => "Type a command...",
                         PaletteMode::Url => "Enter a URL or hostname...",
+                        PaletteMode::WorkspaceName => "Workspace name...",
                     };
                     let response = ui.add(
                         TextEdit::singleline(&mut palette.query)
@@ -2660,6 +2693,14 @@ fn draw_palette(
                                 );
                             }
                         }
+                        PaletteMode::WorkspaceName => {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Enter  rename     Esc  cancel")
+                                    .size(10.0)
+                                    .color(FAINT),
+                            );
+                        }
                     }
                 });
         });
@@ -2673,6 +2714,9 @@ fn draw_palette(
                 .get(palette.selected)
                 .map(|item| item.action.clone()),
             PaletteMode::Url => Some(Action::Navigate(palette.query.trim().to_owned())),
+            PaletteMode::WorkspaceName => {
+                Some(Action::RenameWorkspace(palette.query.trim().to_owned()))
+            }
         };
     }
     None

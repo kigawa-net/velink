@@ -12,11 +12,13 @@ pub struct BrowserSession {
     child: Child,
     client: Client,
     socket: PathBuf,
+    private_runtime: Option<PathBuf>,
 }
 
 impl BrowserSession {
     pub fn start(settings: &Settings) -> Result<Self, String> {
-        let socket = socket_path();
+        let (runtime, private_runtime) = runtime_directory()?;
+        let socket = runtime.join(format!("velink-compositor-{}.sock", std::process::id()));
         if let Some(parent) = socket.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
@@ -27,6 +29,7 @@ impl BrowserSession {
         command
             .arg("--socket")
             .arg(&socket)
+            .env("XDG_RUNTIME_DIR", &runtime)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
@@ -48,6 +51,7 @@ impl BrowserSession {
                         child,
                         client,
                         socket,
+                        private_runtime: private_runtime.then_some(runtime),
                     });
                 }
                 Err(error) => {
@@ -74,14 +78,28 @@ impl Drop for BrowserSession {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.socket);
+        if let Some(runtime) = &self.private_runtime {
+            let _ = std::fs::remove_dir_all(runtime);
+        }
     }
 }
 
-fn socket_path() -> PathBuf {
-    let directory = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    directory.join(format!("velink-compositor-{}.sock", std::process::id()))
+fn runtime_directory() -> Result<(PathBuf, bool), String> {
+    if let Some(directory) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let directory = PathBuf::from(directory);
+        if directory.is_dir() {
+            return Ok((directory, false));
+        }
+    }
+    let directory = std::env::temp_dir().join(format!("velink-runtime-{}", std::process::id()));
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok((directory, true))
 }
 
 fn compositor_binary() -> Result<PathBuf, String> {

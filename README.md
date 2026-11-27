@@ -29,6 +29,7 @@ cargo run -p velink-shell
 | タブを指定 | `Ctrl+1`〜`Ctrl+9` |
 | 右 / 下に分割 | `Ctrl+D` / `Ctrl+Shift+D` |
 | 新しい Workspace | `Ctrl+Shift+N` |
+| Workspace 名を変更 | `Ctrl+Shift+R` |
 | セキュリティ情報 | `Ctrl+Shift+S` |
 | 設定 | `Ctrl+,` |
 | フルスクリーン | `F11` |

@@ -28,6 +28,8 @@ pub enum Action {
     PreviousWorkspace,
     ToggleSecurity,
     ToggleBookmark,
+    RenameWorkspacePrompt,
+    RenameWorkspace(String),
     OpenSettings,
     ToggleFullscreen,
     ClearHistory,
@@ -56,6 +58,7 @@ impl PaletteItem {
 pub enum PaletteMode {
     Command,
     Url,
+    WorkspaceName,
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +82,15 @@ impl Palette {
     pub fn url(prefill: String) -> Self {
         Self {
             mode: PaletteMode::Url,
+            query: prefill,
+            selected: 0,
+            focus_pending: true,
+        }
+    }
+
+    pub fn workspace_name(prefill: String) -> Self {
+        Self {
+            mode: PaletteMode::WorkspaceName,
             query: prefill,
             selected: 0,
             focus_pending: true,
@@ -121,6 +133,11 @@ pub fn static_items() -> Vec<PaletteItem> {
         PaletteItem::new("Previous Workspace", "", Action::PreviousWorkspace),
         PaletteItem::new("Security Details", "Ctrl+Shift+S", Action::ToggleSecurity),
         PaletteItem::new("Toggle Bookmark", "Ctrl+Shift+B", Action::ToggleBookmark),
+        PaletteItem::new(
+            "Rename Workspace",
+            "Ctrl+Shift+R",
+            Action::RenameWorkspacePrompt,
+        ),
         PaletteItem::new("Settings", "Ctrl+,", Action::OpenSettings),
         PaletteItem::new("Toggle Fullscreen", "F11", Action::ToggleFullscreen),
         PaletteItem::new("Clear History", "", Action::ClearHistory),
