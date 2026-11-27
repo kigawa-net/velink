@@ -1,6 +1,7 @@
 mod app;
 mod browser;
 mod commands;
+mod history;
 mod keymap;
 mod layout;
 mod navigation;

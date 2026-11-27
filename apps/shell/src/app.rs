@@ -20,6 +20,7 @@ use velink_core::{
 
 use crate::browser::BrowserSession;
 use crate::commands::{self, Action, Palette, PaletteItem, PaletteMode};
+use crate::history::{self, History};
 use crate::keymap;
 use crate::layout;
 use crate::navigation::{self, START_URL};
@@ -116,12 +117,16 @@ pub struct Shell {
     next_cursor_check: f64,
     cursor_name: String,
     dragging_tab: Option<TabId>,
+    history: History,
+    history_path: PathBuf,
 }
 
 impl Shell {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_theme(&cc.egui_ctx);
         let session_path = session::path();
+        let history_path = history::path();
+        let history = History::load(&history_path);
         let restored =
             session::load(&session_path).and_then(|snapshot| session::restore(&snapshot));
         let (workspaces, focused, closed, next_tab_id, next_content_id) = match restored {
@@ -165,6 +170,8 @@ impl Shell {
             next_cursor_check: 0.0,
             cursor_name: "default".to_owned(),
             dragging_tab: None,
+            history,
+            history_path,
         };
         if shell
             .workspaces
@@ -244,6 +251,13 @@ impl Shell {
             }
         }
         ctx.set_cursor_icon(egui_cursor(&self.cursor_name));
+    }
+
+    fn record_history(&mut self, url: &str) {
+        self.history.record(&navigation::title_for(url), url);
+        if let Err(error) = self.history.save(&self.history_path) {
+            eprintln!("velink: could not save history: {error}");
+        }
     }
 
     fn update_persistence(&mut self) {
@@ -379,6 +393,7 @@ impl Shell {
                 return;
             }
         };
+        self.record_history(&url);
         if let Some(window) = old_window {
             self.textures.remove(&window);
         }
@@ -447,10 +462,11 @@ impl Shell {
         let tab = self.add_external_tab(
             launch,
             None,
-            url,
+            url.clone(),
             format!("{}: starting", browser_name(kind)),
             Some(kind),
         );
+        self.record_history(&url);
         self.activate_tab(tab);
         self.toast(format!("Starting {}...", browser_name(kind)));
         self.chrome_hold_until = self.now + 1.5;
@@ -676,6 +692,7 @@ impl Shell {
         };
         let Some(focused) = self.focused else {
             self.open_internal_tab(&url);
+            self.record_history(&url);
             self.toast(format!("Opened {url}"));
             return;
         };
@@ -716,6 +733,7 @@ impl Shell {
                             *tab_url = url.clone();
                         }
                     }
+                    self.record_history(&url);
                     self.toast(format!("Navigating to {url}"));
                 }
                 Err(error) => {
@@ -734,6 +752,7 @@ impl Shell {
             tab.title = navigation::title_for(&url);
             tab.target = ContentTarget::InternalPage { url: url.clone() };
         }
+        self.record_history(&url);
         self.toast(format!("Requested {url} (web engine not connected)"));
     }
 
@@ -798,6 +817,13 @@ impl Shell {
                 }
             }
             Action::ToggleSecurity => self.show_security = !self.show_security,
+            Action::ClearHistory => {
+                self.history.clear();
+                if let Err(error) = self.history.save(&self.history_path) {
+                    eprintln!("velink: could not save history: {error}");
+                }
+                self.toast("History cleared".to_owned());
+            }
             Action::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
         }
     }
@@ -1847,6 +1873,11 @@ impl Shell {
                 .tabs_in_order()
                 .iter()
                 .map(|tab| (tab.id, tab.title.clone(), Some(tab.id) == self.focused)),
+        ));
+        items.extend(commands::history_items(
+            self.history
+                .recent(20)
+                .map(|entry| (entry.title.clone(), entry.url.clone())),
         ));
         let Some(palette) = &mut self.palette else {
             return;

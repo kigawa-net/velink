@@ -27,6 +27,7 @@ pub enum Action {
     NextWorkspace,
     PreviousWorkspace,
     ToggleSecurity,
+    ClearHistory,
     Quit,
 }
 
@@ -115,6 +116,7 @@ pub fn static_items() -> Vec<PaletteItem> {
         PaletteItem::new("Next Workspace", "", Action::NextWorkspace),
         PaletteItem::new("Previous Workspace", "", Action::PreviousWorkspace),
         PaletteItem::new("Security Details", "Ctrl+Shift+S", Action::ToggleSecurity),
+        PaletteItem::new("Clear History", "", Action::ClearHistory),
         PaletteItem::new("Quit Velink", "Ctrl+Q", Action::Quit),
     ]
 }
@@ -183,6 +185,19 @@ pub fn dynamic_items(
         ));
     }
     items
+}
+
+/// History entries, newest first.
+pub fn history_items(entries: impl Iterator<Item = (String, String)>) -> Vec<PaletteItem> {
+    entries
+        .map(|(title, url)| {
+            PaletteItem::new(
+                format!("History: {title}"),
+                url.clone(),
+                Action::Navigate(url),
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
