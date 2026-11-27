@@ -23,7 +23,8 @@ use smithay::{
     input::{SeatHandler, SeatState},
 };
 use smithay::{
-    delegate_compositor, delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell,
+    delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
+    delegate_xdg_shell,
     reexports::wayland_server::{
         Client, Display, ListeningSocket,
         backend::{ClientData, ClientId, DisconnectReason},
@@ -33,6 +34,10 @@ use smithay::{
         buffer::BufferHandler,
         compositor::{CompositorClientState, CompositorHandler, CompositorState, with_states},
         output::{OutputHandler, OutputManagerState},
+        selection::SelectionHandler,
+        selection::data_device::{
+            ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+        },
         shell::xdg::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
             XdgToplevelSurfaceData,
@@ -67,6 +72,7 @@ struct State {
     focused_window: Option<u64>,
     output: Output,
     _output_manager: OutputManagerState,
+    data_device: DataDeviceState,
     shared: Arc<Shared>,
     /// Maps a client surface to the window table entry it belongs to.
     surfaces: HashMap<WlSurface, u64>,
@@ -215,6 +221,16 @@ impl ShmHandler for State {
     }
 }
 impl OutputHandler for State {}
+impl ClientDndGrabHandler for State {}
+impl ServerDndGrabHandler for State {}
+impl SelectionHandler for State {
+    type SelectionUserData = ();
+}
+impl DataDeviceHandler for State {
+    fn data_device_state(&self) -> &DataDeviceState {
+        &self.data_device
+    }
+}
 impl XdgShellHandler for State {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.xdg
@@ -450,6 +466,7 @@ delegate_seat!(State);
 delegate_xdg_shell!(State);
 delegate_shm!(State);
 delegate_output!(State);
+delegate_data_device!(State);
 
 /// Start the Wayland server on a background thread and return its display name.
 ///
@@ -520,6 +537,7 @@ fn run(
     );
     output.set_preferred(mode);
     let output_manager = OutputManagerState::new_with_xdg_output::<State>(&handle);
+    let data_device = DataDeviceState::new::<State>(&handle);
     let mut state = State {
         compositor: CompositorState::new::<State>(&handle),
         xdg: XdgShellState::new::<State>(&handle),
@@ -533,6 +551,7 @@ fn run(
         focused_window: None,
         output,
         _output_manager: output_manager,
+        data_device,
         shared,
         surfaces: HashMap::new(),
         toplevels: HashMap::new(),
