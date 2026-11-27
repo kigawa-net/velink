@@ -284,6 +284,21 @@ impl Shell {
         });
     }
 
+    fn update_tab_url(&mut self, tab_id: TabId, url: &str) {
+        if let Some(tab) = self
+            .workspaces
+            .active_mut()
+            .expect("the shell always has an active workspace")
+            .browser
+            .tab_mut(tab_id)
+        {
+            tab.title = navigation::title_for(url);
+            if let ContentTarget::ExternalBrowser { url: tab_url, .. } = &mut tab.target {
+                *tab_url = url.to_owned();
+            }
+        }
+    }
+
     fn record_history(&mut self, url: &str) {
         self.history.record(&navigation::title_for(url), url);
         if let Err(error) = self.history.save(&self.history_path) {
@@ -736,14 +751,15 @@ impl Shell {
                 self.toast("Browser is not running; reopen the tab first".to_owned());
                 return;
             };
+            let Some(mut session) = self.session.take() else {
+                self.toast("Browser runtime is not running".to_owned());
+                return;
+            };
             let Some(requests) = navigation_requests(window, &url) else {
+                self.session = Some(session);
                 self.toast(
                     "URL contains characters that cannot be typed into the browser".to_owned(),
                 );
-                return;
-            };
-            let Some(mut session) = self.session.take() else {
-                self.toast("Browser runtime is not running".to_owned());
                 return;
             };
             let result = session.client().batch(&requests);
@@ -751,19 +767,7 @@ impl Shell {
             match result {
                 Ok(()) => {
                     self.sent_modifiers[0] = false;
-                    if let Some(tab) = self
-                        .workspaces
-                        .active_mut()
-                        .expect("the shell always has an active workspace")
-                        .browser
-                        .tab_mut(focused)
-                    {
-                        tab.title = navigation::title_for(&url);
-                        if let ContentTarget::ExternalBrowser { url: tab_url, .. } = &mut tab.target
-                        {
-                            *tab_url = url.clone();
-                        }
-                    }
+                    self.update_tab_url(focused, &url);
                     self.record_history(&url);
                     self.toast(format!("Navigating to {url}"));
                 }

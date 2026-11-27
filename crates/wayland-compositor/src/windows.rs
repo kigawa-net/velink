@@ -339,7 +339,8 @@ impl Shared {
         };
         // Isolate the browser profile so an instance already running on the
         // host display cannot absorb the launch and leave us without a window.
-        let profile = std::env::temp_dir().join(format!("velink-browser-{launch}"));
+        let profile =
+            std::env::temp_dir().join(format!("velink-browser-{}-{launch}", std::process::id()));
         let profile = profile.to_string_lossy().into_owned();
         let firefox_args = ["--no-remote", "--profile", profile.as_str()];
         let chromium_profile = format!("--user-data-dir={profile}");

@@ -277,16 +277,26 @@ pub fn launch_local_browser_with(
     let candidates: &[&str] = match request.kind {
         BrowserKind::Firefox => &["firefox", "firefox.exe"],
         BrowserKind::Chromium => &[
+            "google-chrome",
+            "google-chrome-stable",
             "chromium",
             "chromium-browser",
-            "google-chrome",
             "chrome.exe",
             "msedge.exe",
         ],
     };
-    let executable = candidates
-        .iter()
-        .find_map(|candidate| executable_on_path(candidate))
+    let override_variable = match request.kind {
+        BrowserKind::Firefox => "VELINK_FIREFOX_BIN",
+        BrowserKind::Chromium => "VELINK_CHROMIUM_BIN",
+    };
+    let executable = std::env::var_os(override_variable)
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            candidates
+                .iter()
+                .find_map(|candidate| executable_on_path(candidate))
+        })
         .ok_or_else(|| {
             LaunchError::ExecutableNotFound(candidates.iter().map(|s| (*s).to_owned()).collect())
         })?;
@@ -294,6 +304,9 @@ pub fn launch_local_browser_with(
     let mut command = Command::new(executable);
     command.envs(envs.iter().copied());
     command.args(extra_args);
+    if std::env::var_os("VELINK_BROWSER_LOG").is_some() {
+        eprintln!("velink: launching browser {command:?} args={extra_args:?}");
+    }
     if request.kind == BrowserKind::Firefox {
         command.arg("--new-window");
     }
