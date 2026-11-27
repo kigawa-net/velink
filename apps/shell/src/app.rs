@@ -542,6 +542,30 @@ impl Shell {
         self.activate_tab(ids[index]);
     }
 
+    fn move_tab(&mut self, delta: isize) {
+        let Some(focused) = self.focused else {
+            return;
+        };
+        let browser = &mut self
+            .workspaces
+            .active_mut()
+            .expect("the shell always has an active workspace")
+            .browser;
+        let Some(index) = browser.tab_index(focused) else {
+            return;
+        };
+        let len = browser.tabs_in_order().len() as isize;
+        if len < 2 {
+            return;
+        }
+        let target = (index as isize + delta).clamp(0, len - 1) as usize;
+        if target == index || browser.move_tab(focused, target).is_err() {
+            return;
+        }
+        self.chrome_hold_until = self.now + 1.2;
+        self.toast(format!("Tab moved to {}", target + 1));
+    }
+
     fn split(&mut self, axis: SplitAxis) {
         let Some(current) = self.focused else {
             return;
@@ -690,6 +714,8 @@ impl Shell {
             Action::ReopenTab { tab, browser } => self.reopen_tab(tab, browser),
             Action::NextTab => self.cycle_tab(1),
             Action::PreviousTab => self.cycle_tab(-1),
+            Action::MoveTabLeft => self.move_tab(-1),
+            Action::MoveTabRight => self.move_tab(1),
             Action::FocusUrl => self.open_palette(PaletteMode::Url),
             Action::Navigate(input) => self.navigate(&input),
             Action::Split(axis) => self.split(axis),
@@ -743,6 +769,10 @@ impl Shell {
             self.split(SplitAxis::Vertical);
         } else if pressed(ctx, ctrl_shift, Key::S) {
             self.show_security = !self.show_security;
+        } else if pressed(ctx, ctrl_shift, Key::ArrowLeft) {
+            self.move_tab(-1);
+        } else if pressed(ctx, ctrl_shift, Key::ArrowRight) {
+            self.move_tab(1);
         } else if pressed(ctx, ctrl_shift, Key::Tab) {
             self.cycle_tab(-1);
         } else if pressed(ctx, Modifiers::CTRL, Key::T) {

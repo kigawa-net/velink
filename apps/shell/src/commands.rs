@@ -15,6 +15,8 @@ pub enum Action {
     OpenBrowser(BrowserKind),
     NextTab,
     PreviousTab,
+    MoveTabLeft,
+    MoveTabRight,
     FocusUrl,
     Navigate(String),
     Split(SplitAxis),
@@ -96,6 +98,8 @@ pub fn static_items() -> Vec<PaletteItem> {
         PaletteItem::new("Open URL", "Ctrl+L", Action::FocusUrl),
         PaletteItem::new("Next Tab", "Ctrl+Tab", Action::NextTab),
         PaletteItem::new("Previous Tab", "Ctrl+Shift+Tab", Action::PreviousTab),
+        PaletteItem::new("Move Tab Left", "Ctrl+Shift+Left", Action::MoveTabLeft),
+        PaletteItem::new("Move Tab Right", "Ctrl+Shift+Right", Action::MoveTabRight),
         PaletteItem::new(
             "Split Right",
             "Ctrl+D",

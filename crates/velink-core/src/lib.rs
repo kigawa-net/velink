@@ -346,6 +346,7 @@ fn executable_on_path(name: &str) -> Option<std::path::PathBuf> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BrowserState {
     tabs: BTreeMap<TabId, Tab>,
+    order: Vec<TabId>,
     layout: Option<LayoutNode>,
 }
 
@@ -363,7 +364,28 @@ impl BrowserState {
     }
 
     pub fn tabs_in_order(&self) -> Vec<&Tab> {
-        self.tabs.values().collect()
+        self.order
+            .iter()
+            .filter_map(|id| self.tabs.get(id))
+            .chain(
+                self.tabs
+                    .values()
+                    .filter(|tab| !self.order.contains(&tab.id)),
+            )
+            .collect()
+    }
+
+    pub fn tab_index(&self, id: TabId) -> Option<usize> {
+        self.order.iter().position(|candidate| *candidate == id)
+    }
+
+    /// Move a tab to a new index in the tab strip.
+    pub fn move_tab(&mut self, id: TabId, index: usize) -> Result<(), ModelError> {
+        let current = self.tab_index(id).ok_or(ModelError::UnknownTab)?;
+        self.order.remove(current);
+        let index = index.min(self.order.len());
+        self.order.insert(index, id);
+        Ok(())
     }
 
     pub fn visible_tabs(&self) -> Vec<&Tab> {
@@ -387,6 +409,7 @@ impl BrowserState {
         }
         let id = tab.id;
         self.tabs.insert(id, tab);
+        self.order.push(id);
         if self.layout.is_none() {
             self.layout = Some(LayoutNode::Leaf { tab_id: id });
         }
@@ -435,6 +458,7 @@ impl BrowserState {
 
     pub fn close_tab(&mut self, id: TabId) -> Result<Tab, ModelError> {
         let tab = self.tabs.remove(&id).ok_or(ModelError::UnknownTab)?;
+        self.order.retain(|candidate| *candidate != id);
         self.layout = self
             .layout
             .take()
@@ -673,6 +697,29 @@ mod tests {
             .unwrap();
         state.close_tab(TabId(2)).unwrap();
         assert_eq!(state.layout(), Some(&LayoutNode::Leaf { tab_id: TabId(1) }));
+    }
+
+    #[test]
+    fn tabs_can_be_reordered() {
+        let mut state = BrowserState::default();
+        state.add_tab(internal_tab(1, "https://a.example")).unwrap();
+        state.add_tab(internal_tab(2, "https://b.example")).unwrap();
+        state.add_tab(internal_tab(3, "https://c.example")).unwrap();
+        let ids = |state: &BrowserState| {
+            state
+                .tabs_in_order()
+                .iter()
+                .map(|tab| tab.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&state), vec![TabId(1), TabId(2), TabId(3)]);
+        state.move_tab(TabId(3), 0).unwrap();
+        assert_eq!(ids(&state), vec![TabId(3), TabId(1), TabId(2)]);
+        state.move_tab(TabId(3), 99).unwrap();
+        assert_eq!(ids(&state), vec![TabId(1), TabId(2), TabId(3)]);
+        state.close_tab(TabId(1)).unwrap();
+        assert_eq!(ids(&state), vec![TabId(2), TabId(3)]);
+        assert_eq!(state.move_tab(TabId(9), 0), Err(ModelError::UnknownTab));
     }
 
     #[test]
