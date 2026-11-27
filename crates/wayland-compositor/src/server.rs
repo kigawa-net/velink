@@ -917,4 +917,180 @@ mod tests {
             thread::sleep(Duration::from_millis(100));
         }
     }
+
+    /// End-to-end test for subsurface capture. Ignored by default because it
+    /// creates a real Wayland client and needs a runtime directory.
+    #[test]
+    #[ignore = "requires XDG_RUNTIME_DIR"]
+    fn captures_a_subsurface() {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::FileExt;
+        use std::os::unix::net::UnixStream;
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            globals::{GlobalListContents, registry_queue_init},
+            protocol::{
+                wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor,
+                wl_subsurface, wl_surface,
+            },
+        };
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        #[derive(Default)]
+        struct TestClient {
+            configure: Option<u32>,
+        }
+
+        macro_rules! impl_empty {
+            ($iface:ty) => {
+                impl Dispatch<$iface, ()> for TestClient {
+                    fn event(
+                        _: &mut Self,
+                        _: &$iface,
+                        _: <$iface as wayland_client::Proxy>::Event,
+                        _: &(),
+                        _: &Connection,
+                        _: &QueueHandle<Self>,
+                    ) {
+                    }
+                }
+            };
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_registry::WlRegistry,
+                _: wl_registry::Event,
+                _: &GlobalListContents,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl_empty!(wl_compositor::WlCompositor);
+        impl_empty!(wl_subcompositor::WlSubcompositor);
+        impl_empty!(wl_subsurface::WlSubsurface);
+        impl_empty!(wl_shm::WlShm);
+        impl_empty!(wl_shm_pool::WlShmPool);
+        impl_empty!(wl_surface::WlSurface);
+        impl_empty!(wl_buffer::WlBuffer);
+        impl_empty!(xdg_toplevel::XdgToplevel);
+
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                proxy: &xdg_wm_base::XdgWmBase,
+                event: xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    proxy.pong(serial);
+                }
+            }
+        }
+
+        impl Dispatch<xdg_surface::XdgSurface, ()> for TestClient {
+            fn event(
+                state: &mut Self,
+                _: &xdg_surface::XdgSurface,
+                event: xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    state.configure = Some(serial);
+                }
+            }
+        }
+
+        fn make_buffer(
+            shm: &wl_shm::WlShm,
+            qh: &QueueHandle<TestClient>,
+            width: u32,
+            height: u32,
+        ) -> (wl_buffer::WlBuffer, std::fs::File) {
+            let stride = width * 4;
+            let size = (stride * height) as usize;
+            let file = tempfile::tempfile().unwrap();
+            file.set_len(size as u64).unwrap();
+            file.write_at(&vec![0x40_u8; size], 0).unwrap();
+            let pool = shm.create_pool(file.as_fd(), size as i32, qh, ());
+            let buffer = pool.create_buffer(
+                0,
+                width as i32,
+                height as i32,
+                stride as i32,
+                wl_shm::Format::Xrgb8888,
+                qh,
+                (),
+            );
+            (buffer, file)
+        }
+
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
+        let shared = Arc::new(Shared::new());
+        let display = spawn(std::sync::Arc::clone(&shared), None).expect("display starts");
+        let stream = UnixStream::connect(std::path::Path::new(&runtime).join(&display)).unwrap();
+        let connection = Connection::from_socket(stream).unwrap();
+        let (globals, mut queue) = registry_queue_init::<TestClient>(&connection).unwrap();
+        let qh = queue.handle();
+        let compositor = globals
+            .bind::<wl_compositor::WlCompositor, _, _>(&qh, 4..=4, ())
+            .unwrap();
+        let shm = globals.bind::<wl_shm::WlShm, _, _>(&qh, 1..=1, ()).unwrap();
+        let subcompositor = globals
+            .bind::<wl_subcompositor::WlSubcompositor, _, _>(&qh, 1..=1, ())
+            .unwrap();
+        let xdg = globals
+            .bind::<xdg_wm_base::XdgWmBase, _, _>(&qh, 1..=1, ())
+            .unwrap();
+
+        let mut state = TestClient::default();
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = xdg.get_xdg_surface(&surface, &qh, ());
+        let _toplevel = xdg_surface.get_toplevel(&qh, ());
+        surface.commit();
+        queue.roundtrip(&mut state).unwrap();
+        let serial = state.configure.take().expect("xdg configure");
+        xdg_surface.ack_configure(serial);
+
+        let (parent_buffer, _parent_file) = make_buffer(&shm, &qh, 500, 400);
+        surface.attach(Some(&parent_buffer), 0, 0);
+        surface.damage(0, 0, 500, 400);
+        surface.commit();
+        queue.roundtrip(&mut state).unwrap();
+
+        let child = compositor.create_surface(&qh, ());
+        let subsurface = subcompositor.get_subsurface(&child, &surface, &qh, ());
+        subsurface.set_position(10, 20);
+        let (child_buffer, _child_file) = make_buffer(&shm, &qh, 100, 50);
+        child.attach(Some(&child_buffer), 0, 0);
+        child.damage(0, 0, 100, 50);
+        child.commit();
+        surface.commit();
+        queue.roundtrip(&mut state).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let windows = shared.list_windows();
+            if let Some(parent) = windows.iter().find(|window| !window.popup) {
+                if let Some(child) = windows.iter().find(|window| {
+                    window.popup && window.parent == Some(parent.id) && window.generation > 0
+                }) {
+                    assert_eq!((child.x, child.y), (10, 20));
+                    assert!(shared.frame(child.id).is_some());
+                    return;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no subsurface arrived; windows: {windows:?}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
 }

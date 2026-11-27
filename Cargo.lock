@@ -3275,8 +3275,10 @@ version = "0.1.4"
 dependencies = [
  "calloop 0.14.5",
  "smithay",
+ "tempfile",
  "velink-core",
  "velink-ipc",
+ "wayland-client",
  "wayland-protocols",
 ]
 
