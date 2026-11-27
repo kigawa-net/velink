@@ -93,6 +93,19 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> 
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(error) => return Err(error),
         };
+        if matches!(&request, Request::SetClipboard) {
+            let response = match String::from_utf8(payload) {
+                Ok(text) => {
+                    shared.set_clipboard(text);
+                    Response::Ok
+                }
+                Err(_) => Response::Error {
+                    message: "clipboard is not valid UTF-8".to_owned(),
+                },
+            };
+            write_message(&mut stream, &response, &[])?;
+            continue;
+        }
         if !payload.is_empty() {
             write_message(
                 &mut stream,
@@ -185,6 +198,7 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> 
                 shared.pointer_leave(window);
                 Response::Ok
             }
+            Request::SetClipboard => Response::Ok,
         };
         write_message(&mut stream, &response, &[])?;
     }

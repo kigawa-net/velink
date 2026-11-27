@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use velink_core::{BrowserKind, BrowserLaunch, BrowserProcess, launch_local_browser_with};
 use velink_ipc::{Browser, Frame, FrameHeader, PixelFormat, WindowInfo};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CompositorCommand {
     Resize {
         window: u64,
@@ -16,6 +16,9 @@ pub enum CompositorCommand {
     },
     Close {
         window: u64,
+    },
+    SetClipboard {
+        text: String,
     },
     Focus {
         window: u64,
@@ -521,6 +524,13 @@ impl Shared {
             .lock()
             .expect("commands")
             .push_back(CompositorCommand::PointerLeave { window });
+    }
+
+    pub fn set_clipboard(&self, text: String) {
+        self.commands
+            .lock()
+            .expect("commands")
+            .push_back(CompositorCommand::SetClipboard { text });
     }
 
     pub fn drain_commands(&self) -> Vec<CompositorCommand> {

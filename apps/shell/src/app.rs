@@ -1092,11 +1092,28 @@ impl Shell {
         let events = ctx.input(|input| input.events.clone());
         let mut requests = Vec::new();
         let mut pointer_inside = self.pointer_inside;
+        let mut clipboard = None;
         let keyboard = self.keyboard_target(window);
         self.queue_modifier_changes(&mut requests, keyboard, modifiers);
 
         for event in events {
             match event {
+                Event::Copy => {
+                    let keyboard = self.keyboard_target(window);
+                    queue_ctrl_shortcut(&mut requests, keyboard, 46);
+                    self.sent_modifiers[0] = false;
+                }
+                Event::Cut => {
+                    let keyboard = self.keyboard_target(window);
+                    queue_ctrl_shortcut(&mut requests, keyboard, 45);
+                    self.sent_modifiers[0] = false;
+                }
+                Event::Paste(text) => {
+                    clipboard = Some(text);
+                    let keyboard = self.keyboard_target(window);
+                    queue_ctrl_shortcut(&mut requests, keyboard, 47);
+                    self.sent_modifiers[0] = false;
+                }
                 Event::Key {
                     key,
                     physical_key,
@@ -1173,6 +1190,10 @@ impl Shell {
         let modifiers = ctx.input(|input| input.modifiers);
         let keyboard = self.keyboard_target(window);
         self.queue_modifier_changes(&mut requests, keyboard, modifiers);
+
+        if let Some(text) = clipboard {
+            let _ = session.client().set_clipboard(&text);
+        }
 
         if session.client().batch(&requests).is_err() {
             self.input_focus = None;
@@ -1665,6 +1686,18 @@ fn push_motion(requests: &mut Vec<velink_ipc::Request>, window: u64, x: f64, y: 
         requests.pop();
     }
     requests.push(velink_ipc::Request::PointerMotion { window, x, y });
+}
+
+/// eframe converts clipboard shortcuts into Copy/Cut/Paste events instead of
+/// key events, so the browser never sees them. Synthesize Ctrl+<key>.
+fn queue_ctrl_shortcut(requests: &mut Vec<velink_ipc::Request>, window: u64, keycode: u32) {
+    for (keycode, pressed) in [(29, true), (keycode, true), (keycode, false), (29, false)] {
+        requests.push(velink_ipc::Request::Key {
+            window,
+            keycode,
+            pressed,
+        });
+    }
 }
 
 fn draw_page(

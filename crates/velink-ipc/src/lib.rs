@@ -154,6 +154,9 @@ pub enum Request {
     PointerLeave {
         window: u64,
     },
+    /// Replace the compositor-owned clipboard selection. The text is sent as
+    /// the binary payload, not in the JSON header.
+    SetClipboard,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
@@ -331,6 +334,18 @@ impl Client {
 
     pub fn close_window(&mut self, window: u64) -> io::Result<()> {
         expect_ok(self.request(&Request::CloseWindow { window })?)
+    }
+
+    pub fn set_clipboard(&mut self, text: &str) -> io::Result<()> {
+        write_message(&mut self.stream, &Request::SetClipboard, text.as_bytes())?;
+        let (response, payload) = read_message::<_, Response>(&mut self.stream)?;
+        if !payload.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected payload in response",
+            ));
+        }
+        expect_ok(response)
     }
 }
 
@@ -555,6 +570,26 @@ mod tests {
                 },
             ])
             .unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn clipboard_text_is_sent_as_a_payload() {
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clipboard.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (request, payload): (Request, Vec<u8>) = read_message(&mut stream).unwrap();
+            assert!(matches!(request, Request::SetClipboard));
+            assert_eq!(String::from_utf8(payload).unwrap(), "hello");
+            write_message(&mut stream, &Response::Ok, &[]).unwrap();
+        });
+
+        let mut client = Client::connect(&path).unwrap();
+        client.set_clipboard("hello").unwrap();
         server.join().unwrap();
     }
 

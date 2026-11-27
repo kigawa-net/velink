@@ -5,7 +5,10 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::io::Write;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,6 +18,7 @@ use smithay::input::Seat;
 use smithay::input::keyboard::{FilterResult, KeyboardHandle, Keycode, XkbConfig};
 use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent, PointerHandle};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
+use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::{wl_seat, wl_shm};
 use smithay::utils::{Point, Serial, Size, Transform};
 use smithay::wayland::compositor::CompositorClientState as ClientCompositorState;
@@ -26,7 +30,7 @@ use smithay::{
     delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
     delegate_xdg_shell,
     reexports::wayland_server::{
-        Client, Display, ListeningSocket,
+        Client, Display, DisplayHandle, ListeningSocket,
         backend::{ClientData, ClientId, DisconnectReason},
         protocol::{wl_buffer, wl_surface::WlSurface},
     },
@@ -35,8 +39,10 @@ use smithay::{
         compositor::{CompositorClientState, CompositorHandler, CompositorState, with_states},
         output::{OutputHandler, OutputManagerState},
         selection::SelectionHandler,
+        selection::SelectionTarget,
         selection::data_device::{
             ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+            set_data_device_focus, set_data_device_selection,
         },
         shell::xdg::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
@@ -64,7 +70,9 @@ struct State {
     xdg: XdgShellState,
     shm: ShmState,
     seat_state: SeatState<Self>,
-    _seat: Seat<Self>,
+    seat: Seat<Self>,
+    display_handle: DisplayHandle,
+    clipboard: Arc<Mutex<String>>,
     keyboard: Option<KeyboardHandle<Self>>,
     pointer: PointerHandle<Self>,
     started: Instant,
@@ -107,7 +115,10 @@ impl State {
         };
         let serial = self.next_serial();
         if let Some(keyboard) = self.keyboard.clone() {
-            keyboard.set_focus(self, Some(surface), serial);
+            keyboard.set_focus(self, Some(surface.clone()), serial);
+        }
+        if let Some(client) = surface.client() {
+            set_data_device_focus(&self.display_handle, &self.seat, Some(client));
         }
         self.focused_window = Some(window);
     }
@@ -224,7 +235,29 @@ impl OutputHandler for State {}
 impl ClientDndGrabHandler for State {}
 impl ServerDndGrabHandler for State {}
 impl SelectionHandler for State {
-    type SelectionUserData = ();
+    type SelectionUserData = Arc<Mutex<String>>;
+
+    fn send_selection(
+        &mut self,
+        ty: SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+        _seat: Seat<Self>,
+        user_data: &Self::SelectionUserData,
+    ) {
+        if ty != SelectionTarget::Clipboard {
+            return;
+        }
+        if !matches!(
+            mime_type.as_str(),
+            "text/plain" | "text/plain;charset=utf-8" | "UTF8_STRING" | "STRING"
+        ) {
+            return;
+        }
+        let text = user_data.lock().expect("clipboard mutex").clone();
+        let mut file = std::fs::File::from(fd);
+        let _ = file.write_all(text.as_bytes());
+    }
 }
 impl DataDeviceHandler for State {
     fn data_device_state(&self) -> &DataDeviceState {
@@ -538,12 +571,15 @@ fn run(
     output.set_preferred(mode);
     let output_manager = OutputManagerState::new_with_xdg_output::<State>(&handle);
     let data_device = DataDeviceState::new::<State>(&handle);
+    let clipboard = Arc::new(Mutex::new(String::new()));
     let mut state = State {
         compositor: CompositorState::new::<State>(&handle),
         xdg: XdgShellState::new::<State>(&handle),
         shm: ShmState::new::<State>(&handle, vec![]),
         seat_state,
-        _seat: seat,
+        seat,
+        display_handle: handle.clone(),
+        clipboard,
         keyboard,
         pointer,
         started: Instant::now(),
@@ -588,6 +624,20 @@ fn run(
 
         for command in state.shared.drain_commands() {
             match command {
+                CompositorCommand::SetClipboard { text } => {
+                    *state.clipboard.lock().expect("clipboard mutex") = text;
+                    set_data_device_selection::<State>(
+                        &state.display_handle,
+                        &state.seat,
+                        vec![
+                            "text/plain;charset=utf-8".to_owned(),
+                            "text/plain".to_owned(),
+                            "UTF8_STRING".to_owned(),
+                            "STRING".to_owned(),
+                        ],
+                        Arc::clone(&state.clipboard),
+                    );
+                }
                 CompositorCommand::Resize {
                     window,
                     width,
