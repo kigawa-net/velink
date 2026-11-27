@@ -26,6 +26,7 @@ use crate::keymap;
 use crate::layout;
 use crate::navigation::{self, START_URL};
 use crate::session;
+use crate::settings::{self, Settings};
 use crate::typing;
 
 const BG: Color32 = Color32::from_rgb(15, 17, 23);
@@ -122,6 +123,12 @@ pub struct Shell {
     history_path: PathBuf,
     bookmarks: Bookmarks,
     bookmarks_path: PathBuf,
+    settings: Settings,
+    settings_path: PathBuf,
+    settings_open: bool,
+    settings_firefox: String,
+    settings_chromium: String,
+    fullscreen: bool,
 }
 
 impl Shell {
@@ -132,6 +139,10 @@ impl Shell {
         let history = History::load(&history_path);
         let bookmarks_path = bookmarks::path();
         let bookmarks = Bookmarks::load(&bookmarks_path);
+        let settings_path = settings::path();
+        let settings = Settings::load(&settings_path);
+        let settings_firefox = settings.firefox_bin.clone().unwrap_or_default();
+        let settings_chromium = settings.chromium_bin.clone().unwrap_or_default();
         let restored =
             session::load(&session_path).and_then(|snapshot| session::restore(&snapshot));
         let (workspaces, focused, closed, next_tab_id, next_content_id) = match restored {
@@ -179,6 +190,12 @@ impl Shell {
             history_path,
             bookmarks,
             bookmarks_path,
+            settings,
+            settings_path,
+            settings_open: false,
+            settings_firefox,
+            settings_chromium,
+            fullscreen: false,
         };
         if shell
             .workspaces
@@ -258,6 +275,127 @@ impl Shell {
             }
         }
         ctx.set_cursor_icon(egui_cursor(&self.cursor_name));
+    }
+
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        self.fullscreen = !self.fullscreen;
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+    }
+
+    fn save_settings(&mut self) {
+        let settings = Settings {
+            version: settings::VERSION,
+            firefox_bin: Some(self.settings_firefox.clone()),
+            chromium_bin: Some(self.settings_chromium.clone()),
+        }
+        .normalized();
+        self.settings_firefox = settings.firefox_bin.clone().unwrap_or_default();
+        self.settings_chromium = settings.chromium_bin.clone().unwrap_or_default();
+        self.settings = settings;
+        match self.settings.save(&self.settings_path) {
+            Ok(()) => self.toast("Settings saved".to_owned()),
+            Err(error) => self.toast(format!("Could not save settings: {error}")),
+        }
+        self.settings_open = false;
+    }
+
+    fn shutdown_runtime(&mut self) {
+        self.session = None;
+        self.textures.clear();
+        self.last_resize.clear();
+        self.window_tabs.clear();
+        self.popups.clear();
+        self.input_focus = None;
+        self.sent_modifiers = [false; 4];
+        self.pointer_inside = false;
+        let tabs: Vec<TabId> = self
+            .workspaces
+            .iter()
+            .flat_map(|workspace| {
+                workspace.browser.tabs().filter_map(|tab| {
+                    matches!(tab.target, ContentTarget::ExternalBrowser { .. }).then_some(tab.id)
+                })
+            })
+            .collect();
+        for tab in tabs {
+            self.closed_tabs.insert(tab);
+        }
+        self.toast("Browser runtime stopped; reopen tabs to apply settings".to_owned());
+    }
+
+    fn draw_settings(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut save = false;
+        let mut cancel = false;
+        let mut stop_runtime = false;
+        let session_running = self.session.is_some();
+        egui::Area::new(Id::new("velink-settings"))
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .order(Order::Foreground)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(PANEL)
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(58, 63, 82)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(16, 16))
+                    .show(ui, |ui| {
+                        ui.set_width((ctx.screen_rect().width() - 80.0).clamp(360.0, 520.0));
+                        ui.label(RichText::new("Settings").size(18.0).strong().color(TEXT));
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Browser executables (leave blank to auto-detect)")
+                                .size(11.0)
+                                .color(DIM),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Firefox path").size(10.0).color(FAINT));
+                        ui.add(
+                            TextEdit::singleline(&mut self.settings_firefox)
+                                .hint_text("/usr/bin/firefox")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Chromium path").size(10.0).color(FAINT));
+                        ui.add(
+                            TextEdit::singleline(&mut self.settings_chromium)
+                                .hint_text("/usr/bin/google-chrome")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "Paths are passed to the browser runtime when it starts. \
+                                 Stop the runtime to apply them to new launches.",
+                            )
+                            .size(10.0)
+                            .color(FAINT),
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Save").clicked() {
+                                save = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                cancel = true;
+                            }
+                            if session_running && ui.button("Stop Runtime").clicked() {
+                                stop_runtime = true;
+                            }
+                        });
+                    });
+            });
+        if save {
+            self.save_settings();
+        }
+        if cancel {
+            self.settings_open = false;
+        }
+        if stop_runtime {
+            self.shutdown_runtime();
+            self.settings_open = false;
+        }
     }
 
     fn toggle_bookmark(&mut self) {
@@ -410,7 +548,7 @@ impl Shell {
             return;
         };
         if self.session.is_none() {
-            match BrowserSession::start() {
+            match BrowserSession::start(&self.settings) {
                 Ok(session) => self.session = Some(session),
                 Err(error) => {
                     self.toast(format!("Browser runtime unavailable: {error}"));
@@ -475,7 +613,7 @@ impl Shell {
 
     fn open_browser(&mut self, kind: BrowserKind) {
         if self.session.is_none() {
-            match BrowserSession::start() {
+            match BrowserSession::start(&self.settings) {
                 Ok(session) => self.session = Some(session),
                 Err(error) => {
                     self.toast(format!("Browser runtime unavailable: {error}"));
@@ -853,6 +991,13 @@ impl Shell {
             }
             Action::ToggleSecurity => self.show_security = !self.show_security,
             Action::ToggleBookmark => self.toggle_bookmark(),
+            Action::OpenSettings => {
+                self.palette = None;
+                self.settings_firefox = self.settings.firefox_bin.clone().unwrap_or_default();
+                self.settings_chromium = self.settings.chromium_bin.clone().unwrap_or_default();
+                self.settings_open = true;
+            }
+            Action::ToggleFullscreen => self.toggle_fullscreen(ctx),
             Action::ClearHistory => {
                 self.history.clear();
                 if let Err(error) = self.history.save(&self.history_path) {
@@ -874,11 +1019,27 @@ impl Shell {
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let palette_open = self.palette.is_some();
         if pressed(ctx, Modifiers::NONE, Key::Escape) {
-            if palette_open {
+            if self.settings_open {
+                self.settings_open = false;
+            } else if palette_open {
                 self.palette = None;
             } else {
                 self.chrome_open = false;
             }
+            return;
+        }
+        if self.settings_open {
+            return;
+        }
+        if pressed(ctx, Modifiers::CTRL, Key::Comma) {
+            self.palette = None;
+            self.settings_firefox = self.settings.firefox_bin.clone().unwrap_or_default();
+            self.settings_chromium = self.settings.chromium_bin.clone().unwrap_or_default();
+            self.settings_open = true;
+            return;
+        }
+        if pressed(ctx, Modifiers::NONE, Key::F11) {
+            self.toggle_fullscreen(ctx);
             return;
         }
         if pressed(ctx, Modifiers::CTRL, Key::K) {
@@ -1370,6 +1531,10 @@ impl Shell {
             return;
         };
         if self.palette.is_some() {
+            self.release_modifiers();
+            return;
+        }
+        if self.settings_open {
             self.release_modifiers();
             return;
         }
@@ -1967,6 +2132,7 @@ impl eframe::App for Shell {
         self.draw_toast(ctx);
         self.draw_switcher(ctx);
         self.draw_palette(ctx);
+        self.draw_settings(ctx);
         self.update_window_title(ctx);
         self.update_persistence();
 

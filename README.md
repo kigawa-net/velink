@@ -30,6 +30,8 @@ cargo run -p velink-shell
 | 右 / 下に分割 | `Ctrl+D` / `Ctrl+Shift+D` |
 | 新しい Workspace | `Ctrl+Shift+N` |
 | セキュリティ情報 | `Ctrl+Shift+S` |
+| 設定 | `Ctrl+,` |
+| フルスクリーン | `F11` |
 | 終了 | `Ctrl+Q` |
 
 タブバーは画面上端にポインタを移動するか、`Ctrl` を押している間だけ表示されます。
@@ -44,6 +46,9 @@ Workspace、タブ、分割レイアウト、フォーカスは `~/.config/velin
 
 `Ctrl+Shift+B` で現在のタブをブックマークできます（`~/.config/velink/bookmarks.json`）。
 ブックマークは Command Palette の **Bookmark: …** から開けます。
+
+`Ctrl+,` で設定を開き、Firefox / Chromium の実行ファイルパスを指定できます
+（`~/.config/velink/settings.json`）。変更はブラウザランタイムの次回起動時に反映されます。
 
 この段階では内部タブのページ内容は描画されません。URL はタブに保持され、Web Engine（Phase 05）は
 未接続であることを画面に明示します。外部ブラウザのタブは下記の Phase 2 経路で映像を表示します。

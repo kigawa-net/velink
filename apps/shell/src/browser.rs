@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use velink_ipc::Client;
 
+use crate::settings::Settings;
+
 pub struct BrowserSession {
     child: Child,
     client: Client,
@@ -13,7 +15,7 @@ pub struct BrowserSession {
 }
 
 impl BrowserSession {
-    pub fn start() -> Result<Self, String> {
+    pub fn start(settings: &Settings) -> Result<Self, String> {
         let socket = socket_path();
         if let Some(parent) = socket.parent() {
             std::fs::create_dir_all(parent)
@@ -21,12 +23,20 @@ impl BrowserSession {
         }
         let _ = std::fs::remove_file(&socket);
         let binary = compositor_binary()?;
-        let child = Command::new(&binary)
+        let mut command = Command::new(&binary);
+        command
             .arg("--socket")
             .arg(&socket)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        if let Some(path) = &settings.firefox_bin {
+            command.env("VELINK_FIREFOX_BIN", path);
+        }
+        if let Some(path) = &settings.chromium_bin {
+            command.env("VELINK_CHROMIUM_BIN", path);
+        }
+        let child = command
             .spawn()
             .map_err(|error| format!("cannot start {}: {error}", binary.display()))?;
 
