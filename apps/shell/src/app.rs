@@ -109,6 +109,8 @@ pub struct Shell {
     last_saved: String,
     next_save_check: f64,
     save_failed: bool,
+    next_clipboard_check: f64,
+    host_clipboard_generation: u64,
 }
 
 impl Shell {
@@ -153,6 +155,8 @@ impl Shell {
             last_saved: String::new(),
             next_save_check: 0.0,
             save_failed: false,
+            next_clipboard_check: 0.0,
+            host_clipboard_generation: 0,
         };
         if shell
             .workspaces
@@ -187,6 +191,26 @@ impl Shell {
                 if !self.save_failed {
                     self.save_failed = true;
                     self.toast(format!("Could not save session: {error}"));
+                }
+            }
+        }
+    }
+
+    fn sync_host_clipboard(&mut self, ctx: &egui::Context) {
+        if self.session.is_none() || self.now < self.next_clipboard_check {
+            return;
+        }
+        self.next_clipboard_check = self.now + 0.5;
+        let Some(mut session) = self.session.take() else {
+            return;
+        };
+        let update = session.client().clipboard();
+        self.session = Some(session);
+        if let Ok((generation, text)) = update {
+            if generation > self.host_clipboard_generation {
+                self.host_clipboard_generation = generation;
+                if !text.is_empty() {
+                    ctx.copy_text(text);
                 }
             }
         }
@@ -1599,6 +1623,7 @@ impl eframe::App for Shell {
         self.update_chrome_state(ctx);
         self.handle_shortcuts(ctx);
         self.sync_browser(ctx);
+        self.sync_host_clipboard(ctx);
         self.capture_input(ctx);
         self.draw_content(ctx);
         self.draw_security(ctx);

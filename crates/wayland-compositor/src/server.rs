@@ -5,8 +5,9 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Sender};
@@ -39,10 +40,11 @@ use smithay::{
         compositor::{CompositorClientState, CompositorHandler, CompositorState, with_states},
         output::{OutputHandler, OutputManagerState},
         selection::SelectionHandler,
+        selection::SelectionSource,
         selection::SelectionTarget,
         selection::data_device::{
             ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
-            set_data_device_focus, set_data_device_selection,
+            request_data_device_client_selection, set_data_device_focus, set_data_device_selection,
         },
         shell::xdg::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
@@ -73,6 +75,7 @@ struct State {
     seat: Seat<Self>,
     display_handle: DisplayHandle,
     clipboard: Arc<Mutex<String>>,
+    clipboard_dirty: bool,
     keyboard: Option<KeyboardHandle<Self>>,
     pointer: PointerHandle<Self>,
     started: Instant,
@@ -221,6 +224,38 @@ impl State {
             self.popups.remove(id);
         }
     }
+
+    fn read_client_clipboard(&mut self) {
+        for mime_type in [
+            "text/plain;charset=utf-8",
+            "text/plain",
+            "UTF8_STRING",
+            "STRING",
+        ] {
+            let Ok((reader, writer)) = UnixStream::pair() else {
+                return;
+            };
+            if request_data_device_client_selection(
+                &self.seat,
+                mime_type.to_owned(),
+                OwnedFd::from(writer),
+            )
+            .is_err()
+            {
+                continue;
+            }
+            let shared = Arc::clone(&self.shared);
+            std::thread::spawn(move || {
+                let mut reader = reader;
+                let _ = reader.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut text = String::new();
+                if reader.read_to_string(&mut text).is_ok() && !text.is_empty() {
+                    shared.set_host_clipboard(text);
+                }
+            });
+            return;
+        }
+    }
 }
 
 impl BufferHandler for State {
@@ -236,6 +271,19 @@ impl ClientDndGrabHandler for State {}
 impl ServerDndGrabHandler for State {}
 impl SelectionHandler for State {
     type SelectionUserData = Arc<Mutex<String>>;
+
+    fn new_selection(
+        &mut self,
+        ty: SelectionTarget,
+        source: Option<SelectionSource>,
+        _seat: Seat<Self>,
+    ) {
+        if ty == SelectionTarget::Clipboard && source.is_some() {
+            // The seat data is updated after this callback; read it from the
+            // compositor loop instead of blocking here.
+            self.clipboard_dirty = true;
+        }
+    }
 
     fn send_selection(
         &mut self,
@@ -580,6 +628,7 @@ fn run(
         seat,
         display_handle: handle.clone(),
         clipboard,
+        clipboard_dirty: false,
         keyboard,
         pointer,
         started: Instant::now(),
@@ -621,6 +670,10 @@ fn run(
         display
             .dispatch_clients(&mut state)
             .map_err(io::Error::other)?;
+        if state.clipboard_dirty {
+            state.clipboard_dirty = false;
+            state.read_client_clipboard();
+        }
 
         for command in state.shared.drain_commands() {
             match command {
@@ -709,8 +762,8 @@ mod tests {
         assert_eq!(shared.wayland_display(), name);
     }
 
-    /// End-to-end smoke test for the SHM capture path. Ignored by default
-    /// because it needs a real browser and can take tens of seconds.
+    /// End-to-end smoke test for SHM capture, clipboard and popups. Ignored by
+    /// default because it needs a real browser and takes tens of seconds.
     ///
     /// Snap-packaged browsers cannot reach a compositor socket outside their
     /// private XDG_RUNTIME_DIR, so this test uses a host Chrome build.
@@ -739,7 +792,7 @@ mod tests {
                     "--no-default-browser-check",
                 ])
                 .arg(format!("--user-data-dir={}", profile.display()))
-                .arg("about:blank")
+                .arg("data:text/html,%3Ch1%3EHello%3C/h1%3E")
                 .env("WAYLAND_DISPLAY", &display)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -766,6 +819,34 @@ mod tests {
                     frame.data.len(),
                     frame.header.stride as usize * frame.header.height as usize
                 );
+
+                // Ctrl+A then Ctrl+C should publish "Hello" through the
+                // compositor's clipboard bridge.
+                thread::sleep(Duration::from_millis(500));
+                for (keycode, pressed) in [
+                    (29, true),
+                    (30, true),
+                    (30, false),
+                    (29, false),
+                    (29, true),
+                    (46, true),
+                    (46, false),
+                    (29, false),
+                ] {
+                    shared.key(window.id, keycode, pressed);
+                }
+                let clipboard_deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let (_, text) = shared.host_clipboard();
+                    if text.contains("Hello") {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < clipboard_deadline,
+                        "clipboard did not receive text: {text:?}"
+                    );
+                    thread::sleep(Duration::from_millis(100));
+                }
 
                 // A right click should open Chrome's context menu as an
                 // xdg_popup that we can capture separately from the toplevel.

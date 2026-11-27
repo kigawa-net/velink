@@ -157,6 +157,9 @@ pub enum Request {
     /// Replace the compositor-owned clipboard selection. The text is sent as
     /// the binary payload, not in the JSON header.
     SetClipboard,
+    /// Read the most recent text copied by a client. The text is returned as
+    /// the binary payload.
+    GetClipboard,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
@@ -165,6 +168,7 @@ pub enum Response {
     Windows { windows: Vec<WindowInfo> },
     Frame { frame: FrameHeader },
     Launched { launch: u64 },
+    Clipboard { generation: u64 },
     Ok,
     Error { message: String },
 }
@@ -346,6 +350,18 @@ impl Client {
             ));
         }
         expect_ok(response)
+    }
+
+    /// Latest text copied by a client, with a generation that only increases.
+    pub fn clipboard(&mut self) -> io::Result<(u64, String)> {
+        let (response, payload) = self.request_with_payload(&Request::GetClipboard)?;
+        match response {
+            Response::Clipboard { generation } => {
+                Ok((generation, String::from_utf8_lossy(&payload).into_owned()))
+            }
+            Response::Error { message } => Err(io::Error::other(message)),
+            other => Err(unexpected(&other)),
+        }
     }
 }
 
@@ -590,6 +606,30 @@ mod tests {
 
         let mut client = Client::connect(&path).unwrap();
         client.set_clipboard("hello").unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn client_reads_clipboard_text() {
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clipboard-read.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (request, _): (Request, Vec<u8>) = read_message(&mut stream).unwrap();
+            assert!(matches!(request, Request::GetClipboard));
+            write_message(
+                &mut stream,
+                &Response::Clipboard { generation: 7 },
+                b"hello",
+            )
+            .unwrap();
+        });
+
+        let mut client = Client::connect(&path).unwrap();
+        assert_eq!(client.clipboard().unwrap(), (7, "hello".to_owned()));
         server.join().unwrap();
     }
 

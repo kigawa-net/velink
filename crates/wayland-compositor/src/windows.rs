@@ -281,6 +281,7 @@ pub struct Shared {
     table: Mutex<WindowTable>,
     commands: Mutex<VecDeque<CompositorCommand>>,
     wayland_display: Mutex<String>,
+    host_clipboard: Mutex<(u64, String)>,
     children: Mutex<Vec<BrowserProcess>>,
 }
 
@@ -296,6 +297,7 @@ impl Shared {
             table: Mutex::new(WindowTable::default()),
             commands: Mutex::new(VecDeque::new()),
             wayland_display: Mutex::new(String::new()),
+            host_clipboard: Mutex::new((0, String::new())),
             children: Mutex::new(Vec::new()),
         }
     }
@@ -531,6 +533,18 @@ impl Shared {
             .lock()
             .expect("commands")
             .push_back(CompositorCommand::SetClipboard { text });
+    }
+
+    /// Publish text copied by a client. The generation increases on every new
+    /// selection so the shell can avoid re-copying the same text.
+    pub fn set_host_clipboard(&self, text: String) {
+        let mut clipboard = self.host_clipboard.lock().expect("host clipboard");
+        clipboard.0 = clipboard.0.wrapping_add(1);
+        clipboard.1 = text;
+    }
+
+    pub fn host_clipboard(&self) -> (u64, String) {
+        self.host_clipboard.lock().expect("host clipboard").clone()
     }
 
     pub fn drain_commands(&self) -> Vec<CompositorCommand> {

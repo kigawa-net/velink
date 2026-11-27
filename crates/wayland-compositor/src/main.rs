@@ -93,6 +93,15 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> 
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(error) => return Err(error),
         };
+        if matches!(&request, Request::GetClipboard) {
+            let (generation, text) = shared.host_clipboard();
+            write_message(
+                &mut stream,
+                &Response::Clipboard { generation },
+                text.as_bytes(),
+            )?;
+            continue;
+        }
         if matches!(&request, Request::SetClipboard) {
             let response = match String::from_utf8(payload) {
                 Ok(text) => {
@@ -199,6 +208,7 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> 
                 Response::Ok
             }
             Request::SetClipboard => Response::Ok,
+            Request::GetClipboard => Response::Ok,
         };
         write_message(&mut stream, &response, &[])?;
     }
