@@ -7,6 +7,14 @@ use serde::{Deserialize, Serialize};
 
 pub const VERSION: u32 = 1;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
@@ -15,6 +23,8 @@ pub struct Settings {
     pub firefox_bin: Option<String>,
     #[serde(default)]
     pub chromium_bin: Option<String>,
+    #[serde(default)]
+    pub theme: Theme,
 }
 
 impl Settings {
@@ -80,6 +90,7 @@ mod tests {
             version: VERSION,
             firefox_bin: Some("/opt/firefox/firefox".into()),
             chromium_bin: None,
+            theme: Theme::Light,
         };
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path), settings);
@@ -91,6 +102,7 @@ mod tests {
             version: VERSION,
             firefox_bin: Some("   ".into()),
             chromium_bin: Some(" /usr/bin/google-chrome ".into()),
+            theme: Theme::Dark,
         }
         .normalized();
         assert_eq!(settings.firefox_bin, None);

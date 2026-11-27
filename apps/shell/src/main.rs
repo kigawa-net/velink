@@ -9,6 +9,7 @@ mod layout;
 mod navigation;
 mod session;
 mod settings;
+mod theme;
 mod typing;
 
 fn main() -> eframe::Result {

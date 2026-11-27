@@ -27,19 +27,9 @@ use crate::keymap;
 use crate::layout;
 use crate::navigation::{self, START_URL};
 use crate::session;
-use crate::settings::{self, Settings};
+use crate::settings::{self, Settings, Theme};
+use crate::theme;
 use crate::typing;
-
-const BG: Color32 = Color32::from_rgb(15, 17, 23);
-const PAGE_BG: Color32 = Color32::from_rgb(18, 20, 27);
-const PANEL: Color32 = Color32::from_rgb(25, 27, 36);
-const CHROME_BG: Color32 = Color32::from_rgb(21, 23, 31);
-const TAB_ACTIVE: Color32 = Color32::from_rgb(41, 44, 58);
-const TEXT: Color32 = Color32::from_rgb(226, 230, 240);
-const DIM: Color32 = Color32::from_rgb(152, 158, 176);
-const FAINT: Color32 = Color32::from_rgb(98, 104, 122);
-const ACCENT: Color32 = Color32::from_rgb(122, 162, 247);
-const DANGER: Color32 = Color32::from_rgb(247, 118, 142);
 
 struct Toast {
     text: String,
@@ -129,6 +119,7 @@ pub struct Shell {
     settings_open: bool,
     settings_firefox: String,
     settings_chromium: String,
+    settings_theme: Theme,
     fullscreen: bool,
     pending_launches: HashMap<TabId, f64>,
     audit: AuditLog,
@@ -136,7 +127,6 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        install_theme(&cc.egui_ctx);
         let session_path = session::path();
         let history_path = history::path();
         let history = History::load(&history_path);
@@ -144,6 +134,8 @@ impl Shell {
         let bookmarks = Bookmarks::load(&bookmarks_path);
         let settings_path = settings::path();
         let settings = Settings::load(&settings_path);
+        apply_theme(&cc.egui_ctx, settings.theme);
+        let settings_theme = settings.theme;
         let settings_firefox = settings.firefox_bin.clone().unwrap_or_default();
         let settings_chromium = settings.chromium_bin.clone().unwrap_or_default();
         let restored =
@@ -198,6 +190,7 @@ impl Shell {
             settings_open: false,
             settings_firefox,
             settings_chromium,
+            settings_theme,
             fullscreen: false,
             pending_launches: HashMap::new(),
             audit: AuditLog::new(),
@@ -287,16 +280,18 @@ impl Shell {
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
     }
 
-    fn save_settings(&mut self) {
+    fn save_settings(&mut self, ctx: &egui::Context) {
         let settings = Settings {
             version: settings::VERSION,
             firefox_bin: Some(self.settings_firefox.clone()),
             chromium_bin: Some(self.settings_chromium.clone()),
+            theme: self.settings_theme,
         }
         .normalized();
         self.settings_firefox = settings.firefox_bin.clone().unwrap_or_default();
         self.settings_chromium = settings.chromium_bin.clone().unwrap_or_default();
         self.settings = settings;
+        apply_theme(ctx, self.settings.theme);
         match self.settings.save(&self.settings_path) {
             Ok(()) => {
                 self.audit.log("settings_saved", "updated");
@@ -346,33 +341,52 @@ impl Shell {
             .order(Order::Foreground)
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(PANEL)
+                    .fill(theme::panel())
                     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(58, 63, 82)))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::symmetric(16, 16))
                     .show(ui, |ui| {
                         ui.set_width((ctx.screen_rect().width() - 80.0).clamp(360.0, 520.0));
-                        ui.label(RichText::new("Settings").size(18.0).strong().color(TEXT));
+                        ui.label(
+                            RichText::new("Settings")
+                                .size(18.0)
+                                .strong()
+                                .color(theme::text()),
+                        );
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new("Browser executables (leave blank to auto-detect)")
                                 .size(11.0)
-                                .color(DIM),
+                                .color(theme::dim()),
                         );
                         ui.add_space(4.0);
-                        ui.label(RichText::new("Firefox path").size(10.0).color(FAINT));
+                        ui.label(
+                            RichText::new("Firefox path")
+                                .size(10.0)
+                                .color(theme::faint()),
+                        );
                         ui.add(
                             TextEdit::singleline(&mut self.settings_firefox)
                                 .hint_text("/usr/bin/firefox")
                                 .desired_width(f32::INFINITY),
                         );
                         ui.add_space(6.0);
-                        ui.label(RichText::new("Chromium path").size(10.0).color(FAINT));
+                        ui.label(
+                            RichText::new("Chromium path")
+                                .size(10.0)
+                                .color(theme::faint()),
+                        );
                         ui.add(
                             TextEdit::singleline(&mut self.settings_chromium)
                                 .hint_text("/usr/bin/google-chrome")
                                 .desired_width(f32::INFINITY),
                         );
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Theme").size(10.0).color(theme::faint()));
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut self.settings_theme, Theme::Dark, "Dark");
+                            ui.radio_value(&mut self.settings_theme, Theme::Light, "Light");
+                        });
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new(
@@ -380,7 +394,7 @@ impl Shell {
                                  Stop the runtime to apply them to new launches.",
                             )
                             .size(10.0)
-                            .color(FAINT),
+                            .color(theme::faint()),
                         );
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
@@ -397,7 +411,7 @@ impl Shell {
                     });
             });
         if save {
-            self.save_settings();
+            self.save_settings(ctx);
         }
         if cancel {
             self.settings_open = false;
@@ -1074,6 +1088,7 @@ impl Shell {
                 self.palette = None;
                 self.settings_firefox = self.settings.firefox_bin.clone().unwrap_or_default();
                 self.settings_chromium = self.settings.chromium_bin.clone().unwrap_or_default();
+                self.settings_theme = self.settings.theme;
                 self.settings_open = true;
             }
             Action::ToggleFullscreen => self.toggle_fullscreen(ctx),
@@ -1114,6 +1129,7 @@ impl Shell {
             self.palette = None;
             self.settings_firefox = self.settings.firefox_bin.clone().unwrap_or_default();
             self.settings_chromium = self.settings.chromium_bin.clone().unwrap_or_default();
+            self.settings_theme = self.settings.theme;
             self.settings_open = true;
             return;
         }
@@ -1841,7 +1857,7 @@ impl Shell {
         let mut pending: Option<Action> = None;
 
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG))
+            .frame(Frame::new().fill(theme::bg()))
             .show(ctx, |ui| {
                 for pane in &panes {
                     if pane.rect.width() < 2.0 || pane.rect.height() < 2.0 {
@@ -1912,7 +1928,7 @@ impl Shell {
             .show(ctx, |ui| {
                 ui.set_width(area.width());
                 Frame::new()
-                    .fill(CHROME_BG)
+                    .fill(theme::chrome_bg())
                     .inner_margin(Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.set_min_width((area.width() - 20.0).max(0.0));
@@ -1920,7 +1936,7 @@ impl Shell {
                             ui.menu_button(
                                 RichText::new(format!("Workspace: {workspace_name}"))
                                     .size(12.0)
-                                    .color(DIM),
+                                    .color(theme::dim()),
                                 |ui| {
                                     for (id, name, active) in &workspaces {
                                         if ui.selectable_label(*active, name).clicked() {
@@ -1956,7 +1972,7 @@ impl Shell {
                                         {
                                             let frame = Frame::new()
                                                 .fill(if *selected {
-                                                    TAB_ACTIVE
+                                                    theme::tab_active()
                                                 } else {
                                                     Color32::TRANSPARENT
                                                 })
@@ -1968,7 +1984,7 @@ impl Shell {
                                                         Label::new(
                                                             RichText::new(title)
                                                                 .size(12.0)
-                                                                .color(TEXT),
+                                                                .color(theme::text()),
                                                         )
                                                         .sense(Sense::click_and_drag()),
                                                     );
@@ -1999,7 +2015,7 @@ impl Shell {
                                                                 pos2(x, rect.top()),
                                                                 pos2(x, rect.bottom()),
                                                             ],
-                                                            Stroke::new(2.0_f32, ACCENT),
+                                                            Stroke::new(2.0_f32, theme::accent()),
                                                         );
                                                         if ui.input(|input| {
                                                             input.pointer.any_released()
@@ -2057,9 +2073,9 @@ impl Shell {
         let (label, host) = navigation::security_label(&url);
         let expanded = self.show_security;
         let color = match label {
-            "VELINK" => ACCENT,
-            "NOT SECURE" => DANGER,
-            _ => DIM,
+            "VELINK" => theme::accent(),
+            "NOT SECURE" => theme::danger(),
+            _ => theme::dim(),
         };
         let mut clicked = false;
 
@@ -2068,7 +2084,7 @@ impl Shell {
             .order(Order::Foreground)
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(PANEL)
+                    .fill(theme::panel())
                     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 52, 66)))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::symmetric(10, 6))
@@ -2093,12 +2109,12 @@ impl Shell {
                                         "Origin requested by this tab. Page content is not loaded.",
                                     )
                                     .size(10.0)
-                                    .color(FAINT),
+                                    .color(theme::faint()),
                                 );
                                 ui.label(
                                     RichText::new("Velink Engine: phase 05 (not connected)")
                                         .size(10.0)
-                                        .color(FAINT),
+                                        .color(theme::faint()),
                                 );
                             }
                         });
@@ -2123,12 +2139,12 @@ impl Shell {
             .order(Order::Foreground)
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(PANEL)
+                    .fill(theme::panel())
                     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 52, 66)))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(12, 7))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(&toast.text).size(11.0).color(TEXT));
+                        ui.label(RichText::new(&toast.text).size(11.0).color(theme::text()));
                     });
             });
     }
@@ -2148,7 +2164,7 @@ impl Shell {
             .order(Order::Foreground)
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(PANEL)
+                    .fill(theme::panel())
                     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 52, 66)))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(8, 6))
@@ -2157,20 +2173,20 @@ impl Shell {
                             for (title, selected) in &tabs {
                                 Frame::new()
                                     .fill(if *selected {
-                                        TAB_ACTIVE
+                                        theme::tab_active()
                                     } else {
                                         Color32::TRANSPARENT
                                     })
                                     .corner_radius(CornerRadius::same(5))
                                     .inner_margin(Margin::symmetric(7, 3))
                                     .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(title).size(11.0).color(if *selected {
-                                                TEXT
+                                        ui.label(RichText::new(title).size(11.0).color(
+                                            if *selected {
+                                                theme::text()
                                             } else {
-                                                DIM
-                                            }),
-                                        );
+                                                theme::dim()
+                                            },
+                                        ));
                                     });
                             }
                         });
@@ -2263,16 +2279,38 @@ impl eframe::App for Shell {
     }
 }
 
-fn install_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG;
-    visuals.window_fill = PANEL;
-    visuals.extreme_bg_color = Color32::from_rgb(12, 14, 19);
-    visuals.override_text_color = Some(TEXT);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(33, 36, 48);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(45, 49, 64);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(52, 57, 74);
-    visuals.selection.bg_fill = ACCENT.gamma_multiply(0.35);
+fn apply_theme(ctx: &egui::Context, theme: Theme) {
+    theme::set(theme);
+    let dark = theme == Theme::Dark;
+    let mut visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    visuals.panel_fill = theme::bg();
+    visuals.window_fill = theme::panel();
+    visuals.extreme_bg_color = if dark {
+        Color32::from_rgb(12, 14, 19)
+    } else {
+        Color32::WHITE
+    };
+    visuals.override_text_color = Some(theme::text());
+    visuals.widgets.inactive.bg_fill = if dark {
+        Color32::from_rgb(33, 36, 48)
+    } else {
+        Color32::from_rgb(226, 229, 235)
+    };
+    visuals.widgets.hovered.bg_fill = if dark {
+        Color32::from_rgb(45, 49, 64)
+    } else {
+        Color32::from_rgb(214, 218, 226)
+    };
+    visuals.widgets.active.bg_fill = if dark {
+        Color32::from_rgb(52, 57, 74)
+    } else {
+        Color32::from_rgb(202, 207, 217)
+    };
+    visuals.selection.bg_fill = theme::accent().gamma_multiply(if dark { 0.35 } else { 0.2 });
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
@@ -2416,7 +2454,8 @@ fn draw_page(
     focused: bool,
     pending: &mut Option<Action>,
 ) {
-    ui.painter().rect_filled(rect, CornerRadius::ZERO, PAGE_BG);
+    ui.painter()
+        .rect_filled(rect, CornerRadius::ZERO, theme::page_bg());
 
     match content {
         PaneContent::Internal { url } if url == START_URL => {
@@ -2448,7 +2487,7 @@ fn draw_page(
         ui.painter().rect_stroke(
             rect.shrink(0.5),
             CornerRadius::ZERO,
-            Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.7)),
+            Stroke::new(1.0_f32, theme::accent().gamma_multiply(0.7)),
             egui::StrokeKind::Inside,
         );
     }
@@ -2502,9 +2541,14 @@ fn draw_starting_page(
     ui.add_space(48.0);
     ui.vertical_centered(|ui| {
         ui.set_max_width((rect.width() - 96.0).clamp(240.0, 720.0));
-        ui.label(RichText::new(title).size(26.0).strong().color(TEXT));
+        ui.label(
+            RichText::new(title)
+                .size(26.0)
+                .strong()
+                .color(theme::text()),
+        );
         ui.add_space(4.0);
-        ui.label(RichText::new(url).size(11.0).color(DIM));
+        ui.label(RichText::new(url).size(11.0).color(theme::dim()));
         ui.add_space(18.0);
         Frame::new()
             .fill(Color32::from_rgb(30, 33, 45))
@@ -2514,7 +2558,7 @@ fn draw_starting_page(
                 ui.label(
                     RichText::new("STARTING VIRTUAL BROWSER")
                         .size(10.0)
-                        .color(ACCENT),
+                        .color(theme::accent()),
                 );
             });
         ui.add_space(14.0);
@@ -2524,7 +2568,7 @@ fn draw_starting_page(
                  Its first committed frame will appear in this pane.",
             )
             .size(12.0)
-            .color(DIM),
+            .color(theme::dim()),
         );
         ui.add_space(18.0);
         if ui.button("Close tab").clicked() {
@@ -2545,21 +2589,26 @@ fn draw_closed_page(
     ui.add_space(48.0);
     ui.vertical_centered(|ui| {
         ui.set_max_width((rect.width() - 96.0).clamp(240.0, 720.0));
-        ui.label(RichText::new(title).size(26.0).strong().color(TEXT));
+        ui.label(
+            RichText::new(title)
+                .size(26.0)
+                .strong()
+                .color(theme::text()),
+        );
         ui.add_space(4.0);
-        ui.label(RichText::new(url).size(11.0).color(DIM));
+        ui.label(RichText::new(url).size(11.0).color(theme::dim()));
         ui.add_space(18.0);
         ui.label(
             RichText::new("The browser window was closed. This tab keeps the last known URL.")
                 .size(12.0)
-                .color(DIM),
+                .color(theme::dim()),
         );
         if let Some(browser) = browser {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(format!("Last browser: {}", browser_name(browser)))
                     .size(10.0)
-                    .color(FAINT),
+                    .color(theme::faint()),
             );
         }
         ui.add_space(18.0);
@@ -2586,12 +2635,17 @@ fn draw_closed_page(
 fn draw_start_page(ui: &mut Ui, rect: Rect, pending: &mut Option<Action>) {
     ui.add_space((rect.height() * 0.2).min(180.0));
     ui.vertical_centered(|ui| {
-        ui.label(RichText::new("Velink").size(44.0).strong().color(TEXT));
+        ui.label(
+            RichText::new("Velink")
+                .size(44.0)
+                .strong()
+                .color(theme::text()),
+        );
         ui.add_space(2.0);
         ui.label(
             RichText::new("Content first. Chrome on demand.")
                 .size(12.0)
-                .color(DIM),
+                .color(theme::dim()),
         );
         ui.add_space(22.0);
         if ui
@@ -2608,17 +2662,17 @@ fn draw_start_page(ui: &mut Ui, rect: Rect, pending: &mut Option<Action>) {
         ui.label(
             RichText::new("Ctrl+K   Command palette")
                 .size(11.0)
-                .color(FAINT),
+                .color(theme::faint()),
         );
         ui.label(
             RichText::new("Ctrl+L   Open URL      Ctrl+T   New tab")
                 .size(11.0)
-                .color(FAINT),
+                .color(theme::faint()),
         );
         ui.label(
             RichText::new("Ctrl+D   Split right   Ctrl+Shift+D   Split down")
                 .size(11.0)
-                .color(FAINT),
+                .color(theme::faint()),
         );
     });
 }
@@ -2633,9 +2687,14 @@ fn draw_unconnected_page(
     ui.add_space(48.0);
     ui.vertical_centered(|ui| {
         ui.set_max_width((rect.width() - 96.0).clamp(240.0, 720.0));
-        ui.label(RichText::new(title).size(28.0).strong().color(TEXT));
+        ui.label(
+            RichText::new(title)
+                .size(28.0)
+                .strong()
+                .color(theme::text()),
+        );
         ui.add_space(4.0);
-        ui.label(RichText::new(url).size(11.0).color(DIM));
+        ui.label(RichText::new(url).size(11.0).color(theme::dim()));
         ui.add_space(18.0);
         Frame::new()
             .fill(Color32::from_rgb(30, 33, 45))
@@ -2645,7 +2704,7 @@ fn draw_unconnected_page(
                 ui.label(
                     RichText::new("WEB ENGINE NOT CONNECTED")
                         .size(10.0)
-                        .color(ACCENT),
+                        .color(theme::accent()),
                 );
             });
         ui.add_space(14.0);
@@ -2656,7 +2715,7 @@ fn draw_unconnected_page(
                  in phase 02.",
             )
             .size(12.0)
-            .color(DIM),
+            .color(theme::dim()),
         );
         ui.add_space(18.0);
         ui.horizontal(|ui| {
@@ -2699,7 +2758,7 @@ fn draw_palette(
         .order(Order::Foreground)
         .show(ctx, |ui| {
             Frame::new()
-                .fill(PANEL)
+                .fill(theme::panel())
                 .stroke(Stroke::new(1.0_f32, Color32::from_rgb(58, 63, 82)))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(12, 12))
@@ -2726,7 +2785,9 @@ fn draw_palette(
                             ui.add_space(6.0);
                             if filtered.is_empty() {
                                 ui.label(
-                                    RichText::new("No matching command").size(11.0).color(FAINT),
+                                    RichText::new("No matching command")
+                                        .size(11.0)
+                                        .color(theme::faint()),
                                 );
                             } else {
                                 egui::ScrollArea::vertical()
@@ -2757,7 +2818,7 @@ fn draw_palette(
                             ui.label(
                                 RichText::new("Enter  open     Esc  cancel")
                                     .size(10.0)
-                                    .color(FAINT),
+                                    .color(theme::faint()),
                             );
                             if !palette.query.trim().is_empty() {
                                 ui.label(
@@ -2767,7 +2828,7 @@ fn draw_palette(
                                             .unwrap_or_else(|error| format!("invalid ({error})"))
                                     ))
                                     .size(10.0)
-                                    .color(DIM),
+                                    .color(theme::dim()),
                                 );
                             }
                         }
@@ -2776,7 +2837,7 @@ fn draw_palette(
                             ui.label(
                                 RichText::new("Enter  rename     Esc  cancel")
                                     .size(10.0)
-                                    .color(FAINT),
+                                    .color(theme::faint()),
                             );
                         }
                     }
