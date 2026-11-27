@@ -71,6 +71,7 @@ struct State {
     /// Maps a client surface to the window table entry it belongs to.
     surfaces: HashMap<WlSurface, u64>,
     toplevels: HashMap<u64, ToplevelSurface>,
+    popups: HashMap<u64, PopupSurface>,
 }
 
 impl State {
@@ -87,6 +88,11 @@ impl State {
         self.toplevels
             .get(&window)
             .map(|toplevel| toplevel.wl_surface().clone())
+            .or_else(|| {
+                self.popups
+                    .get(&window)
+                    .map(|popup| popup.wl_surface().clone())
+            })
     }
 
     fn focus_window(&mut self, window: u64) {
@@ -177,10 +183,7 @@ impl State {
         self.pointer.clone().frame(self);
     }
 
-    fn pointer_leave(&mut self, window: u64) {
-        if self.focused_window != Some(window) {
-            return;
-        }
+    fn pointer_leave(&mut self, _window: u64) {
         let time = self.time();
         let serial = self.next_serial();
         self.pointer.clone().motion(
@@ -192,6 +195,14 @@ impl State {
                 time,
             },
         );
+    }
+
+    fn drop_windows(&mut self, removed: &[u64]) {
+        self.surfaces.retain(|_, window| !removed.contains(window));
+        for id in removed {
+            self.toplevels.remove(id);
+            self.popups.remove(id);
+        }
     }
 }
 
@@ -223,9 +234,72 @@ impl XdgShellHandler for State {
         surface.send_configure();
     }
 
-    fn new_popup(&mut self, _: PopupSurface, _: PositionerState) {}
-    fn grab(&mut self, _: PopupSurface, _: wl_seat::WlSeat, _: Serial) {}
-    fn reposition_request(&mut self, _: PopupSurface, _: PositionerState, _: u32) {}
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        let parent = surface
+            .get_parent_surface()
+            .and_then(|surface| self.surfaces.get(&surface).copied());
+        let Some(parent) = parent else {
+            surface.send_popup_done();
+            return;
+        };
+        let geometry = positioner.get_geometry();
+        let Some(id) = self
+            .shared
+            .open_popup(parent, geometry.loc.x, geometry.loc.y)
+        else {
+            surface.send_popup_done();
+            return;
+        };
+        self.surfaces.insert(surface.wl_surface().clone(), id);
+        self.popups.insert(id, surface.clone());
+        self.output.enter(surface.wl_surface());
+        surface.with_pending_state(|state| {
+            state.geometry = geometry;
+            state.positioner = positioner;
+        });
+        if surface.send_configure().is_err() {
+            let removed = self.shared.remove_window(id);
+            self.drop_windows(&removed);
+        }
+    }
+
+    fn grab(&mut self, popup: PopupSurface, _seat: wl_seat::WlSeat, serial: Serial) {
+        let Some(id) = self.surfaces.get(popup.wl_surface()).copied() else {
+            return;
+        };
+        self.shared.set_grabbed(id, true);
+        if let Some(keyboard) = self.keyboard.clone() {
+            keyboard.set_focus(self, Some(popup.wl_surface().clone()), serial);
+        }
+        self.focused_window = Some(id);
+    }
+
+    fn reposition_request(&mut self, popup: PopupSurface, positioner: PositionerState, token: u32) {
+        let geometry = positioner.get_geometry();
+        if let Some(id) = self.surfaces.get(popup.wl_surface()).copied() {
+            self.shared.move_popup(id, geometry.loc.x, geometry.loc.y);
+        }
+        popup.with_pending_state(|state| {
+            state.geometry = geometry;
+            state.positioner = positioner;
+        });
+        popup.send_repositioned(token);
+    }
+
+    fn popup_destroyed(&mut self, surface: PopupSurface) {
+        let Some(id) = self.surfaces.get(surface.wl_surface()).copied() else {
+            return;
+        };
+        let parent = self.shared.parent_of(id);
+        let removed = self.shared.remove_window(id);
+        self.drop_windows(&removed);
+        if self.focused_window == Some(id) {
+            self.focused_window = None;
+            if let Some(parent) = parent {
+                self.focus_window(parent);
+            }
+        }
+    }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
         if let Some(id) = self.surfaces.get(surface.wl_surface()).copied() {
@@ -234,9 +308,9 @@ impl XdgShellHandler for State {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        if let Some(id) = self.surfaces.remove(surface.wl_surface()) {
-            self.toplevels.remove(&id);
-            self.shared.remove_window(id);
+        if let Some(id) = self.surfaces.get(surface.wl_surface()).copied() {
+            let removed = self.shared.remove_window(id);
+            self.drop_windows(&removed);
         }
     }
 }
@@ -462,6 +536,7 @@ fn run(
         shared,
         surfaces: HashMap::new(),
         toplevels: HashMap::new(),
+        popups: HashMap::new(),
     };
     let socket = match socket_name.as_deref() {
         Some(name) => ListeningSocket::bind(name),
@@ -622,6 +697,28 @@ mod tests {
                     frame.data.len(),
                     frame.header.stride as usize * frame.header.height as usize
                 );
+
+                // A right click should open Chrome's context menu as an
+                // xdg_popup that we can capture separately from the toplevel.
+                shared.pointer_button(window.id, 0x111, true, 120.0, 120.0);
+                shared.pointer_button(window.id, 0x111, false, 120.0, 120.0);
+                let popup_deadline = Instant::now() + Duration::from_secs(20);
+                loop {
+                    let windows = shared.list_windows();
+                    if let Some(popup) = windows.iter().find(|popup| {
+                        popup.popup && popup.parent == Some(window.id) && popup.generation > 0
+                    }) {
+                        let frame = shared.frame(popup.id).expect("popup frame is stored");
+                        assert!(frame.header.width > 0 && frame.header.height > 0);
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < popup_deadline,
+                        "no popup arrived; windows: {windows:?}"
+                    );
+                    thread::sleep(Duration::from_millis(100));
+                }
+
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = std::fs::remove_dir_all(&profile);

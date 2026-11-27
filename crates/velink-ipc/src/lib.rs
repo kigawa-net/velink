@@ -46,6 +46,14 @@ pub struct WindowInfo {
     /// Incremented for every committed frame.
     pub generation: u64,
     pub mapped: bool,
+    /// Parent window for popups.
+    pub parent: Option<u64>,
+    /// Popup offset relative to the parent window's top-left.
+    pub x: i32,
+    pub y: i32,
+    pub popup: bool,
+    /// An xdg_popup grab is active (menus take keyboard focus).
+    pub grabbed: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
@@ -441,6 +449,11 @@ mod tests {
                     height: 600,
                     generation: 3,
                     mapped: true,
+                    parent: None,
+                    x: 0,
+                    y: 0,
+                    popup: false,
+                    grabbed: false,
                 }],
             };
             write_message(&mut stream, &response, &[]).unwrap();

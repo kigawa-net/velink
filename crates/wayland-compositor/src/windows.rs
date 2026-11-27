@@ -57,6 +57,11 @@ struct WindowEntry {
     mapped: bool,
     generation: u64,
     latest: Option<Arc<Frame>>,
+    parent: Option<u64>,
+    x: i32,
+    y: i32,
+    popup: bool,
+    grabbed: bool,
 }
 
 #[derive(Default)]
@@ -92,9 +97,66 @@ impl WindowTable {
                 mapped: false,
                 generation: 0,
                 latest: None,
+                parent: None,
+                x: 0,
+                y: 0,
+                popup: false,
+                grabbed: false,
             },
         );
         id
+    }
+
+    /// Create a popup child at an offset relative to its parent window.
+    pub fn open_popup(&mut self, parent: u64, x: i32, y: i32) -> Option<u64> {
+        if !self.windows.contains_key(&parent) {
+            return None;
+        }
+        self.next_window += 1;
+        let id = self.next_window;
+        self.windows.insert(
+            id,
+            WindowEntry {
+                launch: None,
+                title: String::new(),
+                width: 0,
+                height: 0,
+                mapped: false,
+                generation: 0,
+                latest: None,
+                parent: Some(parent),
+                x,
+                y,
+                popup: true,
+                grabbed: false,
+            },
+        );
+        Some(id)
+    }
+
+    pub fn move_popup(&mut self, id: u64, x: i32, y: i32) -> bool {
+        match self.windows.get_mut(&id) {
+            Some(window) if window.popup => {
+                window.x = x;
+                window.y = y;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn parent_of(&self, id: u64) -> Option<u64> {
+        self.windows.get(&id)?.parent
+    }
+
+    pub fn set_grabbed(&mut self, id: u64, grabbed: bool) -> bool {
+        match self.windows.get_mut(&id) {
+            Some(window) if window.popup => {
+                window.grabbed = grabbed;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn set_title(&mut self, id: u64, title: &str) -> bool {
@@ -167,12 +229,39 @@ impl WindowTable {
                 height: window.height,
                 generation: window.generation,
                 mapped: window.mapped,
+                parent: window.parent,
+                x: window.x,
+                y: window.y,
+                popup: window.popup,
+                grabbed: window.grabbed,
             })
             .collect()
     }
 
     pub fn remove(&mut self, id: u64) -> bool {
         self.windows.remove(&id).is_some()
+    }
+
+    /// Remove a window and every popup descendant. Returns removed window IDs.
+    pub fn remove_tree(&mut self, id: u64) -> Vec<u64> {
+        if !self.windows.contains_key(&id) {
+            return Vec::new();
+        }
+        let mut pending = vec![id];
+        let mut removed = Vec::new();
+        while let Some(current) = pending.pop() {
+            pending.extend(
+                self.windows
+                    .iter()
+                    .filter(|(_, window)| window.parent == Some(current))
+                    .map(|(id, _)| *id)
+                    .collect::<Vec<_>>(),
+            );
+            if self.windows.remove(&current).is_some() {
+                removed.push(current);
+            }
+        }
+        removed
     }
 
     pub fn len(&self) -> usize {
@@ -300,6 +389,31 @@ impl Shared {
         self.table.lock().expect("window table").open_window()
     }
 
+    pub fn open_popup(&self, parent: u64, x: i32, y: i32) -> Option<u64> {
+        self.table
+            .lock()
+            .expect("window table")
+            .open_popup(parent, x, y)
+    }
+
+    pub fn move_popup(&self, id: u64, x: i32, y: i32) {
+        self.table
+            .lock()
+            .expect("window table")
+            .move_popup(id, x, y);
+    }
+
+    pub fn set_grabbed(&self, id: u64, grabbed: bool) {
+        self.table
+            .lock()
+            .expect("window table")
+            .set_grabbed(id, grabbed);
+    }
+
+    pub fn parent_of(&self, id: u64) -> Option<u64> {
+        self.table.lock().expect("window table").parent_of(id)
+    }
+
     pub fn set_title(&self, id: u64, title: &str) {
         self.table
             .lock()
@@ -329,8 +443,8 @@ impl Shared {
             .push_frame(id, width, height, stride, format, data);
     }
 
-    pub fn remove_window(&self, id: u64) {
-        self.table.lock().expect("window table").remove(id);
+    pub fn remove_window(&self, id: u64) -> Vec<u64> {
+        self.table.lock().expect("window table").remove_tree(id)
     }
 
     pub fn resize(&self, window: u64, width: u32, height: u32) {
@@ -479,5 +593,38 @@ mod tests {
             .unwrap();
         assert!(table.remove(id));
         assert!(table.frame(id).is_none());
+    }
+
+    #[test]
+    fn popups_keep_their_parent_and_offset() {
+        let mut table = WindowTable::default();
+        let parent = table.open_window();
+        let popup = table.open_popup(parent, 12, 34).unwrap();
+        assert!(table.move_popup(popup, 20, 40));
+        let info = table.list();
+        let popup_info = info.iter().find(|window| window.id == popup).unwrap();
+        assert_eq!(popup_info.parent, Some(parent));
+        assert_eq!((popup_info.x, popup_info.y), (20, 40));
+        assert!(popup_info.popup);
+        assert!(!popup_info.grabbed);
+        assert!(table.set_grabbed(popup, true));
+        assert!(
+            table
+                .list()
+                .iter()
+                .any(|window| window.id == popup && window.grabbed)
+        );
+    }
+
+    #[test]
+    fn removing_a_parent_removes_its_popups() {
+        let mut table = WindowTable::default();
+        let parent = table.open_window();
+        let popup = table.open_popup(parent, 0, 0).unwrap();
+        let grandchild = table.open_popup(popup, 0, 0).unwrap();
+        let removed = table.remove_tree(parent);
+        assert_eq!(removed.len(), 3);
+        assert!(table.list().is_empty());
+        assert!(table.frame(grandchild).is_none());
     }
 }

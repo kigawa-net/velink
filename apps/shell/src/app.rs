@@ -45,6 +45,22 @@ struct TextureEntry {
     texture: egui::TextureHandle,
 }
 
+#[derive(Clone, Debug)]
+struct PopupInfo {
+    id: u64,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    grabbed: bool,
+}
+
+struct PopupView {
+    texture: egui::TextureId,
+    offset: (i32, i32),
+    size: (u32, u32),
+}
+
 enum PaneContent {
     Internal {
         url: String,
@@ -54,6 +70,7 @@ enum PaneContent {
         texture: Option<egui::TextureId>,
         size: (u32, u32),
         closed: bool,
+        popups: Vec<PopupView>,
     },
 }
 
@@ -78,10 +95,11 @@ pub struct Shell {
     now: f64,
     last_window_title: String,
     session: Option<BrowserSession>,
-    textures: HashMap<TabId, TextureEntry>,
+    textures: HashMap<u64, TextureEntry>,
     closed_tabs: HashSet<TabId>,
     last_resize: HashMap<TabId, (u32, u32)>,
     window_tabs: HashMap<u64, TabId>,
+    popups: HashMap<u64, Vec<PopupInfo>>,
     input_focus: Option<u64>,
     sent_modifiers: [bool; 4],
     pointer_inside: bool,
@@ -108,6 +126,7 @@ impl Shell {
             closed_tabs: HashSet::new(),
             last_resize: HashMap::new(),
             window_tabs: HashMap::new(),
+            popups: HashMap::new(),
             input_focus: None,
             sent_modifiers: [false; 4],
             pointer_inside: false,
@@ -258,12 +277,13 @@ impl Shell {
     }
 
     fn close_tab(&mut self, id: TabId) {
-        if let Some(window) = self.active_browser().tab(id).and_then(external_window_id) {
+        let window = self.active_browser().tab(id).and_then(external_window_id);
+        if let Some(window) = window {
             if let Some(session) = self.session.as_mut() {
                 let _ = session.client().close_window(window);
             }
+            self.textures.remove(&window);
         }
-        self.textures.remove(&id);
         self.last_resize.remove(&id);
         self.closed_tabs.remove(&id);
         self.window_tabs.retain(|_, tab| *tab != id);
@@ -373,15 +393,23 @@ impl Shell {
 
     fn close_workspace(&mut self, id: WorkspaceId) {
         let was_active = self.workspaces.active_id() == Some(id);
-        let tab_ids: Vec<TabId> = self
+        let tabs: Vec<(TabId, Option<u64>)> = self
             .workspaces
             .get(id)
-            .map(|workspace| workspace.browser.tabs().map(|tab| tab.id).collect())
+            .map(|workspace| {
+                workspace
+                    .browser
+                    .tabs()
+                    .map(|tab| (tab.id, external_window_id(tab)))
+                    .collect()
+            })
             .unwrap_or_default();
         match self.workspaces.remove(id) {
             Ok(_) => {
-                for tab in tab_ids {
-                    self.textures.remove(&tab);
+                for (tab, window) in tabs {
+                    if let Some(window) = window {
+                        self.textures.remove(&window);
+                    }
                     self.last_resize.remove(&tab);
                     self.closed_tabs.remove(&tab);
                     self.window_tabs.retain(|_, bound| *bound != tab);
@@ -576,6 +604,37 @@ impl Shell {
             || ctx.input(|input| input.modifiers.ctrl)
     }
 
+    fn upload_frame(&mut self, ctx: &egui::Context, window: u64, frame: velink_ipc::Frame) {
+        let Some(rgba) = frame.to_rgba_opaque() else {
+            return;
+        };
+        let width = frame.header.width as usize;
+        let height = frame.header.height as usize;
+        if width == 0 || height == 0 {
+            return;
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+        if let Some(entry) = self.textures.get_mut(&window) {
+            entry.texture.set(image, egui::TextureOptions::LINEAR);
+            entry.generation = frame.header.generation;
+            entry.size = (width as u32, height as u32);
+        } else {
+            let texture = ctx.load_texture(
+                format!("velink-frame-{window}"),
+                image,
+                egui::TextureOptions::LINEAR,
+            );
+            self.textures.insert(
+                window,
+                TextureEntry {
+                    generation: frame.header.generation,
+                    size: (width as u32, height as u32),
+                    texture,
+                },
+            );
+        }
+    }
+
     fn sync_browser(&mut self, ctx: &egui::Context) {
         if self.session.is_none() {
             return;
@@ -650,41 +709,12 @@ impl Shell {
                 }
             }
 
-            let current = self.textures.get(&tab_id).map(|entry| entry.generation);
+            let current = self.textures.get(&window.id).map(|entry| entry.generation);
             if current == Some(window.generation) {
                 continue;
             }
             match session.client().frame(window.id) {
-                Ok(Some(frame)) => {
-                    let Some(rgba) = frame.to_rgba_opaque() else {
-                        continue;
-                    };
-                    let width = frame.header.width as usize;
-                    let height = frame.header.height as usize;
-                    if width == 0 || height == 0 {
-                        continue;
-                    }
-                    let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-                    if let Some(entry) = self.textures.get_mut(&tab_id) {
-                        entry.texture.set(image, egui::TextureOptions::LINEAR);
-                        entry.generation = frame.header.generation;
-                        entry.size = (width as u32, height as u32);
-                    } else {
-                        let texture = ctx.load_texture(
-                            format!("velink-frame-{}", tab_id.0),
-                            image,
-                            egui::TextureOptions::LINEAR,
-                        );
-                        self.textures.insert(
-                            tab_id,
-                            TextureEntry {
-                                generation: frame.header.generation,
-                                size: (width as u32, height as u32),
-                                texture,
-                            },
-                        );
-                    }
-                }
+                Ok(Some(frame)) => self.upload_frame(ctx, window.id, frame),
                 Ok(None) => {}
                 Err(error) => {
                     failure = Some(error.to_string());
@@ -710,7 +740,7 @@ impl Shell {
         // A browser can open additional toplevels (new windows, dialogs).
         // Give each one a tab instead of dropping it.
         for window in &windows {
-            if !window.mapped || window.generation == 0 {
+            if window.popup || !window.mapped || window.generation == 0 {
                 continue;
             }
             if self.window_tabs.contains_key(&window.id) || window.launch.is_some() {
@@ -724,6 +754,42 @@ impl Shell {
             let tab = self.add_external_tab(0, Some(window.id), "about:blank".to_owned(), title);
             self.window_tabs.insert(window.id, tab);
         }
+
+        let mut popups: HashMap<u64, Vec<PopupInfo>> = HashMap::new();
+        let mut live: HashSet<u64> = HashSet::new();
+        for window in &windows {
+            live.insert(window.id);
+            if !window.popup {
+                continue;
+            }
+            if let Some(parent) = window.parent {
+                popups.entry(parent).or_default().push(PopupInfo {
+                    id: window.id,
+                    x: window.x,
+                    y: window.y,
+                    width: window.width,
+                    height: window.height,
+                    grabbed: window.grabbed,
+                });
+            }
+        }
+        for list in popups.values_mut() {
+            list.sort_by_key(|popup| popup.id);
+        }
+        for info in popups.values().flatten() {
+            let Some(window) = windows.iter().find(|window| window.id == info.id) else {
+                continue;
+            };
+            let current = self.textures.get(&window.id).map(|entry| entry.generation);
+            if current == Some(window.generation) {
+                continue;
+            }
+            if let Ok(Some(frame)) = session.client().frame(window.id) {
+                self.upload_frame(ctx, window.id, frame);
+            }
+        }
+        self.textures.retain(|window, _| live.contains(window));
+        self.popups = popups;
 
         let desired = self.focused_tab().and_then(external_window_id);
         if desired != self.input_focus {
@@ -777,6 +843,85 @@ impl Shell {
         let panes = layout::panes(self.active_browser().layout()?, area);
         let pane = panes.into_iter().find(|pane| pane.tab_id == tab.id)?;
         Some((window, pane.rect))
+    }
+
+    fn window_layout(&self, window: u64, pane: Rect) -> (Rect, f32) {
+        let (width, height) = self
+            .textures
+            .get(&window)
+            .map(|entry| entry.size)
+            .unwrap_or((0, 0));
+        if width == 0 || height == 0 {
+            return (pane, 1.0);
+        }
+        let scale = (pane.width() / width as f32).min(pane.height() / height as f32);
+        (
+            Rect::from_center_size(
+                pane.center(),
+                vec2(width as f32 * scale, height as f32 * scale),
+            ),
+            scale,
+        )
+    }
+
+    fn popup_rect(&self, popup: &PopupInfo, image: Rect, scale: f32) -> Rect {
+        let (width, height) = self
+            .textures
+            .get(&popup.id)
+            .map(|entry| entry.size)
+            .unwrap_or((popup.width, popup.height));
+        Rect::from_min_size(
+            pos2(
+                image.left() + popup.x as f32 * scale,
+                image.top() + popup.y as f32 * scale,
+            ),
+            vec2(width as f32 * scale, height as f32 * scale),
+        )
+    }
+
+    fn keyboard_target(&self, base: u64) -> u64 {
+        self.popups
+            .get(&base)
+            .and_then(|popups| popups.iter().rev().find(|popup| popup.grabbed))
+            .map(|popup| popup.id)
+            .unwrap_or(base)
+    }
+
+    fn pointer_target(
+        &self,
+        base: u64,
+        pane: Rect,
+        position: egui::Pos2,
+    ) -> Option<(u64, f64, f64)> {
+        let (image, scale) = self.window_layout(base, pane);
+        let popups = self.popups.get(&base);
+        if let Some(popups) = popups {
+            if let Some(grabbed) = popups.iter().rev().find(|popup| popup.grabbed) {
+                let rect = self.popup_rect(grabbed, image, scale);
+                return Some((
+                    grabbed.id,
+                    ((position.x - rect.left()) / scale) as f64,
+                    ((position.y - rect.top()) / scale) as f64,
+                ));
+            }
+            for popup in popups.iter().rev() {
+                let rect = self.popup_rect(popup, image, scale);
+                if rect.contains(position) {
+                    return Some((
+                        popup.id,
+                        ((position.x - rect.left()) / scale) as f64,
+                        ((position.y - rect.top()) / scale) as f64,
+                    ));
+                }
+            }
+        }
+        image.contains(position).then(|| {
+            (
+                base,
+                ((position.x - image.left()) / scale) as f64,
+                ((position.y - image.top()) / scale) as f64,
+            )
+        })
     }
 
     fn queue_modifier_changes(
@@ -851,14 +996,8 @@ impl Shell {
         let events = ctx.input(|input| input.events.clone());
         let mut requests = Vec::new();
         let mut pointer_inside = self.pointer_inside;
-        self.queue_modifier_changes(&mut requests, window, modifiers);
-
-        let local = |position: egui::Pos2| {
-            (
-                (position.x - rect.left()) as f64,
-                (position.y - rect.top()) as f64,
-            )
-        };
+        let keyboard = self.keyboard_target(window);
+        self.queue_modifier_changes(&mut requests, keyboard, modifiers);
 
         for event in events {
             match event {
@@ -869,19 +1008,19 @@ impl Shell {
                     modifiers,
                     ..
                 } => {
-                    self.queue_modifier_changes(&mut requests, window, modifiers);
+                    let keyboard = self.keyboard_target(window);
+                    self.queue_modifier_changes(&mut requests, keyboard, modifiers);
                     if let Some(keycode) = keymap::evdev(physical_key.unwrap_or(key)) {
                         requests.push(velink_ipc::Request::Key {
-                            window,
+                            window: keyboard,
                             keycode,
                             pressed,
                         });
                     }
                 }
                 Event::PointerMoved(position) => {
-                    if rect.contains(position) {
-                        let (x, y) = local(position);
-                        push_motion(&mut requests, window, x, y);
+                    if let Some((target, x, y)) = self.pointer_target(window, rect, position) {
+                        push_motion(&mut requests, target, x, y);
                         pointer_inside = true;
                     } else if pointer_inside {
                         requests.push(velink_ipc::Request::PointerLeave { window });
@@ -895,12 +1034,12 @@ impl Shell {
                     modifiers,
                     ..
                 } => {
-                    if rect.contains(pos) {
-                        self.queue_modifier_changes(&mut requests, window, modifiers);
-                        let (x, y) = local(pos);
-                        push_motion(&mut requests, window, x, y);
+                    if let Some((target, x, y)) = self.pointer_target(window, rect, pos) {
+                        let keyboard = self.keyboard_target(window);
+                        self.queue_modifier_changes(&mut requests, keyboard, modifiers);
+                        push_motion(&mut requests, target, x, y);
                         requests.push(velink_ipc::Request::PointerButton {
-                            window,
+                            window: target,
                             button: evdev_button(button),
                             pressed,
                             x,
@@ -909,16 +1048,17 @@ impl Shell {
                     }
                 }
                 Event::MouseWheel { unit, delta, .. } => {
-                    if let Some(position) = hover.filter(|position| rect.contains(*position)) {
+                    if let Some((target, x, y)) =
+                        hover.and_then(|position| self.pointer_target(window, rect, position))
+                    {
                         let factor = match unit {
                             MouseWheelUnit::Point => 0.3,
                             MouseWheelUnit::Line => 15.0,
                             MouseWheelUnit::Page => 120.0,
                         };
-                        let (x, y) = local(position);
-                        push_motion(&mut requests, window, x, y);
+                        push_motion(&mut requests, target, x, y);
                         requests.push(velink_ipc::Request::PointerAxis {
-                            window,
+                            window: target,
                             x,
                             y,
                             vertical: -f64::from(delta.y) * factor,
@@ -935,7 +1075,8 @@ impl Shell {
         }
 
         let modifiers = ctx.input(|input| input.modifiers);
-        self.queue_modifier_changes(&mut requests, window, modifiers);
+        let keyboard = self.keyboard_target(window);
+        self.queue_modifier_changes(&mut requests, keyboard, modifiers);
 
         if session.client().batch(&requests).is_err() {
             self.input_focus = None;
@@ -946,6 +1087,25 @@ impl Shell {
             self.session = Some(session);
             self.pointer_inside = pointer_inside;
         }
+    }
+
+    fn popup_views(&self, window: u64) -> Vec<PopupView> {
+        self.popups
+            .get(&window)
+            .map(|popups| {
+                popups
+                    .iter()
+                    .filter_map(|popup| {
+                        let entry = self.textures.get(&popup.id)?;
+                        Some(PopupView {
+                            texture: entry.texture.id(),
+                            offset: (popup.x, popup.y),
+                            size: entry.size,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn panes(&self, area: Rect) -> Vec<PaneView> {
@@ -960,13 +1120,16 @@ impl Shell {
                     ContentTarget::InternalPage { url } => {
                         PaneContent::Internal { url: url.clone() }
                     }
-                    ContentTarget::ExternalBrowser { url, .. } => {
-                        let texture = self.textures.get(&tab.id);
+                    ContentTarget::ExternalBrowser { url, window_id, .. } => {
+                        let window = window_id.map(|id| id.0);
+                        let texture = window.and_then(|id| self.textures.get(&id));
+                        let popups = window.map(|id| self.popup_views(id)).unwrap_or_default();
                         PaneContent::External {
                             url: url.clone(),
                             texture: texture.map(|entry| entry.texture.id()),
                             size: texture.map(|entry| entry.size).unwrap_or((0, 0)),
                             closed: self.closed_tabs.contains(&tab.id),
+                            popups,
                         }
                     }
                 };
@@ -1423,7 +1586,9 @@ fn draw_page(
             texture: Some(texture),
             size,
             closed: false,
-        } => draw_texture_page(ui, rect, *texture, *size),
+            popups,
+            ..
+        } => draw_texture_page(ui, rect, *texture, *size, popups),
         PaneContent::External {
             url, closed: true, ..
         } => draw_closed_page(ui, rect, title, url, tab_id, pending),
@@ -1442,7 +1607,13 @@ fn draw_page(
     }
 }
 
-fn draw_texture_page(ui: &mut Ui, rect: Rect, texture: egui::TextureId, size: (u32, u32)) {
+fn draw_texture_page(
+    ui: &mut Ui,
+    rect: Rect,
+    texture: egui::TextureId,
+    size: (u32, u32),
+    popups: &[PopupView],
+) {
     ui.painter()
         .rect_filled(rect, CornerRadius::ZERO, Color32::BLACK);
     let (width, height) = size;
@@ -1455,12 +1626,22 @@ fn draw_texture_page(ui: &mut Ui, rect: Rect, texture: egui::TextureId, size: (u
     }
     let image_size = vec2(width as f32 * scale, height as f32 * scale);
     let image_rect = Rect::from_center_size(rect.center(), image_size);
-    ui.painter().image(
-        texture,
-        image_rect,
-        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-        Color32::WHITE,
-    );
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    ui.painter().image(texture, image_rect, uv, Color32::WHITE);
+    for popup in popups {
+        if popup.size.0 == 0 || popup.size.1 == 0 {
+            continue;
+        }
+        let popup_rect = Rect::from_min_size(
+            pos2(
+                image_rect.left() + popup.offset.0 as f32 * scale,
+                image_rect.top() + popup.offset.1 as f32 * scale,
+            ),
+            vec2(popup.size.0 as f32 * scale, popup.size.1 as f32 * scale),
+        );
+        ui.painter()
+            .image(popup.texture, popup_rect, uv, Color32::WHITE);
+    }
 }
 
 fn draw_starting_page(
