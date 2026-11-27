@@ -18,6 +18,7 @@ use velink_core::{
     SplitAxis, SurfaceId, Tab, TabId, Workspace, WorkspaceId, WorkspaceSet,
 };
 
+use crate::audit::AuditLog;
 use crate::bookmarks::{self, Bookmarks};
 use crate::browser::BrowserSession;
 use crate::commands::{self, Action, Palette, PaletteItem, PaletteMode};
@@ -130,6 +131,7 @@ pub struct Shell {
     settings_chromium: String,
     fullscreen: bool,
     pending_launches: HashMap<TabId, f64>,
+    audit: AuditLog,
 }
 
 impl Shell {
@@ -198,6 +200,7 @@ impl Shell {
             settings_chromium,
             fullscreen: false,
             pending_launches: HashMap::new(),
+            audit: AuditLog::new(),
         };
         if shell
             .workspaces
@@ -295,13 +298,17 @@ impl Shell {
         self.settings_chromium = settings.chromium_bin.clone().unwrap_or_default();
         self.settings = settings;
         match self.settings.save(&self.settings_path) {
-            Ok(()) => self.toast("Settings saved".to_owned()),
+            Ok(()) => {
+                self.audit.log("settings_saved", "updated");
+                self.toast("Settings saved".to_owned());
+            }
             Err(error) => self.toast(format!("Could not save settings: {error}")),
         }
         self.settings_open = false;
     }
 
     fn shutdown_runtime(&mut self) {
+        self.audit.log("runtime_stop", "local");
         self.session = None;
         self.textures.clear();
         self.last_resize.clear();
@@ -603,6 +610,10 @@ impl Shell {
                 return;
             }
         };
+        self.audit.log(
+            "browser_reopen",
+            &format!("{} {}", browser_name(browser), url),
+        );
         self.record_history(&url);
         if let Some(window) = old_window {
             self.textures.remove(&window);
@@ -677,6 +688,8 @@ impl Shell {
             format!("{}: starting", browser_name(kind)),
             Some(kind),
         );
+        self.audit
+            .log("browser_launch", &format!("{} {}", browser_name(kind), url));
         self.record_history(&url);
         self.pending_launches.insert(tab, self.now + 30.0);
         self.activate_tab(tab);
@@ -704,6 +717,12 @@ impl Shell {
     }
 
     fn close_tab(&mut self, id: TabId) {
+        if let Some(tab) = self.active_browser().tab(id) {
+            self.audit.log(
+                "tab_close",
+                &format!("{} {}", tab.title, tab.target.url().unwrap_or("")),
+            );
+        }
         let window = self.active_browser().tab(id).and_then(external_window_id);
         if let Some(window) = window {
             if let Some(session) = self.session.as_mut() {
@@ -906,6 +925,7 @@ impl Shell {
         };
         let Some(focused) = self.focused else {
             self.open_internal_tab(&url);
+            self.audit.log("navigate", &url);
             self.record_history(&url);
             self.toast(format!("Opened {url}"));
             return;
@@ -936,6 +956,7 @@ impl Shell {
                 Ok(()) => {
                     self.sent_modifiers[0] = false;
                     self.update_tab_url(focused, &url);
+                    self.audit.log("navigate", &url);
                     self.record_history(&url);
                     self.toast(format!("Navigating to {url}"));
                 }
@@ -955,6 +976,7 @@ impl Shell {
             tab.title = navigation::title_for(&url);
             tab.target = ContentTarget::InternalPage { url: url.clone() };
         }
+        self.audit.log("navigate", &url);
         self.record_history(&url);
         self.toast(format!("Requested {url} (web engine not connected)"));
     }
@@ -1041,7 +1063,10 @@ impl Shell {
                     return;
                 };
                 match self.workspaces.rename(id, &name) {
-                    Ok(()) => self.toast("Workspace renamed".to_owned()),
+                    Ok(()) => {
+                        self.audit.log("workspace_rename", &name);
+                        self.toast("Workspace renamed".to_owned());
+                    }
                     Err(_) => self.toast("Workspace name must not be empty".to_owned()),
                 }
             }
@@ -1733,6 +1758,8 @@ impl Shell {
         self.queue_modifier_changes(&mut requests, keyboard, modifiers);
 
         if let Some(text) = clipboard {
+            self.audit
+                .log("clipboard_set", &format!("{} bytes", text.len()));
             let _ = session.client().set_clipboard(&text);
         }
 

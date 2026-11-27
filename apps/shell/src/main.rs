@@ -1,4 +1,5 @@
 mod app;
+mod audit;
 mod bookmarks;
 mod browser;
 mod commands;

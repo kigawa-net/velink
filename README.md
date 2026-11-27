@@ -52,6 +52,10 @@ Workspace、タブ、分割レイアウト、フォーカスは `~/.config/velin
 `Ctrl+,` で設定を開き、Firefox / Chromium の実行ファイルパスを指定できます
 （`~/.config/velink/settings.json`）。変更はブラウザランタイムの次回起動時に反映されます。
 
+操作の監査ログを `~/.local/state/velink/audit.jsonl`（`XDG_STATE_HOME` を尊重）に JSONL で追記します。
+ブラウザ起動、URL 移動、タブ終了、設定変更、クリップボード設定（サイズのみ）などを記録し、
+5 MB を超えるとローテーションします。
+
 この段階では内部タブのページ内容は描画されません。URL はタブに保持され、Web Engine（Phase 05）は
 未接続であることを画面に明示します。外部ブラウザのタブは下記の Phase 2 経路で映像を表示します。
 
