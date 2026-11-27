@@ -66,6 +66,8 @@ cargo run -p velink-shell
 - `wl_data_device_manager` を提供。ホストとブラウザ間のテキストのコピー＆ペーストに対応
   （プレーンテキストのみ）
 - キーボードは evdev キーコードを送るため、配列はコンポジター側の XKB 設定（既定 US）に従う
+- 外部ブラウザタブで `Ctrl+L` から URL を入力すると、ブラウザのアドレスバーへ
+  `Ctrl+L` → 文字入力 → Enter を合成して移動する（US 配列で入力できる ASCII のみ）
 - ブラウザが追加で開いたトップレベルウィンドウは自動的に別タブになる
 - ウィンドウのリサイズはペインサイズに追従
 - Ubuntu の snap 版 Firefox / Chromium は独自の Wayland ソケットへ接続できないため、

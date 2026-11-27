@@ -24,6 +24,7 @@ use crate::keymap;
 use crate::layout;
 use crate::navigation::{self, START_URL};
 use crate::session;
+use crate::typing;
 
 const BG: Color32 = Color32::from_rgb(15, 17, 23);
 const PAGE_BG: Color32 = Color32::from_rgb(18, 20, 27);
@@ -678,6 +679,52 @@ impl Shell {
             self.toast(format!("Opened {url}"));
             return;
         };
+        let target = self
+            .active_browser()
+            .tab(focused)
+            .map(|tab| tab.target.clone());
+        if let Some(ContentTarget::ExternalBrowser { window_id, .. }) = target {
+            let Some(window) = window_id.map(|id| id.0) else {
+                self.toast("Browser is not running; reopen the tab first".to_owned());
+                return;
+            };
+            let Some(requests) = navigation_requests(window, &url) else {
+                self.toast(
+                    "URL contains characters that cannot be typed into the browser".to_owned(),
+                );
+                return;
+            };
+            let Some(mut session) = self.session.take() else {
+                self.toast("Browser runtime is not running".to_owned());
+                return;
+            };
+            let result = session.client().batch(&requests);
+            self.session = Some(session);
+            match result {
+                Ok(()) => {
+                    self.sent_modifiers[0] = false;
+                    if let Some(tab) = self
+                        .workspaces
+                        .active_mut()
+                        .expect("the shell always has an active workspace")
+                        .browser
+                        .tab_mut(focused)
+                    {
+                        tab.title = navigation::title_for(&url);
+                        if let ContentTarget::ExternalBrowser { url: tab_url, .. } = &mut tab.target
+                        {
+                            *tab_url = url.clone();
+                        }
+                    }
+                    self.toast(format!("Navigating to {url}"));
+                }
+                Err(error) => {
+                    self.session = None;
+                    self.toast(format!("Navigation failed: {error}"));
+                }
+            }
+            return;
+        }
         let browser = &mut self
             .workspaces
             .active_mut()
@@ -1961,6 +2008,48 @@ fn queue_ctrl_shortcut(requests: &mut Vec<velink_ipc::Request>, window: u64, key
     }
 }
 
+/// Ctrl+L, type the URL, Enter. Returns `None` for characters that cannot be
+/// typed on a US layout.
+fn navigation_requests(window: u64, url: &str) -> Option<Vec<velink_ipc::Request>> {
+    let mut requests = Vec::new();
+    queue_ctrl_shortcut(&mut requests, window, 38);
+    for ch in url.chars() {
+        let (keycode, shift) = typing::key_for_char(ch)?;
+        if shift {
+            requests.push(velink_ipc::Request::Key {
+                window,
+                keycode: 42,
+                pressed: true,
+            });
+        }
+        requests.push(velink_ipc::Request::Key {
+            window,
+            keycode,
+            pressed: true,
+        });
+        requests.push(velink_ipc::Request::Key {
+            window,
+            keycode,
+            pressed: false,
+        });
+        if shift {
+            requests.push(velink_ipc::Request::Key {
+                window,
+                keycode: 42,
+                pressed: false,
+            });
+        }
+    }
+    for pressed in [true, false] {
+        requests.push(velink_ipc::Request::Key {
+            window,
+            keycode: 28,
+            pressed,
+        });
+    }
+    Some(requests)
+}
+
 fn draw_page(
     ui: &mut Ui,
     tab_id: TabId,
@@ -2355,5 +2444,28 @@ mod tests {
             egui::CursorIcon::ResizeHorizontal
         );
         assert_eq!(egui_cursor("unknown-name"), egui::CursorIcon::Default);
+    }
+
+    #[test]
+    fn navigation_sequence_types_the_url() {
+        let requests = navigation_requests(5, "a:").unwrap();
+        assert_eq!(requests.len(), 12);
+        assert!(matches!(
+            requests[0],
+            velink_ipc::Request::Key {
+                keycode: 29,
+                pressed: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            requests.last(),
+            Some(velink_ipc::Request::Key {
+                keycode: 28,
+                pressed: false,
+                ..
+            })
+        ));
+        assert!(navigation_requests(5, "https://例え.jp").is_none());
     }
 }
