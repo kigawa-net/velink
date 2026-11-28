@@ -9,7 +9,7 @@ pub const START_URL: &str = "velink://start";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NavError {
     Empty,
-    Whitespace,
+    InvalidCharacters,
     UnsupportedScheme,
     MissingHost,
 }
@@ -18,7 +18,7 @@ impl std::fmt::Display for NavError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let message = match self {
             Self::Empty => "URL is empty",
-            Self::Whitespace => "URL must not contain spaces",
+            Self::InvalidCharacters => "URL contains invalid characters",
             Self::UnsupportedScheme => "only http, https and velink://start are supported",
             Self::MissingHost => "URL has no host",
         };
@@ -28,15 +28,19 @@ impl std::fmt::Display for NavError {
 
 /// Normalize user input into an absolute URL.
 ///
-/// Scheme-less input is treated as HTTPS. The internal `velink:` scheme is
-/// restricted to the start page so a page cannot impersonate shell UI.
+/// Scheme-less input is treated as HTTPS. Input containing whitespace is
+/// treated as a web search query. The internal `velink:` scheme is restricted
+/// to the start page so a page cannot impersonate shell UI.
 pub fn normalize(input: &str) -> Result<String, NavError> {
     let input = input.trim();
     if input.is_empty() {
         return Err(NavError::Empty);
     }
-    if input.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(NavError::Whitespace);
+    if input.chars().any(|c| c.is_control()) {
+        return Err(NavError::InvalidCharacters);
+    }
+    if input.chars().any(char::is_whitespace) {
+        return Ok(search_url(input));
     }
     if input.starts_with("velink:") {
         return if input == START_URL {
@@ -64,6 +68,25 @@ pub fn normalize(input: &str) -> Result<String, NavError> {
         return Err(NavError::MissingHost);
     }
     Ok(candidate)
+}
+
+/// Web search URL for free-form input.
+pub fn search_url(query: &str) -> String {
+    format!("https://duckduckgo.com/?q={}", encode_query(query))
+}
+
+fn encode_query(query: &str) -> String {
+    let mut encoded = String::new();
+    for byte in query.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(*byte as char);
+            }
+            b' ' => encoded.push_str("%20"),
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
 }
 
 /// Host part of an absolute URL, without userinfo or port.
@@ -133,12 +156,30 @@ mod tests {
     #[test]
     fn rejects_empty_and_non_web_input() {
         assert_eq!(normalize("   "), Err(NavError::Empty));
-        assert_eq!(normalize("two words"), Err(NavError::Whitespace));
         assert_eq!(
             normalize("file:///etc/passwd"),
             Err(NavError::UnsupportedScheme)
         );
         assert_eq!(normalize("https://"), Err(NavError::MissingHost));
+        assert_eq!(
+            normalize("bad\u{0000}input"),
+            Err(NavError::InvalidCharacters)
+        );
+    }
+
+    #[test]
+    fn whitespace_input_becomes_a_search() {
+        assert_eq!(
+            normalize("rust async"),
+            Ok("https://duckduckgo.com/?q=rust%20async".to_owned())
+        );
+        assert_eq!(
+            normalize("日本語 検索"),
+            Ok(
+                "https://duckduckgo.com/?q=%E6%97%A5%E6%9C%AC%E8%AA%9E%20%E6%A4%9C%E7%B4%A2"
+                    .to_owned()
+            )
+        );
     }
 
     #[test]
