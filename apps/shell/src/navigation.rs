@@ -4,7 +4,40 @@
 //! command palette's URL mode. This module keeps the URL rules independent of
 //! the UI so they can be tested without a window.
 
+use serde::{Deserialize, Serialize};
+
 pub const START_URL: &str = "velink://start";
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchEngine {
+    #[default]
+    DuckDuckGo,
+    Google,
+    Bing,
+}
+
+impl SearchEngine {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DuckDuckGo => "DuckDuckGo",
+            Self::Google => "Google",
+            Self::Bing => "Bing",
+        }
+    }
+
+    fn base_url(self) -> &'static str {
+        match self {
+            Self::DuckDuckGo => "https://duckduckgo.com/?q=",
+            Self::Google => "https://www.google.com/search?q=",
+            Self::Bing => "https://www.bing.com/search?q=",
+        }
+    }
+
+    pub fn search_url(self, query: &str) -> String {
+        format!("{}{}", self.base_url(), encode_query(query))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NavError {
@@ -31,7 +64,12 @@ impl std::fmt::Display for NavError {
 /// Scheme-less input is treated as HTTPS. Input containing whitespace is
 /// treated as a web search query. The internal `velink:` scheme is restricted
 /// to the start page so a page cannot impersonate shell UI.
+#[cfg(test)]
 pub fn normalize(input: &str) -> Result<String, NavError> {
+    normalize_with(input, SearchEngine::DuckDuckGo)
+}
+
+pub fn normalize_with(input: &str, engine: SearchEngine) -> Result<String, NavError> {
     let input = input.trim();
     if input.is_empty() {
         return Err(NavError::Empty);
@@ -40,7 +78,7 @@ pub fn normalize(input: &str) -> Result<String, NavError> {
         return Err(NavError::InvalidCharacters);
     }
     if input.chars().any(char::is_whitespace) {
-        return Ok(search_url(input));
+        return Ok(engine.search_url(input));
     }
     if input.starts_with("velink:") {
         return if input == START_URL {
@@ -68,11 +106,6 @@ pub fn normalize(input: &str) -> Result<String, NavError> {
         return Err(NavError::MissingHost);
     }
     Ok(candidate)
-}
-
-/// Web search URL for free-form input.
-pub fn search_url(query: &str) -> String {
-    format!("https://duckduckgo.com/?q={}", encode_query(query))
 }
 
 fn encode_query(query: &str) -> String {
@@ -179,6 +212,18 @@ mod tests {
                 "https://duckduckgo.com/?q=%E6%97%A5%E6%9C%AC%E8%AA%9E%20%E6%A4%9C%E7%B4%A2"
                     .to_owned()
             )
+        );
+    }
+
+    #[test]
+    fn search_engine_changes_the_target() {
+        assert_eq!(
+            normalize_with("a b", SearchEngine::Google),
+            Ok("https://www.google.com/search?q=a%20b".to_owned())
+        );
+        assert_eq!(
+            normalize_with("a b", SearchEngine::Bing),
+            Ok("https://www.bing.com/search?q=a%20b".to_owned())
         );
     }
 

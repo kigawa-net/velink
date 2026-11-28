@@ -50,8 +50,8 @@ Workspace、タブ、分割レイアウト、フォーカスは `~/.config/velin
 `Ctrl+Shift+B` で現在のタブをブックマークできます（`~/.config/velink/bookmarks.json`）。
 ブックマークは Command Palette の **Bookmark: …** から開けます。
 
-`Ctrl+,` で設定を開き、Firefox / Chromium の実行ファイルパスと
-ダーク／ライトテーマを指定できます（`~/.config/velink/settings.json`）。
+`Ctrl+,` で設定を開き、Firefox / Chromium の実行ファイルパス、
+ダーク／ライトテーマ、検索エンジンを指定できます（`~/.config/velink/settings.json`）。
 ブラウザパスの変更はランタイムの次回起動時に反映されます。
 
 操作の監査ログを `~/.local/state/velink/audit.jsonl`（`XDG_STATE_HOME` を尊重）に JSONL で追記します。
@@ -87,8 +87,8 @@ cargo run -p velink-shell
 - キーボードは evdev キーコードを送るため、配列はコンポジター側の XKB 設定（既定 US）に従う
 - 外部ブラウザタブで `Ctrl+L` から URL を入力すると、ブラウザのアドレスバーへ
   `Ctrl+L` → 文字入力 → Enter を合成して移動する（US 配列で入力できる ASCII のみ）
-- 空白を含む入力は DuckDuckGo の検索 URL に変換する。日本語などのクエリも
-  percent-encode されるため、外部ブラウザへ入力できる
+- 空白を含む入力は設定した検索エンジン（DuckDuckGo / Google / Bing）の検索 URL に変換する。
+  日本語などのクエリも percent-encode されるため、外部ブラウザへ入力できる
 - ブラウザが追加で開いたトップレベルウィンドウは自動的に別タブになる
 - ウィンドウのリサイズはペインサイズに追従
 - Ubuntu の snap 版 Firefox / Chromium は起動時に検出してエラーを表示する。

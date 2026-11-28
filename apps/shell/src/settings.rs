@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::navigation::SearchEngine;
+
 pub const VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -25,6 +27,8 @@ pub struct Settings {
     pub chromium_bin: Option<String>,
     #[serde(default)]
     pub theme: Theme,
+    #[serde(default)]
+    pub search_engine: SearchEngine,
 }
 
 impl Settings {
@@ -91,6 +95,7 @@ mod tests {
             firefox_bin: Some("/opt/firefox/firefox".into()),
             chromium_bin: None,
             theme: Theme::Light,
+            search_engine: SearchEngine::Google,
         };
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path), settings);
@@ -103,6 +108,7 @@ mod tests {
             firefox_bin: Some("   ".into()),
             chromium_bin: Some(" /usr/bin/google-chrome ".into()),
             theme: Theme::Dark,
+            search_engine: SearchEngine::DuckDuckGo,
         }
         .normalized();
         assert_eq!(settings.firefox_bin, None);

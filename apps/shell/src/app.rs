@@ -25,7 +25,7 @@ use crate::commands::{self, Action, Palette, PaletteItem, PaletteMode};
 use crate::history::{self, History};
 use crate::keymap;
 use crate::layout;
-use crate::navigation::{self, START_URL};
+use crate::navigation::{self, START_URL, SearchEngine};
 use crate::session;
 use crate::settings::{self, Settings, Theme};
 use crate::theme;
@@ -126,6 +126,7 @@ pub struct Shell {
     settings_firefox: String,
     settings_chromium: String,
     settings_theme: Theme,
+    settings_search: SearchEngine,
     fullscreen: bool,
     pending_launches: HashMap<TabId, f64>,
     closed_history: Vec<ClosedTab>,
@@ -143,6 +144,7 @@ impl Shell {
         let settings = Settings::load(&settings_path);
         apply_theme(&cc.egui_ctx, settings.theme);
         let settings_theme = settings.theme;
+        let settings_search = settings.search_engine;
         let settings_firefox = settings.firefox_bin.clone().unwrap_or_default();
         let settings_chromium = settings.chromium_bin.clone().unwrap_or_default();
         let restored =
@@ -198,6 +200,7 @@ impl Shell {
             settings_firefox,
             settings_chromium,
             settings_theme,
+            settings_search,
             fullscreen: false,
             pending_launches: HashMap::new(),
             closed_history: Vec::new(),
@@ -294,6 +297,7 @@ impl Shell {
             firefox_bin: Some(self.settings_firefox.clone()),
             chromium_bin: Some(self.settings_chromium.clone()),
             theme: self.settings_theme,
+            search_engine: self.settings_search,
         }
         .normalized();
         self.settings_firefox = settings.firefox_bin.clone().unwrap_or_default();
@@ -394,6 +398,21 @@ impl Shell {
                         ui.horizontal(|ui| {
                             ui.radio_value(&mut self.settings_theme, Theme::Dark, "Dark");
                             ui.radio_value(&mut self.settings_theme, Theme::Light, "Light");
+                        });
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Search engine")
+                                .size(10.0)
+                                .color(theme::faint()),
+                        );
+                        ui.horizontal(|ui| {
+                            for engine in [
+                                SearchEngine::DuckDuckGo,
+                                SearchEngine::Google,
+                                SearchEngine::Bing,
+                            ] {
+                                ui.radio_value(&mut self.settings_search, engine, engine.label());
+                            }
                         });
                         ui.add_space(8.0);
                         ui.label(
@@ -1001,7 +1020,7 @@ impl Shell {
     }
 
     fn navigate(&mut self, input: &str) {
-        let url = match navigation::normalize(input) {
+        let url = match navigation::normalize_with(input, self.settings.search_engine) {
             Ok(url) => url,
             Err(error) => {
                 self.toast(format!("Cannot open: {error}"));
@@ -1161,6 +1180,7 @@ impl Shell {
                 self.settings_firefox = self.settings.firefox_bin.clone().unwrap_or_default();
                 self.settings_chromium = self.settings.chromium_bin.clone().unwrap_or_default();
                 self.settings_theme = self.settings.theme;
+                self.settings_search = self.settings.search_engine;
                 self.settings_open = true;
             }
             Action::ToggleFullscreen => self.toggle_fullscreen(ctx),
@@ -1202,6 +1222,7 @@ impl Shell {
             self.settings_firefox = self.settings.firefox_bin.clone().unwrap_or_default();
             self.settings_chromium = self.settings.chromium_bin.clone().unwrap_or_default();
             self.settings_theme = self.settings.theme;
+            self.settings_search = self.settings.search_engine;
             self.settings_open = true;
             return;
         }
@@ -2296,7 +2317,7 @@ impl Shell {
         let Some(palette) = &mut self.palette else {
             return;
         };
-        let outcome = draw_palette(ctx, palette, &items);
+        let outcome = draw_palette(ctx, palette, &items, self.settings.search_engine);
         if let Some(action) = outcome {
             self.execute(action, ctx);
         }
@@ -2807,6 +2828,7 @@ fn draw_palette(
     ctx: &egui::Context,
     palette: &mut Palette,
     items: &[PaletteItem],
+    search_engine: SearchEngine,
 ) -> Option<Action> {
     let down = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown));
     let up = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp));
@@ -2898,7 +2920,7 @@ fn draw_palette(
                                 ui.label(
                                     RichText::new(format!(
                                         "Target: {}",
-                                        navigation::normalize(&palette.query)
+                                        navigation::normalize_with(&palette.query, search_engine)
                                             .unwrap_or_else(|error| format!("invalid ({error})"))
                                     ))
                                     .size(10.0)
