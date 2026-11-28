@@ -38,6 +38,8 @@ pub struct WorkspaceSnapshot {
     pub tabs: Vec<TabSnapshot>,
     #[serde(default)]
     pub layout: Option<LayoutSnapshot>,
+    #[serde(default)]
+    pub browser: Option<BrowserSnapshot>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +194,10 @@ pub fn snapshot(
                 name: workspace.name.clone(),
                 tabs,
                 layout: workspace.browser.layout().map(LayoutSnapshot::from_layout),
+                browser: workspace.preferred_browser.map(|browser| match browser {
+                    BrowserKind::Firefox => BrowserSnapshot::Firefox,
+                    BrowserKind::Chromium => BrowserSnapshot::Chromium,
+                }),
             }
         })
         .collect();
@@ -228,6 +234,12 @@ pub fn restore(snapshot: &SessionSnapshot) -> Option<Restored> {
             workspace.name.clone()
         };
         let id = set.create(name).ok()?;
+        if let Some(restored) = set.get_mut(id) {
+            restored.preferred_browser = workspace.browser.map(|browser| match browser {
+                BrowserSnapshot::Firefox => BrowserKind::Firefox,
+                BrowserSnapshot::Chromium => BrowserKind::Chromium,
+            });
+        }
         let browser = &mut set.get_mut(id)?.browser;
         for tab in &workspace.tabs {
             max_tab = max_tab.max(tab.id);
@@ -333,6 +345,7 @@ mod tests {
         {
             let workspace = set.get_mut(active).unwrap();
             workspace.name = "Work".into();
+            workspace.preferred_browser = Some(BrowserKind::Chromium);
             workspace
                 .browser
                 .add_tab(Tab {
@@ -390,6 +403,7 @@ mod tests {
         assert!(restored.closed.contains(&TabId(2)));
         let workspace = restored.workspaces.active().unwrap();
         assert_eq!(workspace.name, "Work");
+        assert_eq!(workspace.preferred_browser, Some(BrowserKind::Chromium));
         assert_eq!(workspace.browser.tabs().count(), 2);
         assert_eq!(
             workspace.browser.layout(),

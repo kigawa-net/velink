@@ -569,6 +569,8 @@ pub struct Workspace {
     pub id: WorkspaceId,
     pub name: String,
     pub browser: BrowserState,
+    /// Browser used by "Open Workspace Browser"; `None` means no preference.
+    pub preferred_browser: Option<BrowserKind>,
 }
 
 impl Workspace {
@@ -577,6 +579,7 @@ impl Workspace {
             id,
             name: name.into(),
             browser: BrowserState::default(),
+            preferred_browser: None,
         }
     }
 }

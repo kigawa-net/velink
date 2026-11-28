@@ -1120,6 +1120,23 @@ impl Shell {
                 self.chrome_hold_until = self.now + 1.2;
             }
             Action::OpenBrowser(kind) => self.open_browser(kind),
+            Action::OpenWorkspaceBrowser => {
+                let kind = self
+                    .workspaces
+                    .active()
+                    .and_then(|workspace| workspace.preferred_browser)
+                    .unwrap_or(BrowserKind::Chromium);
+                self.open_browser(kind);
+            }
+            Action::SetWorkspaceBrowser(kind) => {
+                if let Some(workspace) = self.workspaces.active_mut() {
+                    workspace.preferred_browser = kind;
+                }
+                self.toast(match kind {
+                    Some(kind) => format!("Workspace browser: {}", browser_name(kind)),
+                    None => "Workspace browser: automatic".to_owned(),
+                });
+            }
             Action::CloseFocusedTab => {
                 if let Some(focused) = self.focused {
                     self.close_tab(focused);

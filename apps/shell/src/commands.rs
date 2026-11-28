@@ -13,6 +13,8 @@ pub enum Action {
     ActivateTab(TabId),
     ReopenTab { tab: TabId, browser: BrowserKind },
     OpenBrowser(BrowserKind),
+    OpenWorkspaceBrowser,
+    SetWorkspaceBrowser(Option<BrowserKind>),
     NextTab,
     PreviousTab,
     MoveTabLeft,
@@ -112,6 +114,26 @@ pub fn static_items() -> Vec<PaletteItem> {
             "Open in Chromium",
             "virtual Wayland",
             Action::OpenBrowser(BrowserKind::Chromium),
+        ),
+        PaletteItem::new(
+            "Open Workspace Browser",
+            "uses workspace preference",
+            Action::OpenWorkspaceBrowser,
+        ),
+        PaletteItem::new(
+            "Workspace Browser: Firefox",
+            "",
+            Action::SetWorkspaceBrowser(Some(BrowserKind::Firefox)),
+        ),
+        PaletteItem::new(
+            "Workspace Browser: Chromium",
+            "",
+            Action::SetWorkspaceBrowser(Some(BrowserKind::Chromium)),
+        ),
+        PaletteItem::new(
+            "Workspace Browser: Automatic",
+            "",
+            Action::SetWorkspaceBrowser(None),
         ),
         PaletteItem::new("Close Tab", "Ctrl+W", Action::CloseFocusedTab),
         PaletteItem::new(

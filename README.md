@@ -44,6 +44,10 @@ Workspace、タブ、分割レイアウト、フォーカスは `~/.config/velin
 保存され、次回起動時に復元されます。外部ブラウザのプロセスは復元せず、タブは「closed」として表示します。
 閉じたブラウザタブは **Reopen in Firefox / Chromium** から同じタブで開き直せます。
 
+Workspace ごとに既定ブラウザを設定できます。Command Palette の
+**Workspace Browser: Firefox / Chromium / Automatic** で選択し、
+**Open Workspace Browser** でそのブラウザを開きます。
+
 開いた URL は `~/.config/velink/history.json` に記録され、Command Palette の
 **History: …** から再利用できます（外部ブラウザ内部の履歴は取得しません）。
 
