@@ -73,7 +73,12 @@ async fn health_request(stream: &mut TcpStream) -> Result<bool> {
     Ok(health)
 }
 
-async fn connection(mut stream: TcpStream, port: u16, active: Arc<AtomicBool>) -> Result<()> {
+async fn connection(
+    mut stream: TcpStream,
+    port: u16,
+    active: Arc<AtomicBool>,
+    allowed: Arc<Vec<String>>,
+) -> Result<()> {
     if health_request(&mut stream).await? {
         return Ok(());
     }
@@ -83,6 +88,13 @@ async fn connection(mut stream: TcpStream, port: u16, active: Arc<AtomicBool>) -
         Duration::from_secs(10),
         tokio_tungstenite::accept_hdr_async(stream, |request: &Request, response: Response| {
             let status = match request.uri().path() {
+                "/vnc" if !authorized(request, &allowed) => {
+                    eprintln!(
+                        "velink-remote: rejected forwarded user {:?}",
+                        forwarded_user(request)
+                    );
+                    StatusCode::FORBIDDEN
+                }
                 "/vnc"
                     if active
                         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -133,6 +145,27 @@ async fn connection(mut stream: TcpStream, port: u16, active: Arc<AtomicBool>) -
     tokio::select! { result = upstream => result, result = downstream => result }
 }
 
+fn forwarded_user(request: &Request) -> String {
+    request
+        .headers()
+        .get("x-forwarded-user")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+/// Requests forwarded by oauth2-proxy carry the authenticated user in
+/// `X-Forwarded-User`. When `VELINK_ALLOWED_USERS` is configured, anything else
+/// is rejected before the single session slot is reserved.
+fn authorized(request: &Request, allowed: &[String]) -> bool {
+    if allowed.is_empty() {
+        return true;
+    }
+    let user = forwarded_user(request);
+    !user.is_empty() && allowed.iter().any(|candidate| candidate == &user)
+}
+
 async fn shutdown() {
     #[cfg(unix)]
     {
@@ -157,6 +190,22 @@ async fn main() -> Result<()> {
         config.namespace, config.pod_name, config.listen_address
     );
     let active = Arc::new(AtomicBool::new(false));
+    let allowed: Arc<Vec<String>> = Arc::new(
+        std::env::var("VELINK_ALLOWED_USERS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|user| user.trim().to_ascii_lowercase())
+            .filter(|user| !user.is_empty())
+            .collect(),
+    );
+    if allowed.is_empty() {
+        eprintln!("velink-remote: no user allowlist configured");
+    } else {
+        eprintln!(
+            "velink-remote: {} allowed user(s) via X-Forwarded-User",
+            allowed.len()
+        );
+    }
     let mut tasks = tokio::task::JoinSet::new();
     let mut health = tokio::time::interval(Duration::from_secs(1));
     let shutdown = shutdown();
@@ -169,9 +218,10 @@ async fn main() -> Result<()> {
             result = listener.accept() => {
                 let (stream, _) = result?;
                 let active = active.clone();
+                let allowed = allowed.clone();
                 let port = config.vnc_port;
                 tasks.spawn(async move {
-                    if let Err(error) = connection(stream, port, active).await {
+                    if let Err(error) = connection(stream, port, active, allowed).await {
                         eprintln!("connection ended: {error}");
                     }
                 });
@@ -187,6 +237,35 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
 
+    fn request_with_user(user: Option<&str>) -> Request {
+        let mut builder = Request::builder().uri("/vnc");
+        if let Some(user) = user {
+            builder = builder.header("x-forwarded-user", user);
+        }
+        builder.body(()).unwrap()
+    }
+
+    #[test]
+    fn allowlist_is_open_when_unconfigured() {
+        let allowed: Vec<String> = Vec::new();
+        assert!(authorized(&request_with_user(None), &allowed));
+        assert!(authorized(&request_with_user(Some("anyone@example")), &allowed));
+    }
+
+    #[test]
+    fn allowlist_matches_forwarded_user_case_insensitively() {
+        let allowed = vec!["account@kigawa.net".to_string()];
+        assert!(authorized(
+            &request_with_user(Some("Account@Kigawa.net")),
+            &allowed
+        ));
+        assert!(!authorized(
+            &request_with_user(Some("someone@example.com")),
+            &allowed
+        ));
+        assert!(!authorized(&request_with_user(None), &allowed));
+    }
+
     #[tokio::test]
     async fn plain_http_probe_does_not_reserve_session() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -195,7 +274,9 @@ mod tests {
         let server_active = active.clone();
         let task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            connection(stream, 1, server_active).await.unwrap();
+            connection(stream, 1, server_active, Arc::new(Vec::new()))
+                .await
+                .unwrap();
         });
         let mut client = TcpStream::connect(address).await.unwrap();
         // Also exercise a fragmented HTTP request line.
@@ -226,11 +307,15 @@ mod tests {
                 let (first, _) = listener.accept().await.unwrap();
                 let first_active = server_active.clone();
                 let first = tokio::spawn(async move {
-                    let _ = connection(first, port, first_active).await;
+                    let _ = connection(first, port, first_active, Arc::new(Vec::new())).await;
                     let _ = finished.send(());
                 });
                 let (second, _) = listener.accept().await.unwrap();
-                assert!(connection(second, port, server_active).await.is_err());
+                assert!(
+                    connection(second, port, server_active, Arc::new(Vec::new()))
+                        .await
+                        .is_err()
+                );
                 first.await.unwrap();
             });
             let (mut viewer, _) = tokio_tungstenite::connect_async(format!("ws://{address}/vnc"))

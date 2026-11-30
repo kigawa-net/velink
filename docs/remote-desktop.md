@@ -45,6 +45,7 @@ Windows でも同じコマンドを使用できる。
 | `VELINK_WIDTH` / `VELINK_HEIGHT` | `1280` / `720` | 固定解像度（最大 16 megapixels） |
 | `VELINK_VNC_PORT` | `5900` | Pod 内の loopback VNC ポート |
 | `VELINK_DESKTOP_COMMAND` | `startxfce4` | dbus-run-session で起動するデスクトップコマンド |
+| `VELINK_ALLOWED_USERS` | 未設定（全許可） | `X-Forwarded-User` が一致するユーザーだけに `/vnc` を許可する。カンマ区切り、大文字小文字は無視 |
 | `POD_NAMESPACE` / `POD_NAME` | `default` / 未指定 | Downward API 由来のログ用 Pod 情報 |
 
 `/healthz` はデスクトップ起動後に応答する。子プロセスが終了するとサーバーも終了し、
