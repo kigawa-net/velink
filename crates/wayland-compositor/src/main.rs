@@ -217,6 +217,18 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> 
                 shared.pointer_leave(window);
                 Response::Ok
             }
+            Request::Text { window, text } => {
+                shared.text(window, text);
+                Response::Ok
+            }
+            Request::Preedit {
+                window,
+                text,
+                cursor,
+            } => {
+                shared.preedit(window, text, cursor);
+                Response::Ok
+            }
             Request::SetClipboard => Response::Ok,
             Request::GetClipboard => Response::Ok,
             Request::GetCursor => Response::Cursor {

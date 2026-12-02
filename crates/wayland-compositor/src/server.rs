@@ -31,7 +31,7 @@ use smithay::{
 };
 use smithay::{
     delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
-    delegate_xdg_shell,
+    delegate_text_input_manager, delegate_xdg_shell,
     reexports::wayland_server::{
         Client, Display, DisplayHandle, ListeningSocket,
         backend::{ClientData, ClientId, DisconnectReason},
@@ -56,6 +56,7 @@ use smithay::{
             XdgToplevelSurfaceData,
         },
         shm::{BufferData, ShmHandler, ShmState, with_buffer_contents},
+        text_input::{TextInputManagerState, TextInputSeat},
     },
 };
 use wayland_protocols::xdg::shell::server::xdg_toplevel;
@@ -89,6 +90,7 @@ struct State {
     output: Output,
     _output_manager: OutputManagerState,
     data_device: DataDeviceState,
+    _text_input: TextInputManagerState,
     shared: Arc<Shared>,
     /// Maps a client surface to the window table entry it belongs to.
     surfaces: HashMap<WlSurface, u64>,
@@ -126,6 +128,47 @@ impl State {
             set_data_device_focus(&self.display_handle, &self.seat, Some(client));
         }
         self.focused_window = Some(window);
+    }
+
+    /// Send an IME composition result to the window's text input.
+    ///
+    /// Keyboard focus already tracks text-input focus inside Smithay, so this
+    /// only delivers to the surface the shell addressed. Windows without a
+    /// text input silently ignore the events.
+    fn commit_text(&mut self, window: u64, text: &str) {
+        let Some(surface) = self.surface_for(window) else {
+            return;
+        };
+        // The shell is the input method here, so there is no active
+        // input-method instance and `done()` would no-op. Send `done` on the
+        // instance directly; the serial only orders our own event batches.
+        let serial: u32 = self.next_serial().into();
+        self.seat
+            .text_input()
+            .with_focused_text_input(|input, focused| {
+                if *focused == surface {
+                    input.commit_string(Some(text.to_owned()));
+                    input.done(serial);
+                }
+            });
+    }
+
+    /// Send IME preedit (uncommitted composition) to the window's text input.
+    /// `cursor` is a byte offset into `text`.
+    fn set_preedit(&mut self, window: u64, text: &str, cursor: u32) {
+        let Some(surface) = self.surface_for(window) else {
+            return;
+        };
+        let cursor = cursor.min(text.len() as u32) as i32;
+        let serial: u32 = self.next_serial().into();
+        self.seat
+            .text_input()
+            .with_focused_text_input(|input, focused| {
+                if *focused == surface {
+                    input.preedit_string(Some(text.to_owned()), cursor, cursor);
+                    input.done(serial);
+                }
+            });
     }
 
     fn key(&mut self, window: u64, keycode: u32, pressed: bool) {
@@ -580,6 +623,7 @@ fn toplevel_title(surface: &ToplevelSurface) -> String {
 
 delegate_compositor!(State);
 delegate_seat!(State);
+delegate_text_input_manager!(State);
 delegate_xdg_shell!(State);
 delegate_shm!(State);
 delegate_output!(State);
@@ -673,6 +717,7 @@ fn run(
         output,
         _output_manager: output_manager,
         data_device,
+        _text_input: TextInputManagerState::new::<State>(&handle),
         shared,
         surfaces: HashMap::new(),
         toplevels: HashMap::new(),
@@ -747,6 +792,14 @@ fn run(
                     }
                 }
                 CompositorCommand::Focus { window } => state.focus_window(window),
+                CompositorCommand::Text { window, text } => {
+                    state.commit_text(window, &text);
+                }
+                CompositorCommand::Preedit {
+                    window,
+                    text,
+                    cursor,
+                } => state.set_preedit(window, &text, cursor),
                 CompositorCommand::Key {
                     window,
                     keycode,
@@ -916,6 +969,183 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// IME delivery through the text-input protocol. Ignored by default
+    /// because it creates a real Wayland client and needs a runtime directory.
+    #[test]
+    #[ignore = "requires XDG_RUNTIME_DIR"]
+    fn forwards_ime_text_to_the_focused_window() {
+        use std::os::unix::net::UnixStream;
+        use wayland_client::{
+            Connection, Dispatch, Proxy, QueueHandle,
+            globals::{GlobalListContents, registry_queue_init},
+            protocol::{wl_compositor, wl_registry, wl_seat, wl_surface},
+        };
+        use wayland_protocols::wp::text_input::zv3::client::{
+            zwp_text_input_manager_v3, zwp_text_input_v3,
+        };
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+            return;
+        }
+
+        #[derive(Default)]
+        struct ImeClient {
+            configure: Option<u32>,
+            commits: Vec<String>,
+            preedits: Vec<String>,
+            done: u32,
+        }
+
+        macro_rules! impl_empty {
+            ($iface:ty) => {
+                impl Dispatch<$iface, ()> for ImeClient {
+                    fn event(
+                        _: &mut Self,
+                        _: &$iface,
+                        _: <$iface as Proxy>::Event,
+                        _: &(),
+                        _: &Connection,
+                        _: &QueueHandle<Self>,
+                    ) {
+                    }
+                }
+            };
+        }
+
+        impl_empty!(wl_compositor::WlCompositor);
+        impl_empty!(wl_seat::WlSeat);
+        impl_empty!(wl_surface::WlSurface);
+        impl_empty!(xdg_toplevel::XdgToplevel);
+        impl_empty!(zwp_text_input_manager_v3::ZwpTextInputManagerV3);
+
+        impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ImeClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_registry::WlRegistry,
+                _: wl_registry::Event,
+                _: &GlobalListContents,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for ImeClient {
+            fn event(
+                _: &mut Self,
+                proxy: &xdg_wm_base::XdgWmBase,
+                event: xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    proxy.pong(serial);
+                }
+            }
+        }
+
+        impl Dispatch<xdg_surface::XdgSurface, ()> for ImeClient {
+            fn event(
+                state: &mut Self,
+                _: &xdg_surface::XdgSurface,
+                event: xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    state.configure = Some(serial);
+                }
+            }
+        }
+
+        impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for ImeClient {
+            fn event(
+                state: &mut Self,
+                _: &zwp_text_input_v3::ZwpTextInputV3,
+                event: zwp_text_input_v3::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match event {
+                    zwp_text_input_v3::Event::CommitString { text } => {
+                        state.commits.push(text.unwrap_or_default())
+                    }
+                    zwp_text_input_v3::Event::PreeditString { text, .. } => {
+                        state.preedits.push(text.unwrap_or_default())
+                    }
+                    zwp_text_input_v3::Event::Done { serial } => {
+                        state.done = state.done.max(serial)
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
+        let shared = Arc::new(Shared::new());
+        let display = spawn(std::sync::Arc::clone(&shared), None).expect("display starts");
+        let stream = UnixStream::connect(std::path::Path::new(&runtime).join(&display)).unwrap();
+        let connection = Connection::from_socket(stream).unwrap();
+        let (globals, mut queue) = registry_queue_init::<ImeClient>(&connection).unwrap();
+        let qh = queue.handle();
+
+        let compositor = globals
+            .bind::<wl_compositor::WlCompositor, _, _>(&qh, 4..=4, ())
+            .unwrap();
+        let xdg = globals
+            .bind::<xdg_wm_base::XdgWmBase, _, _>(&qh, 1..=1, ())
+            .unwrap();
+        let seat = globals
+            .bind::<wl_seat::WlSeat, _, _>(&qh, 7..=7, ())
+            .unwrap();
+        let manager = globals
+            .bind::<zwp_text_input_manager_v3::ZwpTextInputManagerV3, _, _>(&qh, 1..=1, ())
+            .unwrap();
+
+        let mut state = ImeClient::default();
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = xdg.get_xdg_surface(&surface, &qh, ());
+        let _toplevel = xdg_surface.get_toplevel(&qh, ());
+        surface.commit();
+        queue.roundtrip(&mut state).unwrap();
+        let serial = state.configure.take().expect("xdg configure");
+        xdg_surface.ack_configure(serial);
+        surface.commit();
+        queue.roundtrip(&mut state).unwrap();
+
+        let window = shared.list_windows().into_iter().next().expect("window");
+        let text_input = manager.get_text_input(&seat, &qh, ());
+        text_input.enable();
+        text_input.commit();
+        queue.roundtrip(&mut state).unwrap();
+
+        shared.focus(window.id);
+        shared.text(window.id, "こんにちは".to_owned());
+        shared.preedit(window.id, "こん".to_owned(), 6);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            queue.roundtrip(&mut state).unwrap();
+            if !state.commits.is_empty() && !state.preedits.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no IME text arrived; commits={:?} preedits={:?}",
+                state.commits,
+                state.preedits
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(state.commits, vec!["こんにちは".to_owned()]);
+        assert_eq!(state.preedits, vec!["こん".to_owned()]);
+        assert!(state.done > 0, "done must follow the text events");
     }
 
     /// End-to-end test for subsurface capture. Ignored by default because it

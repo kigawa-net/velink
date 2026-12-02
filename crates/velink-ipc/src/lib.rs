@@ -119,6 +119,20 @@ pub enum Request {
         image: String,
         command: Vec<String>,
     },
+    /// IME composition result for a window. The compositor forwards it
+    /// through the text-input protocol; windows without a text input
+    /// ignore it.
+    Text {
+        window: u64,
+        text: String,
+    },
+    /// IME preedit (uncommitted composition). `cursor` is a byte offset
+    /// into `text` where the cursor sits.
+    Preedit {
+        window: u64,
+        text: String,
+        cursor: u32,
+    },
     GetFrame {
         window: u64,
     },
@@ -403,6 +417,28 @@ fn unexpected(response: &Response) -> io::Error {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn text_and_preedit_round_trip() {
+        for request in [
+            Request::Text {
+                window: 4,
+                text: "こんにちは".into(),
+            },
+            Request::Preedit {
+                window: 4,
+                text: "こん".into(),
+                cursor: 6,
+            },
+        ] {
+            let mut bytes = Vec::new();
+            write_message(&mut bytes, &request, &[]).unwrap();
+            let (decoded, payload): (Request, Vec<u8>) =
+                read_message(&mut Cursor::new(bytes)).unwrap();
+            assert_eq!(decoded, request);
+            assert!(payload.is_empty());
+        }
+    }
 
     #[test]
     fn container_launches_round_trip() {

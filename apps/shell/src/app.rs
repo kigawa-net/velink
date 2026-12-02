@@ -106,6 +106,10 @@ pub struct Shell {
     popups: HashMap<u64, Vec<PopupInfo>>,
     input_focus: Option<u64>,
     sent_modifiers: [bool; 4],
+    /// An IME composition is in flight. While set, physical key events belong
+    /// to the composition and are not forwarded as keycodes; the committed
+    /// text goes through the text-input channel instead.
+    ime_composing: bool,
     pointer_inside: bool,
     session_path: PathBuf,
     last_saved: String,
@@ -180,6 +184,7 @@ impl Shell {
             popups: HashMap::new(),
             input_focus: None,
             sent_modifiers: [false; 4],
+            ime_composing: false,
             pointer_inside: false,
             session_path,
             last_saved: String::new(),
@@ -1580,6 +1585,14 @@ impl Shell {
         let desired = self.focused_tab().and_then(external_window_id);
         if desired != self.input_focus {
             if let Some(previous) = self.input_focus {
+                if self.ime_composing {
+                    let _ = session.client().request(&velink_ipc::Request::Preedit {
+                        window: previous,
+                        text: String::new(),
+                        cursor: 0,
+                    });
+                    self.ime_composing = false;
+                }
                 for (index, code) in [29_u32, 42, 56, 125].into_iter().enumerate() {
                     if self.sent_modifiers[index] {
                         let _ = session.client().request(&velink_ipc::Request::Key {
@@ -1763,20 +1776,37 @@ impl Shell {
     fn capture_input(&mut self, ctx: &egui::Context) {
         let Some((window, rect)) = self.focused_external(ctx.screen_rect()) else {
             self.release_modifiers();
+            self.ime_composing = false;
             return;
         };
         if self.palette.is_some() {
             self.release_modifiers();
+            self.ime_composing = false;
             return;
         }
         if self.settings_open {
             self.release_modifiers();
+            self.ime_composing = false;
             return;
         }
         if !ctx.input(|input| input.focused) {
             self.release_modifiers();
+            self.ime_composing = false;
             return;
         }
+        // Ask the OS input method to target this window. The composition
+        // result comes back as IME events below and is forwarded through the
+        // text-input channel; other widgets (palette, settings) set their
+        // own IME state when they have focus instead.
+        ctx.output_mut(|output| {
+            output.ime = Some(egui::output::IMEOutput {
+                rect,
+                cursor_rect: Rect::from_min_size(
+                    pos2(rect.left(), rect.bottom() - 2.0),
+                    vec2(2.0, 2.0),
+                ),
+            });
+        });
         let Some(mut session) = self.session.take() else {
             return;
         };
@@ -1792,6 +1822,11 @@ impl Shell {
 
         for event in events {
             match event {
+                Event::Ime(ime) => {
+                    let keyboard = self.keyboard_target(window);
+                    requests.extend(ime_requests(keyboard, &ime));
+                    self.ime_composing = ime_composing(&ime, self.ime_composing);
+                }
                 Event::Copy => {
                     let keyboard = self.keyboard_target(window);
                     queue_ctrl_shortcut(&mut requests, keyboard, 46);
@@ -1815,6 +1850,11 @@ impl Shell {
                     modifiers,
                     ..
                 } => {
+                    // While the IME owns the keystrokes, forwarding them as
+                    // keycodes as well would double every composed character.
+                    if self.ime_composing {
+                        continue;
+                    }
                     let keyboard = self.keyboard_target(window);
                     self.queue_modifier_changes(&mut requests, keyboard, modifiers);
                     if let Some(keycode) = keymap::evdev(physical_key.unwrap_or(key)) {
@@ -2492,6 +2532,43 @@ fn evdev_button(button: PointerButton) -> u32 {
     }
 }
 
+/// Map an egui IME event to compositor text-input requests.
+/// Pure function so the forwarding rules stay unit-testable.
+fn ime_requests(window: u64, event: &egui::ImeEvent) -> Vec<velink_ipc::Request> {
+    match event {
+        egui::ImeEvent::Commit(text) if !text.is_empty() => {
+            vec![velink_ipc::Request::Text {
+                window,
+                text: text.clone(),
+            }]
+        }
+        egui::ImeEvent::Preedit(text) if !text.is_empty() => {
+            vec![velink_ipc::Request::Preedit {
+                window,
+                text: text.clone(),
+                cursor: text.len() as u32,
+            }]
+        }
+        // Empty preedit clears a stale composition; enable/disable and empty
+        // commits carry no text.
+        egui::ImeEvent::Preedit(_) => vec![velink_ipc::Request::Preedit {
+            window,
+            text: String::new(),
+            cursor: 0,
+        }],
+        _ => Vec::new(),
+    }
+}
+
+/// Track whether physical keys currently belong to an IME composition.
+fn ime_composing(event: &egui::ImeEvent, was: bool) -> bool {
+    match event {
+        egui::ImeEvent::Preedit(text) => !text.is_empty(),
+        egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => false,
+        egui::ImeEvent::Enabled => was,
+    }
+}
+
 /// Keep at most one queued motion in a row; the latest position is enough.
 fn push_motion(requests: &mut Vec<velink_ipc::Request>, window: u64, x: f64, y: f64) {
     if matches!(
@@ -2977,6 +3054,55 @@ fn draw_palette(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ime_events_map_to_text_input_requests() {
+        let commit = ime_requests(7, &egui::ImeEvent::Commit("こんにちは".into()));
+        assert_eq!(
+            commit,
+            vec![velink_ipc::Request::Text {
+                window: 7,
+                text: "こんにちは".into()
+            }]
+        );
+
+        let preedit = ime_requests(7, &egui::ImeEvent::Preedit("こん".into()));
+        assert_eq!(
+            preedit,
+            vec![velink_ipc::Request::Preedit {
+                window: 7,
+                text: "こん".into(),
+                cursor: "こん".len() as u32,
+            }]
+        );
+
+        // Empty preedit clears a stale composition instead of vanishing.
+        let clear = ime_requests(7, &egui::ImeEvent::Preedit(String::new()));
+        assert_eq!(
+            clear,
+            vec![velink_ipc::Request::Preedit {
+                window: 7,
+                text: String::new(),
+                cursor: 0,
+            }]
+        );
+
+        assert!(ime_requests(7, &egui::ImeEvent::Enabled).is_empty());
+        assert!(ime_requests(7, &egui::ImeEvent::Commit(String::new())).is_empty());
+    }
+
+    #[test]
+    fn ime_composition_state_tracks_preedit() {
+        assert!(ime_composing(&egui::ImeEvent::Preedit("あ".into()), false));
+        assert!(!ime_composing(
+            &egui::ImeEvent::Preedit(String::new()),
+            true
+        ));
+        assert!(!ime_composing(&egui::ImeEvent::Commit("あ".into()), true));
+        assert!(!ime_composing(&egui::ImeEvent::Disabled, true));
+        assert!(ime_composing(&egui::ImeEvent::Enabled, true));
+        assert!(!ime_composing(&egui::ImeEvent::Enabled, false));
+    }
 
     #[test]
     fn cursor_names_map_to_egui() {

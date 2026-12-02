@@ -26,6 +26,17 @@ pub enum CompositorCommand {
     Focus {
         window: u64,
     },
+    /// Forwarded IME composition result.
+    Text {
+        window: u64,
+        text: String,
+    },
+    /// Forwarded IME preedit with a byte-offset cursor.
+    Preedit {
+        window: u64,
+        text: String,
+        cursor: u32,
+    },
     Key {
         window: u64,
         keycode: u32,
@@ -548,6 +559,26 @@ impl Shared {
             .lock()
             .expect("commands")
             .push_back(CompositorCommand::Focus { window });
+    }
+
+    /// Forward an IME composition result to a window's text input.
+    pub fn text(&self, window: u64, text: String) {
+        self.commands
+            .lock()
+            .expect("commands")
+            .push_back(CompositorCommand::Text { window, text });
+    }
+
+    /// Forward IME preedit (uncommitted composition) to a window.
+    pub fn preedit(&self, window: u64, text: String, cursor: u32) {
+        self.commands
+            .lock()
+            .expect("commands")
+            .push_back(CompositorCommand::Preedit {
+                window,
+                text,
+                cursor,
+            });
     }
 
     pub fn key(&self, window: u64, keycode: u32, pressed: bool) {
