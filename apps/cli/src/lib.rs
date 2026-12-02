@@ -242,19 +242,47 @@ fn lock(dir: &Path) -> Result<(), CliError> {
 }
 
 fn verify(dir: &Path, data: bool) -> Result<(), CliError> {
+    verify_with(dir, data, &velink_env::signature::cosign_binary())
+}
+
+fn verify_with(dir: &Path, data: bool, cosign: &str) -> Result<(), CliError> {
     let environment = Environment::load(dir)?;
     let lock = environment.read_lock()?;
     let differences = environment.verify(&lock, data)?;
-    if differences.is_empty() {
-        println!(
-            "verified {} application(s) against {}",
-            lock.applications.len(),
-            environment.lock_path().display()
-        );
+    if !differences.is_empty() {
+        render_differences(&differences);
+        return Err(CliError::VerificationFailed(differences.len()));
+    }
+    println!(
+        "verified {} application(s) against {}",
+        lock.applications.len(),
+        environment.lock_path().display()
+    );
+
+    // Declared image signatures are verified with Cosign. No declared
+    // signatures means nothing to check; a missing Cosign binary fails
+    // instead of silently passing.
+    let requirements = environment.signature_requirements()?;
+    if requirements.is_empty() {
         return Ok(());
     }
-    render_differences(&differences);
-    Err(CliError::VerificationFailed(differences.len()))
+    let outcomes = environment.verify_signatures(cosign)?;
+    let mut failures = 0;
+    for outcome in &outcomes {
+        if outcome.verified {
+            println!("signature ok: {}", outcome.application);
+        } else {
+            println!(
+                "signature FAILED: {}: {}",
+                outcome.application, outcome.detail
+            );
+            failures += 1;
+        }
+    }
+    if failures > 0 {
+        return Err(CliError::VerificationFailed(failures));
+    }
+    Ok(())
 }
 
 fn diff(dir: &Path) -> Result<(), CliError> {
@@ -840,6 +868,9 @@ spec:
     repository: docker.io/library/alpine
     # Pin a digest before `velink verify` can pass:
     # digest: sha256:<64 hex characters>
+    # Require Cosign signatures with a key inside the workspace:
+    # signatures:
+    #   - key: keys/editor.pub
   command: ["/bin/sh"]
   platform:
     os: linux
@@ -958,6 +989,88 @@ mod tests {
                 .applications
                 .contains_key("editor")
         );
+    }
+
+    #[test]
+    fn signatures_are_verified_with_a_stub_cosign() {
+        let directory = tempfile::tempdir().unwrap();
+        init(directory.path(), Some("sig".to_owned())).unwrap();
+        let editor = directory.path().join("applications/editor.yaml");
+        let text = fs::read_to_string(&editor).unwrap();
+        fs::write(
+            &editor,
+            text.replace(
+                "# digest: sha256:<64 hex characters>",
+                "digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n    signatures:\n      - key: keys/editor.pub",
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(directory.path().join("keys")).unwrap();
+        std::fs::write(directory.path().join("keys/editor.pub"), "pubkey").unwrap();
+        lock(directory.path()).unwrap();
+
+        let stub = directory.path().join("cosign-stub");
+        std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::File::open(&stub).unwrap().sync_all().unwrap();
+        verify_with(directory.path(), false, &stub.to_string_lossy()).unwrap();
+    }
+
+    #[test]
+    fn failing_signatures_fail_verify() {
+        let directory = tempfile::tempdir().unwrap();
+        init(directory.path(), Some("sig".to_owned())).unwrap();
+        let editor = directory.path().join("applications/editor.yaml");
+        let text = fs::read_to_string(&editor).unwrap();
+        fs::write(
+            &editor,
+            text.replace(
+                "# digest: sha256:<64 hex characters>",
+                "digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n    signatures:\n      - key: keys/editor.pub",
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(directory.path().join("keys")).unwrap();
+        std::fs::write(directory.path().join("keys/editor.pub"), "pubkey").unwrap();
+        lock(directory.path()).unwrap();
+
+        let stub = directory.path().join("cosign-stub");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\necho 'no matching signatures' >&2\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::File::open(&stub).unwrap().sync_all().unwrap();
+        let result = verify_with(directory.path(), false, &stub.to_string_lossy());
+        assert!(matches!(result, Err(CliError::VerificationFailed(1))));
+    }
+
+    #[test]
+    fn key_paths_must_stay_inside_the_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        init(directory.path(), Some("sig".to_owned())).unwrap();
+        let editor = directory.path().join("applications/editor.yaml");
+        let text = fs::read_to_string(&editor).unwrap();
+        fs::write(
+            &editor,
+            text.replace(
+                "# digest: sha256:<64 hex characters>",
+                "digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n    signatures:\n      - key: ../escape.pub",
+            ),
+        )
+        .unwrap();
+        lock(directory.path()).unwrap();
+        let environment = Environment::load(directory.path()).unwrap();
+        assert!(environment.signature_requirements().is_err());
     }
 
     #[test]

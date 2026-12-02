@@ -42,6 +42,18 @@ pub struct ImageSpec {
     pub repository: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
+    /// Required Cosign signatures. Paths are relative to the workspace root
+    /// and must stay inside it. Empty means "no signature required".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signatures: Vec<ImageSignature>,
+}
+
+/// One required signature: `cosign verify --key <key> <image>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageSignature {
+    /// Public key file, relative to the workspace root.
+    pub key: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

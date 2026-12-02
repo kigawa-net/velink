@@ -459,6 +459,80 @@ impl Environment {
         })
     }
 
+    /// Collect every declared image signature requirement.
+    ///
+    /// Only pinned images with at least one `signatures` entry qualify.
+    /// Unpinned images are already reported by [`Environment::verify`];
+    /// signature checking never runs on something the digest cannot name.
+    pub fn signature_requirements(
+        &self,
+    ) -> Result<Vec<crate::signature::SignatureRequirement>, EnvError> {
+        let mut requirements = Vec::new();
+        for (name, loaded) in &self.applications {
+            let Some(image) = &loaded.manifest.spec.image else {
+                continue;
+            };
+            if image.signatures.is_empty() {
+                continue;
+            }
+            let resolved = self.resolve(name)?;
+            let Some(pinned) = resolved.image else {
+                return Err(EnvError::Invalid(format!(
+                    "{name}: signatures require a pinned image digest"
+                )));
+            };
+            for signature in &image.signatures {
+                let Some(key) = crate::signature::resolve_key(&self.root, &signature.key) else {
+                    return Err(EnvError::Invalid(format!(
+                        "{name}: signature key {:?} must be a file inside the workspace",
+                        signature.key
+                    )));
+                };
+                requirements.push(crate::signature::SignatureRequirement {
+                    application: name.clone(),
+                    image: pinned.clone(),
+                    key,
+                });
+            }
+        }
+        Ok(requirements)
+    }
+
+    /// Run Cosign for every declared signature. The Cosign binary must exist;
+    /// a missing binary is an error, never a silent pass.
+    pub fn verify_signatures(
+        &self,
+        binary: &str,
+    ) -> Result<Vec<crate::signature::SignatureOutcome>, EnvError> {
+        if !crate::signature::cli_available_for(binary) {
+            return Err(EnvError::NotFound(format!(
+                "{binary} is not installed; set VELINK_COSIGN_BIN or install Cosign"
+            )));
+        }
+        let mut outcomes = Vec::new();
+        for requirement in self.signature_requirements()? {
+            let detail =
+                match crate::signature::verify_one(binary, &requirement.key, &requirement.image) {
+                    Ok(()) => {
+                        outcomes.push(crate::signature::SignatureOutcome {
+                            application: requirement.application,
+                            verified: true,
+                            detail: String::new(),
+                        });
+                        continue;
+                    }
+                    Err(crate::signature::SignatureError::Unverified { detail, .. }) => detail,
+                    Err(error) => return Err(EnvError::Invalid(error.to_string())),
+                };
+            outcomes.push(crate::signature::SignatureOutcome {
+                application: requirement.application,
+                verified: false,
+                detail,
+            });
+        }
+        Ok(outcomes)
+    }
+
     pub fn create_snapshot(&self, name: &str) -> Result<SnapshotInfo, EnvError> {
         validate_snapshot_name(name)?;
         let path = self.root.join("snapshots").join(name);

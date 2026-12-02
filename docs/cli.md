@@ -80,6 +80,13 @@ velink diff
 - 設定ファイルが変更されている
 - イメージ Digest が未固定、または形式が不正
 - Lockfile にあるアプリが Workspace から消えている
+- 宣言されたイメージ署名を Cosign で検証できない
+
+Manifest で `spec.image.signatures` に公開鍵（ワークスペース内の相対パス）を
+宣言すると、`verify` は `cosign verify --key <鍵> <イメージ>` を実行します。
+Cosign が無い環境では検証できずエラーになります（見逃さない）。
+署名を宣言していないアプリは何も実行されません。
+`VELINK_COSIGN_BIN` で Cosign の実行ファイルを指定できます。
 
 ### 5. アプリケーションを実行する
 

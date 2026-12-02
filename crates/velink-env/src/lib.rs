@@ -7,6 +7,7 @@
 pub mod digest;
 pub mod environment;
 pub mod manifest;
+pub mod signature;
 
 pub use digest::{digest_dir, digest_file, empty_digest, sha256_hex, validate_digest};
 pub use environment::{
@@ -14,7 +15,7 @@ pub use environment::{
     Lockfile, MountPlan, ResolvedApp, RuntimePlacement, SnapshotInfo,
 };
 pub use manifest::{
-    API_VERSION, ApplicationManifest, ApplicationSpec, DisplaySpec, ImageSpec, LayoutSpec,
-    LayoutTab, Metadata, PermissionsSpec, PlatformSpec, RecoverySpec, ResourcesSpec, RuntimeSpec,
-    SessionSpec, StorageSpec, VolumeSpec, WorkspaceManifest, WorkspaceSpec,
+    API_VERSION, ApplicationManifest, ApplicationSpec, DisplaySpec, ImageSignature, ImageSpec,
+    LayoutSpec, LayoutTab, Metadata, PermissionsSpec, PlatformSpec, RecoverySpec, ResourcesSpec,
+    RuntimeSpec, SessionSpec, StorageSpec, VolumeSpec, WorkspaceManifest, WorkspaceSpec,
 };
