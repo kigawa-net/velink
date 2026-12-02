@@ -82,6 +82,12 @@ pub enum Command {
         #[arg(long)]
         node: String,
     },
+    /// Show desired state, lockfile digests and running containers.
+    Status {
+        /// Emit machine-readable JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -174,6 +180,7 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
         Command::Deploy { node } => Err(CliError::Unsupported(format!(
             "deploy --node {node} requires the exkes remote runtime, which is not configured"
         ))),
+        Command::Status { json } => status(&cli.dir, json),
     }
 }
 
@@ -503,6 +510,229 @@ fn parse_browser(value: &str) -> Option<BrowserKind> {
     }
 }
 
+/// Desired state, lockfile state and running containers side by side.
+///
+/// Anything running that the workspace does not describe is reported as
+/// drift, and anything described but not running is reported as missing.
+fn status(dir: &Path, json: bool) -> Result<(), CliError> {
+    let report = collect_status(dir)?;
+    if json {
+        print!("{}", render_status_json(&report));
+        return Ok(());
+    }
+
+    println!("workspace: {}", report.workspace);
+    println!(
+        "lockfile: {}",
+        if report.locked {
+            "present"
+        } else {
+            "missing (run `velink lock`)"
+        }
+    );
+    for application in &report.applications {
+        let state = if !application.verified {
+            "drifted"
+        } else if application.running_known && application.running.is_empty() {
+            match application.runtime.as_str() {
+                "local-container" => "stopped",
+                _ => "ok",
+            }
+        } else {
+            "ok"
+        };
+        println!("{} [{}] {}", application.name, application.runtime, state);
+        println!("  manifest: {}", short_digest(&application.manifest_digest));
+        match &application.image_digest {
+            Some(digest) => println!("  image: {}", short_digest(digest)),
+            None => println!("  image: unpinned"),
+        }
+        if application.running_known {
+            if application.running.is_empty() {
+                println!("  running: none observed");
+            } else {
+                for name in &application.running {
+                    println!("  running: {name}");
+                }
+            }
+        } else {
+            println!("  running: unknown (container CLI not available)");
+        }
+    }
+    for name in &report.stray {
+        println!("stray container (not in workspace): {name}");
+    }
+    Ok(())
+}
+
+struct StatusReport {
+    workspace: String,
+    locked: bool,
+    applications: Vec<StatusApp>,
+    stray: Vec<String>,
+}
+
+fn collect_status(dir: &Path) -> Result<StatusReport, CliError> {
+    let environment = Environment::load(dir)?;
+    // Running containers, when the container CLI is available. Anything else
+    // (missing CLI, daemon down) means "unknown", never an error here.
+    let config = velink_runtime::ContainerConfig::from_env();
+    let running = if velink_runtime::container::cli_available(&config) {
+        ContainerRuntime::from_env().list().ok()
+    } else {
+        None
+    };
+    assemble_report(&environment, running)
+}
+
+fn assemble_report(
+    environment: &Environment,
+    running: Option<Vec<velink_runtime::container::RunningContainer>>,
+) -> Result<StatusReport, CliError> {
+    use velink_env::{LockedApplication, RuntimePlacement};
+
+    let current = environment.computed_lock()?;
+    let committed = environment.read_lock().ok();
+    let differences = committed
+        .as_ref()
+        .map(|lock| environment.verify(lock, false))
+        .transpose()?;
+    let drifted: std::collections::HashSet<&str> = differences
+        .as_ref()
+        .map(|items| items.iter().map(|item| item.application.as_str()).collect())
+        .unwrap_or_default();
+
+    let mut applications: Vec<StatusApp> = Vec::new();
+    for name in environment.application_names() {
+        let resolved = environment.resolve(name)?;
+        let locked = current
+            .applications
+            .get(name)
+            .cloned()
+            .unwrap_or(LockedApplication {
+                manifest_digest: String::new(),
+                image_digest: None,
+                config_digest: None,
+                data_digest: None,
+            });
+        let running_names: Vec<String> = running
+            .as_ref()
+            .map(|containers| {
+                containers
+                    .iter()
+                    .filter(|container| container.application == name)
+                    .map(|container| format!("{} ({})", container.name, container.id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        applications.push(StatusApp {
+            name: name.to_owned(),
+            runtime: match resolved.runtime {
+                RuntimePlacement::LocalNative => "local-native",
+                RuntimePlacement::LocalContainer => "local-container",
+                RuntimePlacement::Remote => "remote",
+            }
+            .to_owned(),
+            manifest_digest: locked.manifest_digest,
+            image_digest: locked.image_digest,
+            verified: !drifted.contains(name),
+            running: running_names,
+            running_known: running.is_some(),
+        });
+    }
+    applications.sort_by(|left, right| left.name.cmp(&right.name));
+
+    let stray: Vec<String> = running
+        .as_ref()
+        .map(|containers| {
+            let mut names: Vec<String> = containers
+                .iter()
+                .filter(|container| environment.application(&container.application).is_none())
+                .map(|container| format!("{} ({})", container.name, container.application))
+                .collect();
+            names.sort();
+            names
+        })
+        .unwrap_or_default();
+
+    Ok(StatusReport {
+        workspace: environment.workspace().metadata.name.clone(),
+        locked: committed.is_some(),
+        applications,
+        stray,
+    })
+}
+
+fn render_status_json(report: &StatusReport) -> String {
+    let mut output = String::from("{\n");
+    output.push_str(&format!("  \"workspace\": \"{}\",\n", report.workspace));
+    output.push_str(&format!("  \"locked\": {},\n", report.locked));
+    output.push_str("  \"applications\": [\n");
+    for (index, application) in report.applications.iter().enumerate() {
+        output.push_str("    {\n");
+        output.push_str(&format!("      \"name\": \"{}\",\n", application.name));
+        output.push_str(&format!(
+            "      \"runtime\": \"{}\",\n",
+            application.runtime
+        ));
+        output.push_str(&format!(
+            "      \"manifest_digest\": \"{}\",\n",
+            application.manifest_digest
+        ));
+        output.push_str(&format!(
+            "      \"image_digest\": {},\n",
+            application
+                .image_digest
+                .as_deref()
+                .map(|digest| format!("\"{digest}\""))
+                .unwrap_or_else(|| "null".to_owned())
+        ));
+        output.push_str(&format!("      \"verified\": {},\n", application.verified));
+        output.push_str(&format!(
+            "      \"running_known\": {},\n",
+            application.running_known
+        ));
+        output.push_str("      \"running\": [");
+        for (running_index, name) in application.running.iter().enumerate() {
+            if running_index > 0 {
+                output.push_str(", ");
+            }
+            output.push_str(&format!("\"{name}\""));
+        }
+        output.push_str("]\n    }");
+        if index + 1 < report.applications.len() {
+            output.push(',');
+        }
+        output.push('\n');
+    }
+    output.push_str("  ],\n  \"stray\": [");
+    for (index, name) in report.stray.iter().enumerate() {
+        if index > 0 {
+            output.push_str(", ");
+        }
+        output.push_str(&format!("\"{name}\""));
+    }
+    output.push_str("]\n}\n");
+    output
+}
+
+struct StatusApp {
+    name: String,
+    runtime: String,
+    manifest_digest: String,
+    image_digest: Option<String>,
+    verified: bool,
+    running: Vec<String>,
+    running_known: bool,
+}
+
+fn short_digest(digest: &str) -> String {
+    digest
+        .strip_prefix("sha256:")
+        .map(|hex| hex.chars().take(12).collect())
+        .unwrap_or_else(|| digest.to_owned())
+}
+
 fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -605,6 +835,7 @@ pub fn text_digest(text: &str) -> String {
 mod tests {
     use super::*;
     use velink_env::Environment;
+    use velink_runtime::container::RunningContainer;
 
     #[test]
     fn cli_parses_core_commands() {
@@ -686,5 +917,106 @@ mod tests {
         assert_eq!(parse_browser("Firefox"), Some(BrowserKind::Firefox));
         assert_eq!(parse_browser("chromium"), Some(BrowserKind::Chromium));
         assert_eq!(parse_browser("webkit"), None);
+    }
+
+    fn canned_running(editor_running: bool) -> Option<Vec<RunningContainer>> {
+        let containers = if editor_running {
+            vec![
+                RunningContainer {
+                    id: "abc123".to_owned(),
+                    name: "velink-editor-9".to_owned(),
+                    application: "editor".to_owned(),
+                },
+                RunningContainer {
+                    id: "zzz999".to_owned(),
+                    name: "velink-ghost-1".to_owned(),
+                    application: "ghost".to_owned(),
+                },
+            ]
+        } else {
+            Vec::new()
+        };
+        Some(containers)
+    }
+
+    #[test]
+    fn status_reports_running_containers_and_strays() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("st".to_owned())).unwrap();
+        let editor = workspace.path().join("applications/editor.yaml");
+        let text = std::fs::read_to_string(&editor).unwrap();
+        std::fs::write(
+            &editor,
+            text.replace(
+                "# digest: sha256:<64 hex characters>",
+                "digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+        )
+        .unwrap();
+        lock(workspace.path()).unwrap();
+
+        let environment = Environment::load(workspace.path()).unwrap();
+        let report = assemble_report(&environment, canned_running(true)).unwrap();
+        let editor = report
+            .applications
+            .iter()
+            .find(|application| application.name == "editor")
+            .unwrap();
+        assert!(editor.verified);
+        assert!(editor.running_known);
+        assert_eq!(editor.running, vec!["velink-editor-9 (abc123)".to_owned()]);
+        assert_eq!(report.stray, vec!["velink-ghost-1 (ghost)".to_owned()]);
+    }
+
+    #[test]
+    fn status_without_a_container_cli_reports_unknown() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("st".to_owned())).unwrap();
+        let environment = Environment::load(workspace.path()).unwrap();
+        let report = assemble_report(&environment, None).unwrap();
+        assert!(!report.locked);
+        assert!(
+            report.applications.iter().all(|application| {
+                !application.running_known && application.running.is_empty()
+            })
+        );
+        assert!(report.stray.is_empty());
+    }
+
+    #[test]
+    fn status_detects_manifest_drift() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("st".to_owned())).unwrap();
+        lock(workspace.path()).unwrap();
+        let browser = workspace.path().join("applications/browser.yaml");
+        let text = std::fs::read_to_string(&browser).unwrap();
+        std::fs::write(
+            &browser,
+            text.replace("https://example.com", "https://drifted.example"),
+        )
+        .unwrap();
+        let environment = Environment::load(workspace.path()).unwrap();
+        let report = assemble_report(&environment, canned_running(false)).unwrap();
+        assert!(report.locked);
+        let browser = report
+            .applications
+            .iter()
+            .find(|application| application.name == "browser")
+            .unwrap();
+        assert!(!browser.verified);
+    }
+
+    #[test]
+    fn status_json_is_machine_readable() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("st".to_owned())).unwrap();
+        lock(workspace.path()).unwrap();
+        let environment = Environment::load(workspace.path()).unwrap();
+        let report = assemble_report(&environment, canned_running(false)).unwrap();
+        let rendered = render_status_json(&report);
+        assert!(rendered.contains("\"workspace\": \"st\""));
+        assert!(rendered.contains("\"locked\": true"));
+        assert!(rendered.contains("\"name\": \"editor\""));
+        assert!(rendered.contains("\"verified\": true"));
     }
 }

@@ -138,6 +138,17 @@ velink rollback --to 1730000000000
 `.velink/locks/` の履歴から `velink.lock` を復元します。環境定義のロールバックと
 ユーザーデータのロールバックは独立しています。データは `snapshot restore` を使います。
 
+### 9. 状態確認
+
+```sh
+velink status
+velink status --json
+```
+
+望ましい状態（Manifest / Lockfile の Digest）、現在の設定・データ、稼働中のコンテナを
+並べて表示します。ワークスペースに無いコンテナは stray として報告します。
+`--json` は CI / 自動化向けの機械可読出力（CL-13）です。
+
 ## まだ実装していないコマンド
 
 | コマンド | 理由 |

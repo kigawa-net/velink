@@ -43,6 +43,16 @@ struct Running {
     name: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunningContainer {
+    /// Short container ID reported by the container CLI.
+    pub id: String,
+    /// The `--name` Velink assigned at creation.
+    pub name: String,
+    /// The value of the `velink.application` label.
+    pub application: String,
+}
+
 pub struct ContainerRuntime {
     config: ContainerConfig,
     next: u64,
@@ -230,6 +240,69 @@ impl RuntimeProvider for ContainerRuntime {
     }
 }
 
+impl ContainerRuntime {
+    /// Containers started by Velink (they carry the `velink.application`
+    /// label), queried from the container CLI. Used for drift detection:
+    /// anything running that the workspace does not describe is reported.
+    pub fn list(&self) -> Result<Vec<RunningContainer>, RuntimeError> {
+        let output = std::process::Command::new(&self.config.binary)
+            .args([
+                "ps",
+                "--filter",
+                "label=velink.application",
+                "--format",
+                "{{.ID}} {{.Names}} {{.Labels}}",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|error| {
+                RuntimeError::Backend(format!(
+                    "could not list containers with {}: {error}",
+                    self.config.binary
+                ))
+            })?;
+        if !output.status.success() {
+            return Err(RuntimeError::Backend(format!(
+                "{} ps failed: {}",
+                self.config.binary,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(parse_ps(&String::from_utf8_lossy(&output.stdout)))
+    }
+}
+
+/// Parse `<id> <name> <k=v,k=v>` lines. Lines without our label are skipped,
+/// so containers from other tools never appear in drift reports.
+fn parse_ps(text: &str) -> Vec<RunningContainer> {
+    let mut containers = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(3, ' ');
+        let (Some(id), Some(name), Some(labels)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if id.is_empty() || name.is_empty() {
+            continue;
+        }
+        let application = labels.split(',').find_map(|entry| {
+            entry
+                .split_once('=')
+                .filter(|(key, _)| key.trim() == "velink.application")
+                .map(|(_, value)| value.trim().to_owned())
+        });
+        if let Some(application) = application.filter(|value| !value.is_empty()) {
+            containers.push(RunningContainer {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                application,
+            });
+        }
+    }
+    containers
+}
+
 fn is_pinned_image(image: &str) -> bool {
     let Some((_, digest)) = image.rsplit_once('@') else {
         return false;
@@ -336,5 +409,61 @@ mod tests {
             runtime.stop(RuntimeProcess { id: 9 }),
             Err(RuntimeError::UnknownProcess(_))
         ));
+    }
+
+    /// Stub `ps` that prints canned output. Records nothing else.
+    fn stub_ps_bin(output: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let stub = directory.path().join("podman-stub");
+        std::fs::write(&stub, format!("#!/bin/sh\nprintf '%s' '{output}'\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        (directory, stub)
+    }
+
+    #[test]
+    fn ps_output_is_parsed_by_label() {
+        let (_directory, stub) = stub_ps_bin(
+            "abc123 velink-editor-1-100-1 velink.application=editor\n\
+             def456 velink-browser-9 other=1,velink.application=browser\n\
+             stray line without labels\n\
+             ghi789 other-container com.example.foo=bar\n",
+        );
+        let runtime = ContainerRuntime::new(ContainerConfig::new(stub.to_string_lossy()));
+        let containers = runtime.list().unwrap();
+        assert_eq!(containers.len(), 2);
+        assert_eq!(
+            containers[0],
+            RunningContainer {
+                id: "abc123".to_owned(),
+                name: "velink-editor-1-100-1".to_owned(),
+                application: "editor".to_owned(),
+            }
+        );
+        assert_eq!(containers[1].application, "browser");
+    }
+
+    #[test]
+    fn empty_ps_output_means_no_drift() {
+        let (_directory, stub) = stub_ps_bin("");
+        let runtime = ContainerRuntime::new(ContainerConfig::new(stub.to_string_lossy()));
+        assert!(runtime.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failing_ps_is_reported() {
+        let directory = tempfile::tempdir().unwrap();
+        let stub = directory.path().join("podman-stub");
+        std::fs::write(&stub, "#!/bin/sh\necho boom >&2\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let runtime = ContainerRuntime::new(ContainerConfig::new(stub.to_string_lossy()));
+        assert!(matches!(runtime.list(), Err(RuntimeError::Backend(_))));
     }
 }

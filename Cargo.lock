@@ -3330,6 +3330,7 @@ dependencies = [
 name = "velink-runtime"
 version = "0.1.0"
 dependencies = [
+ "tempfile",
  "velink-core",
 ]
 
