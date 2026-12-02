@@ -115,6 +115,60 @@ pub struct Difference {
     pub kind: DifferenceKind,
 }
 
+/// Result of one reproducibility level check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LevelState {
+    /// Every check for this level passed.
+    Pass,
+    /// At least one check failed.
+    Fail,
+    /// The check needs an environment this command cannot provide.
+    Unverified,
+    /// The level is outside the supported scope.
+    Unsupported,
+}
+
+impl LevelState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+            Self::Unverified => "UNVERIFIED",
+            Self::Unsupported => "UNSUPPORTED",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReproducibilityLevel {
+    pub level: u8,
+    pub name: &'static str,
+    pub state: LevelState,
+    /// Human-readable reasons; one line per failed or unchecked item.
+    pub details: Vec<String>,
+}
+
+impl ReproducibilityLevel {
+    fn new(
+        level: u8,
+        name: &'static str,
+        details: Vec<String>,
+        state_if_clean: LevelState,
+    ) -> Self {
+        let state = if details.is_empty() {
+            state_if_clean
+        } else {
+            LevelState::Fail
+        };
+        Self {
+            level,
+            name,
+            state,
+            details,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotInfo {
     pub name: String,
@@ -372,6 +426,142 @@ impl Environment {
             (&left.application, left.field).cmp(&(&right.application, right.field))
         });
         Ok(differences)
+    }
+
+    /// Reproducibility Level 1–5 results for the current workspace.
+    ///
+    /// Levels are reported independently: a failure at Level 1 does not hide
+    /// whether the Level 2 checks themselves pass. Level 4 (whole workspace)
+    /// needs a rebuild on another compatible node, so it is always
+    /// `UNVERIFIED` here unless a lower level is known to fail.
+    pub fn reproducibility(
+        &self,
+        lock: &Lockfile,
+        verify_data: bool,
+    ) -> Result<Vec<ReproducibilityLevel>, EnvError> {
+        let differences = self.verify(lock, verify_data)?;
+
+        // Level 1: immutable application image and manifest identity.
+        let mut level1 = Vec::new();
+        for difference in &differences {
+            let image_related = difference.field == "imageDigest";
+            let manifest_related = difference.field == "manifestDigest"
+                || matches!(
+                    difference.kind,
+                    DifferenceKind::MissingInLock | DifferenceKind::MissingInWorkspace
+                );
+            if image_related || manifest_related {
+                level1.push(describe_difference(difference));
+            }
+        }
+        for (name, loaded) in &self.applications {
+            if resolve_placement(name, loaded)? == RuntimePlacement::LocalContainer
+                && loaded.manifest.spec.image.is_none()
+            {
+                level1.push(format!("{name}: local-container requires an image"));
+            }
+        }
+
+        // Level 2: configuration digest and container permissions/runtime.
+        let mut level2: Vec<String> = differences
+            .iter()
+            .filter(|difference| difference.field == "configDigest")
+            .map(describe_difference)
+            .collect();
+        for (name, loaded) in &self.applications {
+            if resolve_placement(name, loaded)? != RuntimePlacement::LocalContainer {
+                continue;
+            }
+            let spec = &loaded.manifest.spec;
+            if !spec.runtime.read_only_root_filesystem {
+                level2.push(format!(
+                    "{name}: root filesystem is writable (set runtime.readOnlyRootFilesystem)"
+                ));
+            }
+            if spec.permissions.network != "restricted" {
+                level2.push(format!(
+                    "{name}: network is not restricted ({})",
+                    spec.permissions.network
+                ));
+            }
+            for (field, value) in [
+                ("host filesystem", spec.permissions.host_filesystem.as_str()),
+                ("microphone", spec.permissions.microphone.as_str()),
+                ("camera", spec.permissions.camera.as_str()),
+            ] {
+                if value != "deny" {
+                    level2.push(format!("{name}: {field} access is not denied ({value})"));
+                }
+            }
+        }
+
+        // Level 3: persistent user data. Comparing data is opt-in because
+        // ordinary application use changes it.
+        let level3 = if verify_data {
+            differences
+                .iter()
+                .filter(|difference| difference.field == "dataDigest")
+                .map(describe_difference)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut levels = vec![
+            ReproducibilityLevel::new(1, "application/dependencies", level1, LevelState::Pass),
+            ReproducibilityLevel::new(2, "config/permissions/runtime", level2, LevelState::Pass),
+            if verify_data {
+                ReproducibilityLevel::new(3, "user data", level3, LevelState::Pass)
+            } else {
+                ReproducibilityLevel {
+                    level: 3,
+                    name: "user data",
+                    state: LevelState::Unverified,
+                    details: vec!["data was not compared (pass --data)".to_owned()],
+                }
+            },
+        ];
+
+        // Level 4: the whole workspace. A local pass is necessary but not
+        // sufficient; the requirement calls for a rebuild on another node.
+        let lower_failed = levels.iter().any(|level| level.state == LevelState::Fail);
+        let lower_unverified = levels
+            .iter()
+            .any(|level| level.state == LevelState::Unverified);
+        let level4 = if lower_failed {
+            ReproducibilityLevel {
+                level: 4,
+                name: "workspace",
+                state: LevelState::Fail,
+                details: vec!["lower levels have failures".to_owned()],
+            }
+        } else if lower_unverified {
+            ReproducibilityLevel {
+                level: 4,
+                name: "workspace",
+                state: LevelState::Unverified,
+                details: vec!["lower levels are not fully checked".to_owned()],
+            }
+        } else {
+            ReproducibilityLevel {
+                level: 4,
+                name: "workspace",
+                state: LevelState::Unverified,
+                details: vec![
+                    "local checks pass; rebuild from the same lockfile on another compatible node to verify"
+                        .to_owned(),
+                ],
+            }
+        };
+        levels.push(level4);
+        levels.push(ReproducibilityLevel {
+            level: 5,
+            name: "process/memory",
+            state: LevelState::Unsupported,
+            details: vec!["process state migration is out of scope (Level 5)".to_owned()],
+        });
+
+        Ok(levels)
     }
 
     /// Planned mounts without touching the filesystem.
@@ -687,6 +877,30 @@ fn storage_host(
     Ok(path)
 }
 
+/// One-line description used by the reproducibility report.
+fn describe_difference(difference: &Difference) -> String {
+    match difference.kind {
+        DifferenceKind::MissingInLock => {
+            format!("{} is not in velink.lock", difference.application)
+        }
+        DifferenceKind::MissingInWorkspace => {
+            format!("{} is not in workspace.yaml", difference.application)
+        }
+        DifferenceKind::UnpinnedImage => {
+            format!("{}: image digest is not pinned", difference.application)
+        }
+        DifferenceKind::InvalidDigest => format!(
+            "{}: invalid image digest {}",
+            difference.application,
+            difference.actual.as_deref().unwrap_or("<none>")
+        ),
+        DifferenceKind::Changed => format!(
+            "{}.{} differs from velink.lock",
+            difference.application, difference.field
+        ),
+    }
+}
+
 fn compare(
     differences: &mut Vec<Difference>,
     application: &str,
@@ -903,6 +1117,105 @@ spec:
             "before"
         );
         assert_eq!(environment.list_snapshots().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reproducibility_reports_each_level_independently() {
+        let directory = tempfile::tempdir().unwrap();
+        write_sample(directory.path());
+        let environment = Environment::load(directory.path()).unwrap();
+        let lock = environment.computed_lock().unwrap();
+        environment.write_lock(&lock).unwrap();
+
+        let levels = environment.reproducibility(&lock, false).unwrap();
+        assert_eq!(levels.len(), 5);
+        // The sample editor does not set a read-only root filesystem.
+        assert_eq!(levels[0].state, LevelState::Pass);
+        assert_eq!(levels[1].state, LevelState::Fail);
+        assert!(
+            levels[1]
+                .details
+                .iter()
+                .any(|detail| detail.contains("root filesystem is writable")),
+            "{:?}",
+            levels[1].details
+        );
+        assert_eq!(levels[2].state, LevelState::Unverified);
+        assert_eq!(levels[3].state, LevelState::Fail);
+        assert_eq!(levels[4].state, LevelState::Unsupported);
+    }
+
+    #[test]
+    fn reproducibility_level2_passes_with_a_hardened_container() {
+        let directory = tempfile::tempdir().unwrap();
+        write_sample(directory.path());
+        let editor = directory.path().join("applications/editor.yaml");
+        let text = fs::read_to_string(&editor).unwrap();
+        fs::write(
+            &editor,
+            text.replace(
+                "  command: [\"/bin/sh\"]",
+                "  runtime:\n    placement: local-container\n    readOnlyRootFilesystem: true\n  command: [\"/bin/sh\"]",
+            ),
+        )
+        .unwrap();
+        let environment = Environment::load(directory.path()).unwrap();
+        let lock = environment.computed_lock().unwrap();
+        let levels = environment.reproducibility(&lock, false).unwrap();
+        assert_eq!(levels[1].state, LevelState::Pass, "{:?}", levels[1]);
+    }
+
+    #[test]
+    fn reproducibility_level3_checks_data_only_when_requested() {
+        let directory = tempfile::tempdir().unwrap();
+        write_sample(directory.path());
+        fs::create_dir_all(directory.path().join("data/editor")).unwrap();
+        fs::write(directory.path().join("data/editor/note.txt"), "before").unwrap();
+        let environment = Environment::load(directory.path()).unwrap();
+        let lock = environment.computed_lock().unwrap();
+
+        let unchecked = environment.reproducibility(&lock, false).unwrap();
+        assert_eq!(unchecked[2].state, LevelState::Unverified);
+
+        fs::write(directory.path().join("data/editor/note.txt"), "after").unwrap();
+        let checked = environment.reproducibility(&lock, true).unwrap();
+        assert_eq!(checked[2].state, LevelState::Fail);
+        assert!(
+            checked[2]
+                .details
+                .iter()
+                .any(|detail| detail.contains("dataDigest")),
+            "{:?}",
+            checked[2].details
+        );
+    }
+
+    #[test]
+    fn reproducibility_level1_fails_for_an_unpinned_image() {
+        let directory = tempfile::tempdir().unwrap();
+        write_sample(directory.path());
+        let editor = directory.path().join("applications/editor.yaml");
+        let text = fs::read_to_string(&editor).unwrap();
+        fs::write(
+            &editor,
+            text.replace(
+                "    digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n",
+                "",
+            ),
+        )
+        .unwrap();
+        let environment = Environment::load(directory.path()).unwrap();
+        let lock = environment.computed_lock().unwrap();
+        let levels = environment.reproducibility(&lock, false).unwrap();
+        assert_eq!(levels[0].state, LevelState::Fail);
+        assert!(
+            levels[0]
+                .details
+                .iter()
+                .any(|detail| detail.contains("not pinned")),
+            "{:?}",
+            levels[0].details
+        );
     }
 
     #[test]

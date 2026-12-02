@@ -11,8 +11,9 @@ pub mod signature;
 
 pub use digest::{digest_dir, digest_file, empty_digest, sha256_hex, validate_digest};
 pub use environment::{
-    AppPlan, ApplyPlan, Difference, DifferenceKind, Environment, LockedApplication, LockedRuntime,
-    Lockfile, MountPlan, ResolvedApp, RuntimePlacement, SnapshotInfo,
+    AppPlan, ApplyPlan, Difference, DifferenceKind, Environment, LevelState, LockedApplication,
+    LockedRuntime, Lockfile, MountPlan, ReproducibilityLevel, ResolvedApp, RuntimePlacement,
+    SnapshotInfo,
 };
 pub use manifest::{
     API_VERSION, ApplicationManifest, ApplicationSpec, DisplaySpec, ImageSignature, ImageSpec,

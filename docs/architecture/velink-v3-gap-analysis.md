@@ -380,6 +380,10 @@ v2.1 は履歴として保持し、新規の設計・実装では v3 を参照�
 
 - イメージ Digest 固定、設定 Digest、データ層の分離（M1 で実装）。
 - `velink verify` で 3 つの Digest を照合（M1 で実装、`--data` でデータ層を含む）。
+- 再現性 Level 1〜5 の判定を `velink verify --levels` で出力（RP-12）。
+  Level 1 はイメージ固定と Manifest 一致、Level 2 は設定 Digest とコンテナ権限、
+  Level 3 はデータ Digest（`--data`）、Level 4 は別ノード再構築が必要なため
+  ローカルでは `UNVERIFIED`、Level 5 は `UNSUPPORTED`。Level 1〜2 の失敗は終了コード 1。
 - データ層のスナップショット / 復元（M1 で実装）。
 - 構成ドリフト検出: `velink status`（`--json` 付き）を追加。
   Lockfile の Digest と現在の Manifest / 設定 / データを並べ、

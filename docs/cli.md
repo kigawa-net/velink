@@ -66,13 +66,37 @@ velink apply [--dry-run]
 ### 4. 再現性を検証する
 
 ```sh
-velink verify [--data]
+velink verify [--data] [--levels]
 velink diff
 ```
 
 `verify` は現在の Manifest / 設定と `velink.lock` を比較します。差分があれば終了コード
 1 を返します。`--data` を付けるとユーザーデータ層の Digest も比較します。
 `diff` は差分を表示しますが、終了コードは 0 です。
+
+`--levels` を付けると、再現性 Level 1〜5 の判定を出力します（RP-12）。
+
+```text
+reproducibility:
+  Level 1 application/dependencies   PASS
+  Level 2 config/permissions/runtime PASS
+  Level 3 user data                  UNVERIFIED
+    - data was not compared (pass --data)
+  Level 4 workspace                  UNVERIFIED
+    - local checks pass; rebuild from the same lockfile on another compatible node to verify
+  Level 5 process/memory             UNSUPPORTED
+achieved locally: Level 2
+```
+
+- Level 1: イメージ Digest の固定と Manifest / Lockfile の一致
+- Level 2: 設定 Digest、読み取り専用 rootfs、ネットワーク・ホスト FS・デバイス権限
+- Level 3: ユーザーデータの Digest（`--data` 指定時のみ比較）
+- Level 4: ワークスペース全体。別ノードでの再構築が必要なため、ローカルでは
+  `UNVERIFIED` と表示する
+- Level 5: プロセス・メモリ状態（P3、未対応）
+
+Level 1〜2 の判定に失敗した場合、`verify --levels` も終了コード 1 を返します
+（通常の `verify` は Digest の差分だけを見ます）。
 
 次の場合は検証エラーになります。
 

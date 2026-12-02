@@ -5,7 +5,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use velink_core::BrowserKind;
-use velink_env::{Difference, DifferenceKind, Environment, RuntimePlacement, digest::sha256_hex};
+use velink_env::{
+    Difference, DifferenceKind, Environment, LevelState, ReproducibilityLevel, RuntimePlacement,
+    digest::sha256_hex,
+};
 use velink_runtime::container::cli_available;
 use velink_runtime::{
     ContainerRuntime, LaunchSpec, LocalNativeRuntime, MountSpec, NetworkPolicy, RuntimeProvider,
@@ -48,6 +51,9 @@ pub enum Command {
         /// Also verify the data layer digest.
         #[arg(long)]
         data: bool,
+        /// Print the reproducibility Level 1–5 report.
+        #[arg(long)]
+        levels: bool,
     },
     /// Run an application in the foreground.
     Run {
@@ -231,7 +237,7 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
         Command::Lock => lock(&cli.dir),
         Command::Apply { dry_run } => apply(&cli.dir, dry_run),
         Command::Diff => diff(&cli.dir),
-        Command::Verify { data } => verify(&cli.dir, data),
+        Command::Verify { data, levels } => verify(&cli.dir, data, levels),
         Command::Run {
             application,
             detach,
@@ -329,14 +335,27 @@ fn lock(dir: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-fn verify(dir: &Path, data: bool) -> Result<(), CliError> {
-    verify_with(dir, data, &velink_env::signature::cosign_binary())
+fn verify(dir: &Path, data: bool, levels: bool) -> Result<(), CliError> {
+    verify_inner(dir, data, levels, &velink_env::signature::cosign_binary())
 }
 
+#[cfg(test)]
 fn verify_with(dir: &Path, data: bool, cosign: &str) -> Result<(), CliError> {
+    verify_inner(dir, data, false, cosign)
+}
+
+fn verify_inner(dir: &Path, data: bool, show_levels: bool, cosign: &str) -> Result<(), CliError> {
     let environment = Environment::load(dir)?;
     let lock = environment.read_lock()?;
     let differences = environment.verify(&lock, data)?;
+    let levels = if show_levels {
+        Some(environment.reproducibility(&lock, data)?)
+    } else {
+        None
+    };
+    if let Some(levels) = &levels {
+        print_reproducibility(levels);
+    }
     if !differences.is_empty() {
         render_differences(&differences);
         return Err(CliError::VerificationFailed(differences.len()));
@@ -351,26 +370,55 @@ fn verify_with(dir: &Path, data: bool, cosign: &str) -> Result<(), CliError> {
     // signatures means nothing to check; a missing Cosign binary fails
     // instead of silently passing.
     let requirements = environment.signature_requirements()?;
-    if requirements.is_empty() {
-        return Ok(());
-    }
-    let outcomes = environment.verify_signatures(cosign)?;
-    let mut failures = 0;
-    for outcome in &outcomes {
-        if outcome.verified {
-            println!("signature ok: {}", outcome.application);
-        } else {
-            println!(
-                "signature FAILED: {}: {}",
-                outcome.application, outcome.detail
-            );
-            failures += 1;
+    if !requirements.is_empty() {
+        let outcomes = environment.verify_signatures(cosign)?;
+        let mut failures = 0;
+        for outcome in &outcomes {
+            if outcome.verified {
+                println!("signature ok: {}", outcome.application);
+            } else {
+                println!(
+                    "signature FAILED: {}: {}",
+                    outcome.application, outcome.detail
+                );
+                failures += 1;
+            }
+        }
+        if failures > 0 {
+            return Err(CliError::VerificationFailed(failures));
         }
     }
-    if failures > 0 {
-        return Err(CliError::VerificationFailed(failures));
+
+    if let Some(levels) = &levels {
+        let failures = levels
+            .iter()
+            .filter(|level| level.state == LevelState::Fail)
+            .count();
+        if failures > 0 {
+            return Err(CliError::VerificationFailed(failures));
+        }
     }
     Ok(())
+}
+
+fn print_reproducibility(levels: &[ReproducibilityLevel]) {
+    println!("reproducibility:");
+    for level in levels {
+        println!(
+            "  Level {} {:<28} {}",
+            level.level,
+            level.name,
+            level.state.as_str()
+        );
+        for detail in &level.details {
+            println!("    - {detail}");
+        }
+    }
+    let achieved = levels
+        .iter()
+        .take_while(|level| level.state == LevelState::Pass)
+        .count();
+    println!("achieved locally: Level {achieved}");
 }
 
 fn diff(dir: &Path) -> Result<(), CliError> {
@@ -1413,12 +1461,26 @@ mod tests {
     fn cli_parses_core_commands() {
         let cli = Cli::try_parse_from(["velink", "--dir", "/tmp/x", "verify", "--data"]).unwrap();
         assert_eq!(cli.dir, PathBuf::from("/tmp/x"));
-        assert!(matches!(cli.command, Command::Verify { data: true }));
+        assert!(matches!(
+            cli.command,
+            Command::Verify {
+                data: true,
+                levels: false,
+            }
+        ));
         let cli = Cli::try_parse_from(["velink", "snapshot", "list"]).unwrap();
         assert!(matches!(
             cli.command,
             Command::Snapshot {
                 command: SnapshotCommand::List
+            }
+        ));
+        let cli = Cli::try_parse_from(["velink", "verify", "--levels"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Verify {
+                data: false,
+                levels: true,
             }
         ));
     }
@@ -1787,7 +1849,7 @@ mod tests {
         )
         .unwrap();
         lock(directory.path()).unwrap();
-        verify(directory.path(), false).unwrap();
+        verify(directory.path(), false, false).unwrap();
         diff(directory.path()).unwrap();
     }
 
@@ -1910,6 +1972,40 @@ mod tests {
         let runtime =
             ContainerRuntime::new(velink_runtime::ContainerConfig::new(stub.to_string_lossy()));
         (directory, runtime, log)
+    }
+
+    #[test]
+    fn verify_levels_reports_the_full_stack() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("levels".to_owned())).unwrap();
+        pin_editor(workspace.path());
+        lock(workspace.path()).unwrap();
+        // The template editor is read-only, network-restricted and denies
+        // host filesystem access, so Level 2 is already satisfied.
+        verify(workspace.path(), false, true).unwrap();
+    }
+
+    #[test]
+    fn verify_levels_fails_on_a_writable_root_filesystem() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("levels".to_owned())).unwrap();
+        pin_editor(workspace.path());
+        let editor = workspace.path().join("applications/editor.yaml");
+        let text = std::fs::read_to_string(&editor).unwrap();
+        std::fs::write(
+            &editor,
+            text.replace(
+                "readOnlyRootFilesystem: true",
+                "readOnlyRootFilesystem: false",
+            ),
+        )
+        .unwrap();
+        lock(workspace.path()).unwrap();
+        let error = verify(workspace.path(), false, true).unwrap_err();
+        assert!(
+            matches!(error, CliError::VerificationFailed(_)),
+            "{error:?}"
+        );
     }
 
     #[test]
@@ -2062,7 +2158,7 @@ mod tests {
             &mut runtime,
         )
         .unwrap();
-        verify(workspace.path(), false).unwrap();
+        verify(workspace.path(), false, false).unwrap();
     }
 
     #[test]
