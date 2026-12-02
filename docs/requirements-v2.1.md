@@ -1,7 +1,11 @@
 # Velink 要件定義 v2.1
 
+> **アーカイブ**: この版は [Velink 要件定義 v3](requirements-v3.md) に置き換えられました。
+> 履歴と v3 への移行対応のために保持しています。新規の設計・実装では v3 を参照してください。
+
 > 状態: 暫定版。優先度、性能目標、開発フェーズは実機検証前の暫定値。
 > 関連: [Velink 全体アーキテクチャ設計 v2.0 追記](architecture/velink-architecture-v2-addendum.md)
+> 現状照合: [Velink 全体構想（v3）現状照合レポート](architecture/velink-v3-gap-analysis.md)
 
 ## 1. プロジェクト概要
 

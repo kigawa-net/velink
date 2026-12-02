@@ -1,11 +1,12 @@
 # velink
 
-Web ページ、既存ブラウザ、ネイティブアプリケーション、開発環境を単一の UI に統合する
-プラットフォームです。要件は [docs/requirements-v2.1.md](docs/requirements-v2.1.md) を参照してください。
+Web ページ、既存ブラウザ、ネイティブアプリケーション、開発環境を単一の UI に統合し、
+宣言的な定義から再現可能なコンピューティング環境を構築するプラットフォームです。
+要件は [docs/requirements-v3.md](docs/requirements-v3.md) を参照してください（v2.1 は v3 に置き換えられました）。
 
 現在実装されているのは次の 2 つです。
 
-- **Velink Shell** — Phase 1 のブラウザシェル（タブ、Workspace、Split View、Command Palette）
+- **Velink Shell** — 統合ブラウザシェル（タブ、Workspace、Split View、Command Palette、仮想 Wayland）
 - **Remote Desktop** — Kubernetes 上の VNC サーバーへのリモートアクセス
 
 ## Velink Shell
@@ -25,8 +26,6 @@ cargo run -p velink-shell
 | 閉じたタブを復元 | `Ctrl+Shift+T` |
 | 次 / 前のタブ | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
 | タブを左右へ移動 | `Ctrl+Shift+Left` / `Ctrl+Shift+Right` |
-
-タブはドラッグ＆ドロップでも並べ替えできます。
 | タブを指定 | `Ctrl+1`〜`Ctrl+9` |
 | 右 / 下に分割 | `Ctrl+D` / `Ctrl+Shift+D` |
 | 新しい Workspace | `Ctrl+Shift+N` |
@@ -35,6 +34,8 @@ cargo run -p velink-shell
 | 設定 | `Ctrl+,` |
 | フルスクリーン | `F11` |
 | 終了 | `Ctrl+Q` |
+
+タブはドラッグ＆ドロップでも並べ替えできます。
 
 タブバーは画面上端にポインタを移動するか、`Ctrl` を押している間だけ表示されます。
 ネイティブセキュリティオーバーレイは右下に常時表示されます。

@@ -1,0 +1,442 @@
+# Velink 全体構想（v3）現状照合レポート
+
+> 対象リビジョン: `main` / `2df9d7b`（2026-11-30）
+> 照合対象: 提示された「Velink — 次世代コンピューティング環境」全体構想（全21章）
+> 既存文書: [要件定義 v2.1](../requirements-v2.1.md) / [アーキテクチャ v2.0 追記](velink-architecture-v2-addendum.md)
+> **決定（2026-12-02）: v3 を v2.1 の後継として採用。** 要件は [要件定義 v3](../requirements-v3.md) に定義した。
+> 方法: 全 crate のソース、docs、CI 設定、テスト実行結果を確認。GUI の実機操作と性能測定は未実施。
+
+## 0. 結論
+
+- **UI 統合レイヤは既に v3 構想の入口に到達している。** タブ、Workspace、Split View、Command Palette、仮想 Wayland Compositor、ウィンドウ単位の描画・入力転送、ポップアップ、クリップボードは動作する実装がある。
+- **v3 の中心である「OCI コンテナ化」「宣言的環境管理」「再現性」はほぼ未着手。** 現在の GUI アプリ実行はホスト上での直接起動であり、v3 が求める隔離・再現性・ノード移植性を満たさない。
+- **したがって v3 は既存実装の延長ではなく、Runtime 層の追加が本丸。** Shell / Compositor / IPC は再利用でき、捨てる必要はない。
+- 既存の v2.1 文書と v3 構想は、優先順位と実行基盤の点で**明確に衝突していた**（第5節）。
+  **2026-12-02 に v3 を v2.1 の後継として採用**し、[要件定義 v3](../requirements-v3.md) に統合した。
+
+現状を一言で表すと、**「Velink Shell はできている。Velink Runtime はまだ無い」**。
+
+## 1. 現在の実装地図
+
+| コンポーネント | パス | 行数目安 | 役割 | 状態 |
+| --- | --- | ---: | --- | --- |
+| Shell | `apps/shell` | 5,250 | egui 製の統合 UI。タブ、Workspace、Split、Palette、履歴、ブックマーク、設定、監査 | ✅ 動作 |
+| Core モデル | `crates/velink-core` | 970 | ID 体系、Tab/Workspace/Layout、ブラウザ起動 | ✅ 動作 |
+| IPC | `crates/velink-ipc` | 670 | JSON ヘッダ + バイナリペイロードの Unix Socket プロトコル | ✅ 動作 |
+| 仮想 Wayland Compositor | `crates/wayland-compositor` | 2,150 | Smithay ヘッドレス合成、xdg-shell、Seat、SHM フレーム、クリップボード | ✅ 動作 |
+| Remote Desktop クライアント | `apps/desktop` | 1,740 | VNC over WebSocket クライアント、OIDC、Windows インストーラー | ✅ 動作 |
+| Remote Desktop サーバー | `crates/velink-remote` | 560 | Kubernetes Pod 内の Xvfb + XFCE + TigerVNC → WebSocket | ✅ 動作 |
+| コンテナ Runtime | — | 0 | Podman / containerd / OCI | ⬜ 無し |
+| 宣言的環境管理 | — | 0 | Manifest / Lockfile / reconcile / verify | ⬜ 無し |
+| CLI | — | 0 | `velink init/lock/apply/...` | ⬜ 無し |
+
+テストはこの環境で **92 件が通過**（core 11、ipc 12、shell 46、desktop 19、remote 4）。
+`wayland-compositor` はホストに `libxkbcommon-dev` が無いためリンクできず未実行（CI は導入済み）。
+`cargo test --workspace` をローカルで回すには `libxkbcommon-dev` が必要。
+
+## 2. 構想章ごとの照合
+
+凡例: ✅ 実装済み / 🟡 部分実装 / 📄 設計のみ / ⬜ 未着手
+
+### 2.1 関連プロジェクト（第4章）
+
+| プロジェクト | 現状 |
+| --- | --- |
+| Velink | 🟡 Shell と Compositor は実装済み。Runtime 統合は無し |
+| exkes | ⬜ API 連携なし。Kubernetes への VNC Pod 配置のみ |
+| keruta / Klestra / Fortis / Qorynth / kivra / Nexyra | ⬜ 参照なし |
+
+v3 の「各プロジェクトは独立、Velink で統合」という方針自体は妥当。ただし現状の Velink は
+**他プロジェクトへの依存がゼロ**で、統合インターフェースも未定義。
+
+### 2.2 デスクトップアプリのコンテナ化（第5章）
+
+| 種類 | 構想 | 現状 |
+| --- | --- | --- |
+| Web アプリ | Browser Runtime | ✅ 外部ブラウザをタブ表示 |
+| Linux GUI アプリ | OCI コンテナ | 🟡 ホスト直接起動のみ。コンテナではない |
+| Linux CLI アプリ | OCI コンテナ | ⬜ Terminal タブ自体が無い |
+| GPU アプリ | GPU 対応コンテナ | ⬜ |
+| Windows アプリ | Wine / VM | ⬜ |
+| バックグラウンドサービス | OCI コンテナ | ⬜ |
+| AI エージェント | 隔離実行環境 | ⬜ |
+| 外部ブラウザ | 独立 Browser Runtime | ✅ |
+
+現在の起動経路は `velink_core::launch_local_browser_with()` がホストの Firefox/Chromium を
+`WAYLAND_DISPLAY` 付きで起動するだけ。コンテナ構成図にある
+`OS Userspace` / `System Libraries` / `Runtime Agent` / `Mounted Workspace` は存在しない。
+Snap 版ブラウザは仮想ソケットに到達できないため明示的に拒否している（`is_snap_wrapper`）。
+
+### 2.3 ユーザーインターフェース（第6章）
+
+| 項目 | 状態 | 根拠・差分 |
+| --- | --- | --- |
+| Web Tab | ✅ | 内部スタートページ + 外部ブラウザタブ |
+| Native Application Tab | 🟡 | ブラウザのみ。汎用 GUI アプリの起動 API が無い |
+| Terminal Tab | ⬜ | 未実装 |
+| Browser Runtime Tab | ✅ | 外部ブラウザタブとして実装 |
+| Workspace Tab | 🟡 | Palette とキーボード操作のみ。管理画面は無い |
+| AI Tab | ⬜ | 未実装 |
+| Hybrid UI | 🟡 | egui ウィンドウ + ネイティブオーバーレイ |
+| GPU Compositor | 🟡 | 最終合成は glow(OpenGL)。コンテンツは CPU の SHM コピー |
+| ウィンドウ単位の描画 | 🟡 | ウィンドウ全体のテクスチャ。Damage 追跡は無い |
+| 複数ウィンドウ・タブ | ✅ | タブ、Split View（入れ子可）、ポップアップ |
+| ポップアップ・ダイアログ | 🟡 | xdg_popup は親子・オフセット・グラブ対応。Modal 種別は無い |
+| キーボード・マウス | ✅ | evdev キーコード、修飾キー、ポインタ、ホイール |
+| タッチ | ⬜ | 未対応 |
+| IME | ⬜ | 未対応。日本語入力は現状できない |
+| アクセシビリティ | ⬜ | 未対応 |
+| 最小限の操作 UI | ✅ | Content First / Chrome on Demand |
+
+UI の骨格は v3 構想とほぼ一致している。不足は **Terminal / AI / IME / 汎用ネイティブアプリ起動**。
+
+### 2.4 コンテナの再現性（第7章）
+
+| 項目 | 状態 |
+| --- | --- |
+| OCI イメージの Digest 固定 | ⬜ |
+| ベースイメージ・依存関係の固定 | ⬜ |
+| 読み取り専用ルートファイルシステム | ⬜ |
+| 宣言的なアプリケーション定義 | ⬜ |
+| Environment Lockfile | ⬜ |
+| 設定・データ・実行環境の分離 | ⬜ |
+| Content Addressable Storage | ⬜ |
+| イメージ署名・整合性検証 | ⬜ |
+| スナップショット・復元 | ⬜ |
+| 構成ドリフトの検出と修復 | ⬜ |
+
+再現性 Level 1〜4 はいずれも未達。現状で「再現」に近いのは
+`~/.config/velink/session.json` に UI 状態（Workspace、タブ、レイアウト）を保存する部分だけで、
+アプリケーション・設定・データの再現ではない。
+
+### 2.5 Computing Environment as Code（第8章）
+
+`workspace.yaml`、`velink.lock`、`applications/*.yaml`、`policies/`、`layouts/` に相当するものは無い。
+`session.json` は UI スナップショットであり、Manifest でも Lockfile でもない。
+**この章は丸ごと新規実装が必要。**
+
+### 2.6 Reconciliation Engine（第9章）
+
+📄 設計のみ（v2 追記の状態モデルに記述はあるが、コードは無い）。
+現状の「再構築」は、タブを閉じて再度ブラウザを起動する手動操作のみ。
+
+### 2.7 セッション管理（第10章）
+
+| 操作 | 状態 | 補足 |
+| --- | --- | --- |
+| Create | ✅ | ブラウザ起動 + ウィンドウ登録 |
+| Attach | 🟡 | VNC は再接続可。ローカルアプリの Attach は無い |
+| Detach | 🟡 | タブを閉じるとウィンドウは終了。VNC はサーバー側で継続 |
+| Suspend / Resume | ⬜ | 未対応 |
+| Stop | ✅ | ウィンドウクローズでプロセス終了 |
+| Recreate | ⬜ | 定義が無いため不可能 |
+| Snapshot / Restore | ⬜ | 未対応 |
+| Migrate | ⬜ | 未対応 |
+| Checkpoint | ⬜ | 未対応 |
+
+v2 追記が定義する `runtime_generation` / `session_epoch` / `connection_epoch` /
+`display_epoch` / `focus_epoch` のうち、実装されているのは**フレームの generation のみ**。
+入力イベントに世代は付いておらず、再接続時の古い入力破棄は保証されない。
+
+### 2.8 実行モード（第11章）
+
+| モード | 状態 |
+| --- | --- |
+| Local | ✅ ホスト直接実行 |
+| Remote | 🟡 VNC デスクトップのみ。アプリ単位の Remote ではない |
+| Hybrid | ⬜ ローカルとリモートは別バイナリ・別 UI |
+| Distributed | ⬜ 配置判断・スケジューリング無し |
+
+### 2.9 OS 機能の抽象化（第12章）
+
+| 機能 | 状態 | 補足 |
+| --- | --- | --- |
+| GUI 描画 | ✅ | 仮想 Wayland + SHM フレーム |
+| 入力 | 🟡 | キーボード・ポインタのみ。IME・タッチ無し |
+| ファイル | ⬜ | 仮想 FS・ホストファイル転送無し |
+| 音声 | ⬜ | PipeWire 連携無し |
+| マイク / カメラ | ⬜ | 未対応 |
+| クリップボード | ✅ | data_device 経由、ホストと同期 |
+| 通知 | ⬜ | 未対応 |
+| USB | ⬜ | 未対応 |
+| 認証 | 🟡 | Remote の OIDC のみ。ローカルは無認証 |
+| アプリ間通信 | ⬜ | 未対応 |
+| GPU | ⬜ | DMA-BUF / Vulkan 共有無し |
+
+### 2.10 セキュリティ（第13章）
+
+| 領域 | 状態 | 補足 |
+| --- | --- | --- |
+| コンテナ隔離 | ⬜ | ブラウザはホストと同一ユーザーで動作 |
+| MicroVM | ⬜ | 無し |
+| ホスト FS 制限 | ⬜ | ブラウザは通常のホームディレクトリにアクセス可能 |
+| ネットワークポリシー | ⬜ | アプリ単位の制御無し |
+| デバイス許可 | ⬜ | 無し |
+| 認証 | 🟡 | `wss://` の Remote のみ OIDC。ローカルは無し |
+| 認可 | 🟡 | Remote の `X-Forwarded-User` 許可リストのみ |
+| Secret Store | ⬜ | トークンをファイル保存。OpenBao 等は無し |
+| イメージ署名 | ⬜ | コンテナ自体が無い |
+| 通信暗号化 | 🟡 | Remote は前段 TLS。ローカルは Unix Socket (0600) |
+| 監査 | 🟡 | Shell の操作・URL を JSONL 記録。Runtime 側の監査は無し |
+| ホスト Wayland Socket 非公開 | ✅ | 専用の仮想 Compositor を経由 |
+
+**最重要のセキュリティ差分**: v3 は「ホストファイルシステム deny」を前提にしているが、
+現在のブラウザはホストユーザー権限そのままで動く。ここはコンテナ化なしには解決しない。
+
+### 2.11 環境のバージョン管理（第14章）
+
+⬜ 未着手。Git はリポジトリ管理に使っているだけで、環境定義のバージョン管理ではない。
+
+### 2.12 CLI（第15章）
+
+⬜ 全コマンド未実装。実行は `cargo run -p velink-shell` と
+`cargo run -p velink-desktop -- remote ...` のみ。
+
+### 2.13 採用技術候補（第16章）
+
+| 技術 | 状態 |
+| --- | --- |
+| OCI / containerd / runc / crun | ⬜ |
+| Wayland / Smithay | ✅ 仮想 Compositor として採用済み |
+| XWayland | ⬜ 仮想側では未提供 |
+| Vulkan / OpenGL | 🟡 Shell の最終合成のみ |
+| DMA-BUF | ⬜ |
+| PipeWire | ⬜ |
+| WebRTC / QUIC | ⬜（Remote は WebSocket + 生 RFB） |
+| Nix / BuildKit | ⬜ |
+| CRIU | ⬜ |
+| Git | 🟡 環境定義の版管理には未使用 |
+| Kubernetes | 🟡 VNC Pod の配置のみ |
+| Cosign / OpenBao | ⬜ |
+
+### 2.14 既存システムとの差別化（第17章）
+
+現時点で Velink が実際に他と差別化できているのは **「Web と外部ブラウザを統合タブ UI で扱う」** 点のみ。
+アプリ単位隔離、宣言的環境管理、環境全体の再現、ローカル・リモート統合、
+分散リソース活用、AI 統合は未達。
+
+### 2.15 開発ロードマップ（第18章）への当てはめ
+
+| v3 Phase | 完了 | 部分 | 未着手 | 実質進捗 |
+| --- | ---: | ---: | ---: | --- |
+| 1 基礎実装（5項目） | 3 | 0 | 2 | Native Tab / 描画 / 入力 / 起動停止は可。**GUI コンテナが無い** |
+| 2 再現性（6項目） | 0 | 0 | 6 | 0% |
+| 3 リモート実行（5項目） | 0 | 2 | 3 | VNC 映像と再接続の原型のみ |
+| 4 実用化（6項目） | 0 | 3 | 3 | クリップボード、認証、永続化の一部 |
+| 5 次世代機能（6項目） | 0 | 0 | 6 | 0% |
+
+Phase 1 の「Native Application Tab」はブラウザに限定されているため、汎用アプリとしては未完了と数えた。
+v3 のチェックリスト表記（0/28）は実態より悲観的で、少なくとも UI と入力の項目は完了している。
+
+### 2.16 卒業までの優先度（第19章）
+
+| 優先度 | 項目 | 状態 |
+| --- | --- | --- |
+| P0 | Web・デスクトップアプリの統合 | 🟡 ブラウザのみ |
+| P0 | GUI アプリのコンテナ化 | ⬜ |
+| P0 | 宣言的な環境定義 | ⬜ |
+| P0 | コンテナの再現性 | ⬜ |
+| P0 | リモート実行 | 🟡 VNC のみ |
+| P0 | セッション継承 | 🟡 Remote のみ |
+| P0 | 別ノードでの環境再構築 | ⬜ |
+| P1 | GPU | ⬜ |
+| P1 | 環境バージョン管理 | ⬜ |
+| P1 | スナップショット・復元 | ⬜ |
+| P2 | AI 統合 | ⬜ |
+| P2 | 完全分散インフラ | ⬜ |
+| P3 | ライブマイグレーション | ⬜ |
+| P3 | Windows アプリ | ⬜ |
+
+**P0 は 7 項目中 0 項目が完了**（部分実装 3）。ここが卒業までの本線。
+
+### 2.17 最終成果発表 DEMO（第20章）
+
+| DEMO | 状態 | 現状で言えること |
+| --- | --- | --- |
+| 01 環境構築 | ⬜ | ノードに何も入れず環境定義から構築する経路が無い |
+| 02 統合操作 | 🟡 | Web + 外部ブラウザ + GUI ウィンドウは統合済み。IDE/Terminal/AI は無い |
+| 03 端末切り替え | 🟡 | VNC Pod に別端末から再接続は可能。ローカルアプリの継承は不可 |
+| 04 実行環境の破棄 | 🟡 | タブを閉じればプロセスは終了。Runtime 単位の破棄 UI は無い |
+| 05 完全再構築 | ⬜ | 定義が無い |
+| 06 再現性の証明 | ⬜ | Digest 検証の対象が無い |
+
+DEMO 03 と 04 は、既存の VNC 経路を使って「見せられる」状態に近い。
+DEMO 01 / 05 / 06 は宣言モデルとコンテナ Runtime が揃うまで不可能。
+
+## 3. 主要ギャップ（影響の大きい順）
+
+1. **Runtime 抽象が無い**
+   起動・停止・再接続・スナップショットが `launch_local_browser_with()` に直結している。
+   ここに Podman / exkes を差し込む継ぎ目が無い。v3 のほぼ全項目がこの一点に依存する。
+
+2. **宣言モデルが無い**
+   Application / Workspace / Lockfile が無いため、`apply` / `diff` / `verify` / `rollback` の
+   対象が存在しない。UI 状態の `session.json` を Manifest と混同しないこと。
+
+3. **コンテナ隔離が無い**
+   セキュリティ章の前提（ホスト FS deny、ネットワークポリシー、読み取り専用 rootfs）が
+   すべて絵に描いた餅になっている。Snap ブラウザを拒否する必要も、コンテナ化すれば減る。
+
+4. **再現性の検証手段が無い**
+   イメージ Digest、設定 Digest、データ整合性を出す仕組みが無い。DEMO 06 の前提。
+
+5. **セッション所有権が曖昧**
+   v2 追記の状態モデルは文書だけで、Runtime / GUI Session / Connection / Window /
+   Stream の状態機械がコードに無い。特に `focus_epoch` が無く、再接続時の古い入力破棄を
+   保証できない。
+
+6. **GPU / 映像転送が初期実装のまま**
+   コンテンツは SHM → CPU コピー → egui テクスチャ。DMA-BUF も H.264 も無い。
+   Remote は非圧縮 RFB で、帯域効率は悪い。
+
+7. **CLI と配布物が無い**
+   `velink` バイナリが無く、環境定義を配る・検証する・別ノードで再現する導線が無い。
+
+## 4. 今すぐ再利用できる資産
+
+- `crates/velink-ipc` の「ヘッダ + バイナリペイロード」設計は、VDSP の Control / Video の
+  原型としてそのまま使える。名前とメッセージ種別を拡張すればよい。
+- `WindowRegistry` の `ManagedWindowId` / `parent` / `popup` / `generation` は、
+  v2 追記の `ManagedWindowId + generation → SurfaceId + display_epoch` に対応済み。
+- `velink-core` の `LaunchRequestId → RuntimeInstanceId → GuiSessionId → ManagedWindowId → SurfaceId`
+  の ID 連鎖は既に型として存在する。Runtime を差し替えても UI 側の対応付けは維持できる。
+- `session.rs` のスキーマは、将来の `workspace.yaml` / `lockfile` の前身として移行できる。
+- Remote の OIDC クライアントと Kubernetes 配置は、exkes 統合時の認証・配備の参考になる。
+
+## 5. v2.1 と v3 の衝突点と決定
+
+| 論点 | v2.1 | v3 | v3 での決定 |
+| --- | --- | --- | --- |
+| 最初に作るもの | Browser Shell → 外部ブラウザ MVP | GUI アプリのコンテナ化 + 宣言的再構築 | **v3 を採用。Phase 0 として既存 MVP を維持し、Runtime 抽象を先に切る** |
+| コンテナ実行 | Rootless Podman | containerd / runc も候補 | **Rootless Podman を第一実装**。containerd は exkes 側の Adapter |
+| 表示転送 | VDSP / H.264 / QUIC | Wayland + WebRTC/QUIC | **VDSP の論理契約を維持**し、Transport を差し替え可能にする |
+| 独自 Web Engine | Phase 5 / P2 で開発 | 明示的な要求なし（Browser Runtime で代替） | **P2 のまま据え置き**。v3 の P0 に含めない |
+| Lapis | 開発ワークスペースの中核 | 言及なし（代わりに kivra） | **P2 の任意統合に降格**。Terminal / Editor はコンテナアプリでも可 |
+| AI | AI Agent 連携（Lapis 経由） | kivra / AI Tab | **AI は P2**。Runtime 抽象の上に載せる |
+| Native Tab | ブラウザ + 将来の GUI | 汎用 GUI アプリ | **起動 API をブラウザ限定から汎用化**する |
+
+v2.1 の要件 ID は v3 に引き継ぎ、移行表を
+[要件定義 v3 の第11節](../requirements-v3.md#111-要件-id-の対応) に置いた。
+v2.1 は履歴として保持し、新規の設計・実装では v3 を参照する。
+
+## 6. 推奨ロードマップ（既存実装を壊さない順序）
+
+### M0. 文書と境界の整理（行為なし・挙動変更なし）
+
+- 要件定義 v3 の採用は完了（2026-12-02）。実装側の境界を次に切る。
+- `velink-runtime` crate を追加し、`RuntimeProvider` trait を定義した（`4625424`）。
+- 現在のホスト起動を `LocalNativeRuntime` として実装し、**挙動を変えずに**包んだ。
+- 用語の所有者表（Tab / Workspace / Runtime / Session / Window / Stream）は
+  [要件定義 v3 の第3.5節](../requirements-v3.md#35-状態の所有者) を正とする。
+
+出口条件: `cargo test --workspace` が通り、既存の DEMO 02/03/04 相当が退行しない。
+
+### M1. 宣言モデルと CLI（完了: `657d9b2`）
+
+- `Application` / `Workspace` Manifest と `velink.lock` のスキーマを実装した（`crates/velink-env`）。
+- `velink init / lock / apply / diff / verify / run` の最小実装に加え、
+  `snapshot / rollback / export / import` も実装した（`apps/cli`、`docs/cli.md`）。
+- `apply` は `LocalNativeRuntime`（browser）と `ContainerRuntime`（OCI）に落とす。
+- `verify` は Manifest / Lockfile / 設定の Digest 一致を検証する。
+  イメージ未固定は差分として検出する（`verify` は終了コード 1、`diff` は 0）。
+- `attach` / `deploy` は未対応を明示して終了コード 2 で失敗する。
+- 空ディレクトリは未作成と同等に扱い、`apply` が `lock` を無効化しないようにした。
+
+出口条件の達成: `velink init` で作った定義から `lock` → `verify` → `apply` が通り、
+`export` → 別ディレクトリ `import` → `verify` が relock なしで通ることを確認した。
+改ざん検出（終了コード 1 と Digest 差分表示）も確認した。
+
+### M2. Rootless Podman による GUI コンテナ
+
+- 読み取り専用 rootfs、`/workspace` / `/config` / `/cache` の分離。
+- 仮想 Wayland Socket をコンテナへ渡し、ウィンドウを既存 Compositor に登録。
+- `velink apply` でコンテナを作り直せるようにする（DEMO 01 / 05 の原型）。
+- Snap 回避やブラウザ検出はコンテナ内に移す。
+
+出口条件: ホストにアプリを入れずに、定義から GUI アプリが 1 つ起動し、
+削除 → 再作成で同じ画面状態に戻る。
+
+### M3. 再現性とスナップショット
+
+- イメージ Digest 固定、設定 Digest、データ層の分離。
+- `velink verify` で 3 つの Digest を照合。
+- データ層のスナップショット / 復元。
+- 構成ドリフト検出（定義と実環境の差分）。
+
+出口条件: DEMO 06 が「Digest を並べて一致を言う」段階まで到達。
+
+### M4. Remote / exkes 統合
+
+- VNC 経路を VDSP（Control / Video / Input / Feedback）に置き換える。
+- exkes の Environment 作成 API に接続し、`velink deploy --node` を実装。
+- Session 参照を保存し、切断 → 再接続 → Window/Stream 再同期を実装。
+- `connection_epoch` / `focus_epoch` を導入し、古い入力を破棄。
+
+出口条件: DEMO 03 を「別端末から同じセッションへ戻る」として実演できる。
+
+### M5. 実用化・強化
+
+- IME（日本語入力）、ファイル転送、音声、通知。
+- GPU（DMA-BUF）と映像圧縮。
+- イメージ署名、Secret Store、監査の Runtime 側への拡張。
+- 環境バージョン管理（`velink rollback`）。
+
+## 7. 決定事項と残る論点
+
+### 決定済み（2026-12-02）
+
+1. **v3 は v2.1 の後継。** [要件定義 v3](../requirements-v3.md) を正式版とし、v2.1 はアーカイブする。
+2. **コンテナ実行基盤は Rootless Podman を第一実装。** containerd は exkes 側の Adapter とする。
+3. **独自 Web Engine は P2 のまま据え置き。** v3.0 の P0 に含めない。
+4. **Lapis は P2 の任意統合。** Terminal / Editor はコンテナアプリでも代替できる。
+
+### 残る論点
+
+1. **Shell の UI 基盤を egui のまま続けるか。**
+   v3 の「GPU Compositor / Hybrid UI」を本気でやるなら、最終的には独自ウィンドウ統合が要る。
+   ただし M2 までは egui で十分。
+2. **初期対応アプリのセット。**
+   Terminal、エディタ、ブラウザのどれを最初のコンテナ対象にするか。
+   DEMO 02 を最短で成立させるなら Terminal + ブラウザ。
+3. **ローカル利用時の認証要否。**
+   現状のローカル Shell は無認証。Workspace 間の分離と合わせて範囲を決める。
+4. **Lapis / kivra / exkes の役割分担の詳細。**
+   所有者は v3 で定義したが、Protocol と連携時期は未確定。
+
+## 8. 文書・運用の気づき
+
+- `README.md` のショートカット表が途中の説明文で分断され、Markdown 表として壊れている。
+- `docs/requirements-v2.1.md` の MVP チェックリストは「0/10」のままだったが、
+  v3 で DEMO 01〜06 による評価に置き換えた。要件文書に進捗を書き込まない運用にする。
+- `docs/` に v2.0 本体が無く、追記だけが存在する。v3 採用に伴い、要件と設計の参照先を整理した。
+- ローカル環境に `libxkbcommon-dev` が無いとワークスペース全体のテストがリンクできない。
+  CI は導入済みなので、開発者向けの前提条件を README に書くべき。
+
+## 付録 A. 構想と実装ファイルの対応
+
+| 構想 | 実装 |
+| --- | --- |
+| 統合タブ UI | `apps/shell/src/app.rs`, `crates/velink-core/src/lib.rs` |
+| 仮想 Wayland | `crates/wayland-compositor/src/server.rs` |
+| ウィンドウ管理 | `crates/wayland-compositor/src/windows.rs`, `lib.rs` |
+| 制御 IPC | `crates/velink-ipc/src/lib.rs` |
+| セッション保存 | `apps/shell/src/session.rs` |
+| 監査ログ | `apps/shell/src/audit.rs` |
+| Remote 表示 | `apps/desktop/src/remote_client.rs`, `crates/velink-remote/src/` |
+| 認証 | `apps/desktop/src/auth.rs` |
+| 配置 | `deploy/kubernetes/`, `crates/velink-remote/Dockerfile` |
+
+## 付録 B. 状態の所有者（提案）
+
+| リソース | 所有者 |
+| --- | --- |
+| Tab / Workspace / Layout | Velink Shell |
+| Application / Workspace Manifest / Lockfile | Velink Core（新規） |
+| Runtime の作成・停止・配置 | Runtime Provider（Local / exkes） |
+| GUI Session | Runtime Agent |
+| Window / Surface | 仮想 Wayland Compositor |
+| 入力フォーカスと世代 | Velink Shell（Browser Core） |
+| 映像 Stream | VDSP Adapter |
+| ユーザーデータ | Storage Provider（新規） |
+
+v2.1 の「二重の正規状態を作らない」原則を、Runtime と Session にも適用する。

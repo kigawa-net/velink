@@ -2,7 +2,9 @@
 
 本書は、全体アーキテクチャ設計 v2.0 に対する追記案です。既存の第17章「開発ロードマップ」に続く章として追加します。MVPの詳細は第20章、以降は第21〜23章に相当します。
 
-要件定義は [Velink 要件定義 v2.1](../requirements-v2.1.md) を参照してください。
+要件定義は [Velink 要件定義 v3](../requirements-v3.md) を参照してください。
+本追記のうち External Browser MVP、Window Binding、Input / Focus の世代規則、
+Session 状態モデルは v3 でも有効です。v3 と矛盾する場合は v3 を優先します。
 
 ## 20. External Browser MVP の範囲と完了条件
 
