@@ -161,11 +161,15 @@ velink status --json
 ```sh
 velink stop editor
 velink stop --all
+velink stop --stray
 ```
 
 稼働中のコンテナを停止・削除します（SS-06 の CLI 対応）。
 `--all` はワークスペース内のコンテナ実行アプリをすべて対象にします。
-何も稼働していない場合は `no running containers` と表示して終了コード 0 で終わります。
+`--stray` はワークスペースに属さない野良コンテナ（`status` の stray と同じ定義）
+だけを対象にします。何も対象がなければ `no running containers`
+（`--stray` 時は `no stray containers`）と表示して終了コード 0 で終わります。
+アプリケーション名は `--all` / `--stray` を付けるとき省略できます。
 
 ```sh
 velink suspend editor
@@ -174,7 +178,7 @@ velink resume editor
 
 稼働中のコンテナを一時停止（cgroup freezer。CPU を消費せずメモリと
 ファイルシステム状態は保持）・再開します（SS-04 / SS-05 の CLI 対応）。
-`stop` と同じ対象指定（`<app>` / `--all`）が使えます。
+`stop` と同じ対象指定（`<app>` / `--all` / `--stray`）が使えます。
 
 ## まだ実装していないコマンド
 

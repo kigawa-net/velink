@@ -104,6 +104,17 @@ impl ContainerRuntime {
         self.children.len()
     }
 
+    /// Whether the configured container CLI exists. Checked before any
+    /// spawn so a missing Podman fails with guidance instead of I/O noise.
+    pub fn cli_available(&self) -> bool {
+        cli_available(&self.config)
+    }
+
+    /// The configured container binary name, for diagnostics.
+    pub fn binary_name(&self) -> &str {
+        &self.config.binary
+    }
+
     /// Container CLI arguments for a spec. Exposed for tests and diagnostics.
     pub fn arguments(&self, spec: &LaunchSpec, name: &str) -> Result<Vec<String>, RuntimeError> {
         let LaunchTarget::Oci { image, command } = &spec.target else {

@@ -58,24 +58,36 @@ pub enum Command {
     },
     /// Stop running containers for an application.
     Stop {
-        application: String,
+        /// Omitted when `--all` or `--stray` selects the targets.
+        application: Option<String>,
         /// Stop containers for every application in the workspace.
         #[arg(long)]
         all: bool,
+        /// Only stop running containers that no workspace application owns.
+        #[arg(long)]
+        stray: bool,
     },
     /// Freeze running containers for an application (cgroup freezer).
     Suspend {
-        application: String,
+        /// Omitted when `--all` or `--stray` selects the targets.
+        application: Option<String>,
         /// Suspend containers for every application in the workspace.
         #[arg(long)]
         all: bool,
+        /// Only suspend running containers that no workspace application owns.
+        #[arg(long)]
+        stray: bool,
     },
     /// Thaw containers frozen with suspend.
     Resume {
-        application: String,
+        /// Omitted when `--all` or `--stray` selects the targets.
+        application: Option<String>,
         /// Resume containers for every application in the workspace.
         #[arg(long)]
         all: bool,
+        /// Only resume running containers that no workspace application owns.
+        #[arg(long)]
+        stray: bool,
     },
     /// Create, restore or list environment snapshots.
     Snapshot {
@@ -191,9 +203,21 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
             application,
             detach,
         } => run(&cli.dir, &application, detach),
-        Command::Stop { application, all } => stop(&cli.dir, &application, all),
-        Command::Suspend { application, all } => suspend(&cli.dir, &application, all),
-        Command::Resume { application, all } => resume(&cli.dir, &application, all),
+        Command::Stop {
+            application,
+            all,
+            stray,
+        } => stop(&cli.dir, application.as_deref(), all, stray),
+        Command::Suspend {
+            application,
+            all,
+            stray,
+        } => suspend(&cli.dir, application.as_deref(), all, stray),
+        Command::Resume {
+            application,
+            all,
+            stray,
+        } => resume(&cli.dir, application.as_deref(), all, stray),
         Command::Snapshot { command } => snapshot(&cli.dir, command),
         Command::Rollback { to } => rollback(&cli.dir, to),
         Command::Export { file } => export(&cli.dir, &file),
@@ -454,56 +478,123 @@ fn with_wayland(spec: LaunchSpec) -> LaunchSpec {
         .with_mount(MountSpec::new(socket, target).read_only(false))
 }
 
-fn stop(dir: &Path, application: &str, all: bool) -> Result<(), CliError> {
+fn stop(dir: &Path, application: Option<&str>, all: bool, stray: bool) -> Result<(), CliError> {
+    let empty = if stray {
+        "no stray containers"
+    } else {
+        "no running containers"
+    };
     control(
         dir,
         application,
         all,
+        stray,
         "stopped",
-        "no running containers",
+        empty,
         |runtime, target| runtime.remove_by_application(target),
     )
 }
 
-fn suspend(dir: &Path, application: &str, all: bool) -> Result<(), CliError> {
+fn suspend(dir: &Path, application: Option<&str>, all: bool, stray: bool) -> Result<(), CliError> {
+    let empty = if stray {
+        "no stray containers"
+    } else {
+        "no running containers"
+    };
     control(
         dir,
         application,
         all,
+        stray,
         "suspended",
-        "no running containers",
+        empty,
         |runtime, target| runtime.suspend_by_application(target),
     )
 }
 
-fn resume(dir: &Path, application: &str, all: bool) -> Result<(), CliError> {
+fn resume(dir: &Path, application: Option<&str>, all: bool, stray: bool) -> Result<(), CliError> {
+    let empty = if stray {
+        "no stray containers"
+    } else {
+        "no suspended containers"
+    };
     control(
         dir,
         application,
         all,
+        stray,
         "resumed",
-        "no suspended containers",
+        empty,
         |runtime, target| runtime.resume_by_application(target),
     )
 }
 
 /// Run a container control operation (`stop`, `suspend`, `resume`) against
-/// one application or every container application in the workspace.
+/// one application, every container application, or stray containers.
+/// Which containers a control command applies to.
+struct TargetSel<'a> {
+    application: Option<&'a str>,
+    all: bool,
+    stray: bool,
+}
+
 fn control(
     dir: &Path,
-    application: &str,
+    application: Option<&str>,
     all: bool,
+    stray: bool,
     past: &str,
     empty: &str,
     act: impl Fn(&ContainerRuntime, &str) -> Result<Vec<String>, velink_runtime::RuntimeError>,
 ) -> Result<(), CliError> {
+    control_with(
+        dir,
+        TargetSel {
+            application,
+            all,
+            stray,
+        },
+        past,
+        empty,
+        &ContainerRuntime::from_env(),
+        act,
+    )
+}
+
+/// [`control`] with an injected runtime, so tests do not depend on the
+/// process environment or an installed container CLI.
+fn control_with(
+    dir: &Path,
+    selection: TargetSel<'_>,
+    past: &str,
+    empty: &str,
+    runtime: &ContainerRuntime,
+    act: impl Fn(&ContainerRuntime, &str) -> Result<Vec<String>, velink_runtime::RuntimeError>,
+) -> Result<(), CliError> {
+    let TargetSel {
+        application,
+        all,
+        stray,
+    } = selection;
     use velink_env::RuntimePlacement;
 
+    fn missing_cli(runtime: &ContainerRuntime) -> Result<(), CliError> {
+        Err(CliError::Message(format!(
+            "{} is not installed; set VELINK_CONTAINER_BIN or install Rootless Podman",
+            runtime.binary_name()
+        )))
+    }
+
     let environment = Environment::load(dir)?;
-    let mut targets: Vec<String> = if all {
+    // Resolve first so typos fail precisely, before any runtime is touched.
+    // The CLI gate comes after selection; listing strays and running
+    // actions are the only steps that need it.
+    let mut targets: Vec<String> = if stray {
+        let _ = application;
+        Vec::new()
+    } else if all {
         environment.application_names().map(str::to_owned).collect()
-    } else {
-        // Resolve first so unknown applications fail before touching runtimes.
+    } else if let Some(application) = application {
         let resolved = environment.resolve(application)?;
         if !matches!(resolved.runtime, RuntimePlacement::LocalContainer) {
             return Err(CliError::Message(format!(
@@ -511,25 +602,37 @@ fn control(
             )));
         }
         vec![application.to_owned()]
+    } else {
+        return Err(CliError::Message(
+            "specify an application, or select with --all or --stray".to_owned(),
+        ));
     };
-    targets.sort();
-    targets.dedup();
-
-    let config = velink_runtime::ContainerConfig::from_env();
-    if !velink_runtime::container::cli_available(&config) {
-        return Err(CliError::Message(format!(
-            "{} is not installed; set VELINK_CONTAINER_BIN or install Rootless Podman",
-            config.binary
-        )));
+    if !runtime.cli_available() {
+        return missing_cli(runtime);
     }
-    let runtime = ContainerRuntime::from_env();
+    if stray {
+        // Stray containers carry Velink labels but belong to no workspace
+        // application (orphans from a dead shell, renamed apps, ...).
+        // They are containers by construction, so no placement check applies.
+        let mut apps: Vec<String> = runtime
+            .list()?
+            .into_iter()
+            .map(|container| container.application)
+            .filter(|app| environment.application(app).is_none())
+            .collect();
+        apps.sort();
+        apps.dedup();
+        targets = apps;
+    }
     let mut affected = 0;
     for target in &targets {
-        let resolved = environment.resolve(target)?;
-        if !matches!(resolved.runtime, RuntimePlacement::LocalContainer) {
-            continue;
+        if !stray {
+            let resolved = environment.resolve(target)?;
+            if !matches!(resolved.runtime, RuntimePlacement::LocalContainer) {
+                continue;
+            }
         }
-        for name in act(&runtime, target)? {
+        for name in act(runtime, target)? {
             println!("{past} {name}");
             affected += 1;
         }
@@ -999,20 +1102,30 @@ mod tests {
             cli.command,
             Command::Stop {
                 application,
-                all: false
-            } if application == "editor"
+                all: false,
+                ..
+            } if application.as_deref() == Some("editor")
         ));
         let cli = Cli::try_parse_from(["velink", "stop", "--all", "ignored"]).unwrap();
         assert!(matches!(cli.command, Command::Stop { all: true, .. }));
+        let cli = Cli::try_parse_from(["velink", "stop", "--stray"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Stop {
+                application: None,
+                all: false,
+                stray: true,
+            }
+        ));
     }
 
     #[test]
     fn stop_rejects_non_container_applications() {
         let workspace = tempfile::tempdir().unwrap();
         init(workspace.path(), Some("st".to_owned())).unwrap();
-        let result = stop(workspace.path(), "browser", false);
+        let result = stop(workspace.path(), Some("browser"), false, false);
         assert!(matches!(result, Err(CliError::Message(_))));
-        let result = stop(workspace.path(), "missing", false);
+        let result = stop(workspace.path(), Some("missing"), false, false);
         assert!(matches!(result, Err(CliError::Env(_))));
     }
 
@@ -1020,16 +1133,111 @@ mod tests {
     fn stop_without_a_container_cli_is_actionable() {
         let workspace = tempfile::tempdir().unwrap();
         init(workspace.path(), Some("st".to_owned())).unwrap();
-        let key = "VELINK_CONTAINER_BIN";
-        let previous = std::env::var_os(key);
-        unsafe { std::env::set_var(key, "/nonexistent-podman") };
-        let result = stop(workspace.path(), "editor", false);
-        unsafe {
-            match previous {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
+        let runtime =
+            ContainerRuntime::new(velink_runtime::ContainerConfig::new("/nonexistent-podman"));
+        assert!(!runtime.cli_available());
+        let result = control_with(
+            workspace.path(),
+            TargetSel {
+                application: Some("editor"),
+                all: false,
+                stray: false,
+            },
+            "stopped",
+            "no running containers",
+            &runtime,
+            |runtime, target| runtime.remove_by_application(target),
+        );
+        // Must fail with guidance, not I/O noise, on any machine.
+        assert!(matches!(result, Err(CliError::Message(_))));
+    }
+
+    fn stub_ps_only(ps: &str) -> (tempfile::TempDir, ContainerRuntime, std::path::PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let stub = directory.path().join("podman-stub");
+        let log = directory.path().join("rm.log");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = ps ]; then printf '%s' '{ps}'; else printf '%s\\n' \"$@\" >> {};\nfi\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        std::fs::File::open(&stub).unwrap().sync_all().unwrap();
+        let runtime =
+            ContainerRuntime::new(velink_runtime::ContainerConfig::new(stub.to_string_lossy()));
+        (directory, runtime, log)
+    }
+
+    #[test]
+    fn stray_stop_only_touches_orphans() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("st".to_owned())).unwrap();
+        let (_directory, runtime, log) = stub_ps_only(
+            "abc123 velink-editor-9 velink.application=editor\n\
+             zzz999 velink-ghost-1 velink.application=ghost\n",
+        );
+        control_with(
+            workspace.path(),
+            TargetSel {
+                application: None,
+                all: false,
+                stray: true,
+            },
+            "stopped",
+            "no stray containers",
+            &runtime,
+            |runtime, target| runtime.remove_by_application(target),
+        )
+        .unwrap();
+        let recorded = std::fs::read_to_string(&log).unwrap();
+        assert!(recorded.contains("velink-ghost-1"), "{recorded}");
+        assert!(!recorded.contains("velink-editor-9"), "{recorded}");
+    }
+
+    #[test]
+    fn stray_with_nothing_running_reports_empty() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("st".to_owned())).unwrap();
+        let (_directory, runtime, _log) = stub_ps_only("");
+        control_with(
+            workspace.path(),
+            TargetSel {
+                application: None,
+                all: false,
+                stray: true,
+            },
+            "stopped",
+            "no stray containers",
+            &runtime,
+            |runtime, target| runtime.remove_by_application(target),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn stop_requires_a_target() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("st".to_owned())).unwrap();
+        let (_directory, runtime, _log) = stub_ps_only("");
+        let result = control_with(
+            workspace.path(),
+            TargetSel {
+                application: None,
+                all: false,
+                stray: false,
+            },
+            "stopped",
+            "no stray containers",
+            &runtime,
+            |runtime, target| runtime.remove_by_application(target),
+        );
         assert!(matches!(result, Err(CliError::Message(_))));
     }
 
@@ -1040,8 +1248,9 @@ mod tests {
             cli.command,
             Command::Suspend {
                 application,
-                all: false
-            } if application == "editor"
+                all: false,
+                ..
+            } if application.as_deref() == Some("editor")
         ));
         let cli = Cli::try_parse_from(["velink", "resume", "--all", "ignored"]).unwrap();
         assert!(matches!(cli.command, Command::Resume { all: true, .. }));
@@ -1051,9 +1260,9 @@ mod tests {
     fn suspend_rejects_non_container_applications() {
         let workspace = tempfile::tempdir().unwrap();
         init(workspace.path(), Some("st".to_owned())).unwrap();
-        let result = suspend(workspace.path(), "browser", false);
+        let result = suspend(workspace.path(), Some("browser"), false, false);
         assert!(matches!(result, Err(CliError::Message(_))));
-        let result = resume(workspace.path(), "missing", false);
+        let result = resume(workspace.path(), Some("missing"), false, false);
         assert!(matches!(result, Err(CliError::Env(_))));
     }
 
