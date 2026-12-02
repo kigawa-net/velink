@@ -234,6 +234,14 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> 
             Request::GetCursor => Response::Cursor {
                 name: shared.cursor(),
             },
+            Request::Shutdown => {
+                // Answer first while the client may still listen, then stop
+                // every owned application and exit. Fire-and-forget senders
+                // get connection closure instead of `Ok`; both mean done.
+                let _ = write_message(&mut stream, &Response::Ok, &[]);
+                shared.shutdown();
+                std::process::exit(0)
+            }
         };
         write_message(&mut stream, &response, &[])?;
     }

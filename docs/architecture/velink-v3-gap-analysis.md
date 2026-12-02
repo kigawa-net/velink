@@ -128,7 +128,7 @@ UI の骨格は v3 構想とほぼ一致している。不足は **Terminal / AI
 | Attach | 🟡 | VNC は再接続可。ローカルアプリの Attach は無い |
 | Detach | 🟡 | タブを閉じるとウィンドウは終了。VNC はサーバー側で継続 |
 | Suspend / Resume | ⬜ | 未対応 |
-| Stop | ✅ | ウィンドウクローズでプロセス終了 |
+| Stop | ✅ | ウィンドウクローズ・`velink stop`・compositor 終了時の一括停止 |
 | Recreate | ⬜ | 定義が無いため不可能 |
 | Snapshot / Restore | ⬜ | 未対応 |
 | Migrate | ⬜ | 未対応 |
@@ -141,6 +141,12 @@ compositor の再起動でウィンドウ番号は 1 から振り直されるた
 死んだセッションの window / surface / texture / focus / pending-launch ID を
 すべて破棄し、タブは再起動対象として closed に戻す。
 ID 単調増加と不明ウィンドウ入力破棄と合わせ、古い入力が別窓へ届かない。
+
+終了時は `Shutdown` IPC で所有する全アプリを停止してから compositor が
+終了する。shell の所有セッション破棄は fire-and-forget で要求を送り、
+応答を待たずに後始末へ進む（応答待ちで固まらない）。
+compositor 側の `Shared` Drop も最終手段として停止する。
+取り残されたコンテナは `velink status` の stray として検出できる。
 
 ### 2.8 実行モード（第11章）
 

@@ -184,6 +184,10 @@ pub enum Request {
     GetClipboard,
     /// Current pointer cursor name (W3C cursor name).
     GetCursor,
+    /// Stop every owned application and exit the compositor. The server
+    /// answers `Ok` before shutting down when the client is still listening;
+    /// fire-and-forget senders must not wait for it (see `Client::shutdown`).
+    Shutdown,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
@@ -395,6 +399,14 @@ impl Client {
             Response::Error { message } => Err(io::Error::other(message)),
             other => Err(unexpected(&other)),
         }
+    }
+
+    /// Ask the compositor to stop its runtimes and exit, without waiting
+    /// for the answer. The server processes the request even if this end
+    /// disconnects first, so shutdown never blocks the caller. Used when
+    /// tearing down an owned compositor whose event loop may be wedged.
+    pub fn shutdown(&mut self) -> io::Result<()> {
+        write_message(&mut self.stream, &Request::Shutdown, &[])
     }
 }
 

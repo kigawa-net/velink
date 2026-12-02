@@ -23,10 +23,22 @@ impl BrowserSession {
         // A persistent compositor outlives any single shell: attach to it
         // instead of spawning a private one. This is how a restarted shell
         // rejoins live windows (SS-02) without a remote backend.
-        if let Some(path) = std::env::var_os("VELINK_COMPOSITOR_SOCKET") {
-            return Self::attach(PathBuf::from(path));
+        let socket_override = std::env::var_os("VELINK_COMPOSITOR_SOCKET").map(PathBuf::from);
+        let binary_override = std::env::var_os("VELINK_COMPOSITOR").map(PathBuf::from);
+        Self::start_with(settings, binary_override, socket_override)
+    }
+
+    /// [`start`] with explicit overrides, so tests do not depend on the
+    /// process environment.
+    fn start_with(
+        settings: &Settings,
+        binary_override: Option<PathBuf>,
+        socket_override: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        if let Some(socket) = socket_override {
+            return Self::attach(socket);
         }
-        Self::spawn_owned(settings)
+        Self::spawn_owned_with(settings, binary_override)
     }
 
     /// Connect to an already running compositor without taking ownership.
@@ -44,7 +56,10 @@ impl BrowserSession {
         }
     }
 
-    fn spawn_owned(settings: &Settings) -> Result<Self, String> {
+    fn spawn_owned_with(
+        settings: &Settings,
+        binary_override: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let (runtime, private_runtime) = runtime_directory()?;
         let socket = runtime.join(format!("velink-compositor-{}.sock", std::process::id()));
         if let Some(parent) = socket.parent() {
@@ -52,7 +67,16 @@ impl BrowserSession {
                 .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
         }
         let _ = std::fs::remove_file(&socket);
-        let binary = compositor_binary()?;
+        let binary = match binary_override {
+            Some(path) if path.is_file() => path,
+            Some(path) => {
+                return Err(format!(
+                    "VELINK_COMPOSITOR points to a missing file: {}",
+                    path.display()
+                ));
+            }
+            None => compositor_binary()?,
+        };
         let mut command = Command::new(&binary);
         command
             .arg("--socket")
@@ -99,12 +123,24 @@ impl BrowserSession {
     pub fn client(&mut self) -> &mut Client {
         &mut self.client
     }
+
+    #[cfg(test)]
+    pub(crate) fn socket_path(&self) -> &std::path::Path {
+        &self.socket
+    }
 }
 
 impl Drop for BrowserSession {
     fn drop(&mut self) {
         // Only the owner tears the compositor down. Attached sessions just
         // disconnect; windows keep running for the next shell to rejoin.
+        if self.child.is_some() {
+            // Ask for a graceful stop first so owned containers and browsers
+            // are reaped instead of orphaned. Fire-and-forget: the request
+            // is processed even if we disconnect before reading the answer,
+            // and a dead compositor fails fast here.
+            let _ = self.client.shutdown();
+        }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -242,16 +278,29 @@ mod tests {
     #[test]
     fn socket_override_selects_attach_mode() {
         let directory = tempfile::tempdir().unwrap();
-        let key = "VELINK_COMPOSITOR_SOCKET";
-        let previous = std::env::var_os(key);
-        unsafe { std::env::set_var(key, directory.path().join("missing.sock")) };
-        let result = BrowserSession::start(&Settings::default());
-        unsafe {
-            match previous {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
+        let result = BrowserSession::start_with(
+            &Settings::default(),
+            None,
+            Some(directory.path().join("missing.sock")),
+        );
         assert!(result.is_err());
+    }
+
+    /// Dropping an owned session tears the compositor down and removes its
+    /// socket. Uses env overrides, restored afterwards like the other tests.
+    #[test]
+    fn owned_session_cleans_up_its_socket_on_drop() {
+        let Some(binary) = test_compositor() else {
+            eprintln!("skipping: compositor binary not built");
+            return;
+        };
+        // No environment overrides: the private runtime directory keeps
+        // this test independent of the ambient XDG_RUNTIME_DIR.
+        let session = BrowserSession::start_with(&Settings::default(), Some(binary), None);
+        let session = session.expect("owned compositor starts");
+        let socket = session.socket_path().to_path_buf();
+        assert!(socket.exists(), "compositor socket is live");
+        drop(session);
+        assert!(!socket.exists(), "owned socket is removed with the session");
     }
 }

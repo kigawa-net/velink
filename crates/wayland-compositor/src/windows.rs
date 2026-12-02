@@ -315,6 +315,20 @@ impl Default for Shared {
     }
 }
 
+impl Drop for Shared {
+    /// Last-resort cleanup if the compositor exits without an explicit
+    /// shutdown request: do not orphan container or browser processes.
+    /// Lock failures are ignored because there is nothing left to report to.
+    fn drop(&mut self) {
+        if let Ok(mut runtime) = self.runtime.lock() {
+            runtime.stop_all();
+        }
+        if let Ok(mut containers) = self.containers.lock() {
+            containers.stop_all();
+        }
+    }
+}
+
 impl Shared {
     pub fn new() -> Self {
         Self {
@@ -420,12 +434,15 @@ impl Shared {
         self.table.lock().expect("window table").frame(id)
     }
 
-    pub fn terminate_browsers(&self) {
-        self.runtime.lock().expect("runtime provider").stop_all();
-        self.containers
-            .lock()
-            .expect("container runtime")
-            .stop_all();
+    /// Stop every application owned by either runtime. Used on shutdown so
+    /// no container or browser process is orphaned when the compositor exits.
+    pub fn shutdown(&self) {
+        if let Ok(mut runtime) = self.runtime.lock() {
+            runtime.stop_all();
+        }
+        if let Ok(mut containers) = self.containers.lock() {
+            containers.stop_all();
+        }
     }
 
     /// Start an OCI application from a pinned image on the virtual display.
