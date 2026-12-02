@@ -66,6 +66,8 @@ struct TerminalState {
     pty: PtySession,
     parser: VtParser,
     screen: TermScreen,
+    /// Uncommitted IME composition, drawn at the cursor while composing.
+    preedit: String,
 }
 
 struct PopupView {
@@ -313,6 +315,7 @@ impl Shell {
                 pty,
                 parser,
                 screen,
+                preedit: String::new(),
             },
         );
         Ok(())
@@ -1823,12 +1826,24 @@ impl Shell {
             }
         }
         let mut output: Vec<u8> = Vec::new();
+        let mut scroll: i32 = 0;
         for event in events {
             match event {
                 Event::Ime(ime) => {
                     self.ime_composing = ime_composing(&ime, self.ime_composing);
-                    if let egui::ImeEvent::Commit(text) = ime {
-                        output.extend_from_slice(text.as_bytes());
+                    match ime {
+                        egui::ImeEvent::Commit(text) => {
+                            output.extend_from_slice(text.as_bytes());
+                            if let Some(state) = self.terminals.get_mut(&tab) {
+                                state.preedit.clear();
+                            }
+                        }
+                        egui::ImeEvent::Preedit(text) => {
+                            if let Some(state) = self.terminals.get_mut(&tab) {
+                                state.preedit = text;
+                            }
+                        }
+                        egui::ImeEvent::Enabled | egui::ImeEvent::Disabled => {}
                     }
                 }
                 Event::Text(text) => {
@@ -1836,6 +1851,11 @@ impl Shell {
                     if !committed.iter().any(|commit| commit == &text) {
                         output.extend_from_slice(text.as_bytes());
                     }
+                }
+                Event::Paste(text) => {
+                    // Bracketed paste would be nicer; raw paste keeps every
+                    // byte the user copied.
+                    output.extend_from_slice(text.as_bytes());
                 }
                 Event::Key {
                     key,
@@ -1846,11 +1866,32 @@ impl Shell {
                     if !pressed {
                         continue;
                     }
+                    if matches!(key, Key::PageUp | Key::PageDown)
+                        && modifiers.shift
+                        && !modifiers.ctrl
+                        && !modifiers.command
+                    {
+                        // Shift+PageUp/PageDown scrolls history; the plain
+                        // keys go to the application (less, vim, ...).
+                        let rows = self
+                            .terminals
+                            .get(&tab)
+                            .map(|state| state.screen.rows() as i32 - 1)
+                            .unwrap_or(24)
+                            .max(1);
+                        scroll += if key == Key::PageUp { rows } else { -rows };
+                        continue;
+                    }
                     if let Some(bytes) = terminal_key_bytes(key, modifiers, self.ime_composing) {
                         output.extend_from_slice(&bytes);
                     }
                 }
                 _ => {}
+            }
+        }
+        if scroll != 0 {
+            if let Some(state) = self.terminals.get_mut(&tab) {
+                state.screen.scroll(scroll);
             }
         }
         if output.is_empty() {
@@ -2299,7 +2340,7 @@ impl Shell {
         let origin = pos2(rect.left() + 4.0, rect.top() + 4.0);
         let painter = ui.painter().clone();
         for row in 0..state.screen.rows() {
-            let Some(line) = state.screen.line(row) else {
+            let Some(line) = state.screen.visible_line(row) else {
                 continue;
             };
             let mut col = 0;
@@ -2338,7 +2379,7 @@ impl Shell {
             flush_run(&mut col, &mut run, run_fg, run_bold);
         }
 
-        if focused {
+        if focused && state.screen.is_live() {
             let cursor = state.screen.cursor();
             let cursor_rect = Rect::from_min_size(
                 pos2(
@@ -2352,6 +2393,33 @@ impl Shell {
                 CornerRadius::ZERO,
                 Color32::from_rgb(200, 200, 200).gamma_multiply(0.7),
             );
+            if !state.preedit.is_empty() {
+                let (preedit, underline) = {
+                    let text = state.preedit.clone();
+                    let width = text.chars().count() as f32 * char_width;
+                    let rect = Rect::from_min_size(
+                        pos2(
+                            origin.x + cursor.col as f32 * char_width,
+                            origin.y + cursor.row as f32 * row_height,
+                        ),
+                        vec2(width, row_height),
+                    );
+                    (text, rect)
+                };
+                ui.painter().text(
+                    underline.left_top(),
+                    Align2::LEFT_TOP,
+                    preedit,
+                    font_id,
+                    Color32::from_rgb(30, 30, 30),
+                );
+                ui.painter().rect_stroke(
+                    underline,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.0_f32, Color32::from_rgb(200, 200, 200)),
+                    egui::StrokeKind::Inside,
+                );
+            }
         }
     }
 
@@ -2931,6 +2999,8 @@ fn terminal_key_bytes(key: Key, modifiers: Modifiers, composing: bool) -> Option
         Key::Home => TermKey::Home,
         Key::End => TermKey::End,
         Key::Delete => return Some(b"\x1b[3~".to_vec()),
+        Key::PageUp => return Some(b"\x1b[5~".to_vec()),
+        Key::PageDown => return Some(b"\x1b[6~".to_vec()),
         _ => return None,
     };
     Some(velink_term::encode_key(term_key))
@@ -3477,6 +3547,14 @@ mod tests {
         assert_eq!(
             terminal_key_bytes(Key::Delete, Modifiers::NONE, false),
             Some(b"\x1b[3~".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(Key::PageUp, Modifiers::NONE, false),
+            Some(b"\x1b[5~".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(Key::PageDown, Modifiers::NONE, false),
+            Some(b"\x1b[6~".to_vec())
         );
         assert_eq!(
             terminal_key_bytes(Key::C, Modifiers::CTRL, false),

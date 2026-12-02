@@ -43,6 +43,8 @@ pub struct Screen {
     attrs: Attributes,
     scrollback: Vec<Vec<Cell>>,
     scrollback_limit: usize,
+    /// Lines scrolled up from the live view. 0 means following the bottom.
+    scroll_offset: usize,
 }
 
 impl Screen {
@@ -57,7 +59,56 @@ impl Screen {
             attrs: Attributes::default(),
             scrollback: Vec::new(),
             scrollback_limit: 1000,
+            scroll_offset: 0,
         }
+    }
+
+    /// Lines currently scrolled up from the live view. 0 follows output.
+    pub fn scroll_offset(&self) -> usize {
+        self.scroll_offset
+    }
+
+    /// Scroll the view, clamping to available history. Positive scrolls up.
+    /// Returns the applied offset.
+    pub fn scroll(&mut self, lines: i32) -> usize {
+        let offset = self.scroll_offset as i32 + lines;
+        self.scroll_offset = offset.clamp(0, self.scrollback.len() as i32) as usize;
+        self.scroll_offset
+    }
+
+    /// A row of the *visible* view: scrollback history when scrolled up,
+    /// live grid otherwise. Returns `None` past the bottom.
+    pub fn visible_line(&self, view_row: usize) -> Option<&[Cell]> {
+        if view_row >= self.rows {
+            return None;
+        }
+        let history = self.scrollback.len().saturating_sub(self.scroll_offset);
+        let index = history + view_row;
+        if index < self.scrollback.len() {
+            Some(&self.scrollback[index])
+        } else {
+            self.grid
+                .get(index - self.scrollback.len())
+                .map(Vec::as_slice)
+        }
+    }
+
+    /// Whether the view follows live output (not scrolled up).
+    pub fn is_live(&self) -> bool {
+        self.scroll_offset == 0
+    }
+
+    /// Visible row as trimmed text, like [`Screen::line_text`] but honoring
+    /// the scroll offset. Spacer cells are skipped.
+    pub fn visible_text(&self, view_row: usize) -> Option<String> {
+        self.visible_line(view_row).map(|line| {
+            line.iter()
+                .filter(|cell| cell.ch != '\0')
+                .map(|cell| cell.ch)
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
     }
 
     pub fn cols(&self) -> usize {
@@ -148,6 +199,7 @@ impl Screen {
         self.rows = rows;
         self.cursor.row = self.cursor.row.min(rows - 1);
         self.cursor.col = self.cursor.col.min(cols - 1);
+        self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
     }
 
     fn put(&mut self, ch: char) {
@@ -200,6 +252,8 @@ impl Screen {
             self.scrollback.drain(..excess);
         }
         self.grid.push(vec![Cell::default(); self.cols]);
+        // New output takes the view back to live.
+        self.scroll_offset = 0;
     }
 
     fn erase_display(&mut self, mode: u8) {
@@ -317,6 +371,37 @@ mod tests {
         let ops = Parser::new().feed(text.as_bytes());
         screen.apply_all(&ops);
         screen
+    }
+
+    #[test]
+    fn scrollback_view_shows_history_when_scrolled_up() {
+        let mut screen = Screen::new(10, 2);
+        let ops = Parser::new().feed(b"one\ntwo\nthree");
+        screen.apply_all(&ops);
+        // Live view shows the last two lines.
+        assert_eq!(screen.visible_text(0), Some("two".to_owned()));
+        assert_eq!(screen.visible_text(1), Some("three".to_owned()));
+        // Scroll up: the view moves into history.
+        assert_eq!(screen.scroll(1), 1);
+        assert!(!screen.is_live());
+        assert_eq!(screen.visible_text(0), Some("one".to_owned()));
+        assert_eq!(screen.visible_text(1), Some("two".to_owned()));
+        // Clamped at the available history.
+        assert_eq!(screen.scroll(100), 1);
+        assert_eq!(screen.scroll(-100), 0);
+        assert!(screen.is_live());
+    }
+
+    #[test]
+    fn new_output_returns_the_view_to_live() {
+        let mut screen = Screen::new(10, 2);
+        let ops = Parser::new().feed(b"one\ntwo\nthree\n");
+        screen.apply_all(&ops);
+        screen.scroll(1);
+        assert!(!screen.is_live());
+        screen.apply(&Op::Newline);
+        assert!(screen.is_live());
+        assert_eq!(screen.scroll_offset(), 0);
     }
 
     #[test]
