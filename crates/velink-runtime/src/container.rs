@@ -1,0 +1,335 @@
+//! Rootless OCI container backend.
+//!
+//! The adapter shells out to Podman by default. Command construction is kept
+//! separate from process management so it can be tested without a container
+//! runtime installed.
+
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+
+use crate::{
+    LaunchSpec, LaunchTarget, NetworkPolicy, RuntimeCapabilities, RuntimeError, RuntimeExit,
+    RuntimeKind, RuntimeProcess, RuntimeProvider,
+};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContainerConfig {
+    /// Container CLI. Defaults to `$VELINK_CONTAINER_BIN` or `podman`.
+    pub binary: String,
+}
+
+impl ContainerConfig {
+    pub fn new(binary: impl Into<String>) -> Self {
+        Self {
+            binary: binary.into(),
+        }
+    }
+
+    pub fn from_env() -> Self {
+        let binary = std::env::var("VELINK_CONTAINER_BIN").unwrap_or_else(|_| "podman".to_owned());
+        Self { binary }
+    }
+}
+
+impl Default for ContainerConfig {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+struct Running {
+    process: RuntimeProcess,
+    child: Child,
+    name: String,
+}
+
+pub struct ContainerRuntime {
+    config: ContainerConfig,
+    next: u64,
+    children: Vec<Running>,
+}
+
+impl ContainerRuntime {
+    pub fn new(config: ContainerConfig) -> Self {
+        Self {
+            config,
+            next: 0,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::new(ContainerConfig::from_env())
+    }
+
+    pub fn running(&self) -> usize {
+        self.children.len()
+    }
+
+    /// Container CLI arguments for a spec. Exposed for tests and diagnostics.
+    pub fn arguments(&self, spec: &LaunchSpec, name: &str) -> Result<Vec<String>, RuntimeError> {
+        let LaunchTarget::Oci { image, command } = &spec.target else {
+            return Err(RuntimeError::Unsupported("host browser launches"));
+        };
+        if !is_pinned_image(image) {
+            return Err(RuntimeError::InvalidRequest(format!(
+                "image {image} is not pinned with @sha256:<64 hex>"
+            )));
+        }
+        let mut args = vec![
+            "run".to_owned(),
+            "--rm".to_owned(),
+            "--name".to_owned(),
+            name.to_owned(),
+            "--label".to_owned(),
+            format!("velink.application={}", spec.application),
+            "--userns=keep-id".to_owned(),
+            "--security-opt=no-new-privileges".to_owned(),
+            "--cap-drop=ALL".to_owned(),
+        ];
+        if spec.read_only_root {
+            args.push("--read-only".to_owned());
+            args.push("--tmpfs".to_owned());
+            args.push("/tmp".to_owned());
+        }
+        match spec.network {
+            NetworkPolicy::None => args.push("--network=none".to_owned()),
+            NetworkPolicy::Host => args.push("--network=host".to_owned()),
+        }
+        for (key, value) in &spec.env {
+            args.push("-e".to_owned());
+            args.push(format!("{key}={value}"));
+        }
+        for mount in &spec.mounts {
+            let mut value = format!("{}:{}", mount.host.display(), mount.container.display());
+            if mount.read_only {
+                value.push_str(":ro");
+            }
+            args.push("-v".to_owned());
+            args.push(value);
+        }
+        args.push(image.clone());
+        args.extend(command.iter().cloned());
+        Ok(args)
+    }
+
+    fn container_name(&mut self, application: &str) -> String {
+        self.next += 1;
+        let mut name = String::from("velink-");
+        for character in application.chars() {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+                name.push(character);
+            } else {
+                name.push('-');
+            }
+        }
+        name.push_str(&format!("-{}-{}", std::process::id(), self.next));
+        name
+    }
+
+    fn remove_container(&self, name: &str) {
+        let _ = Command::new(&self.config.binary)
+            .args(["rm", "-f", name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+impl RuntimeProvider for ContainerRuntime {
+    fn kind(&self) -> RuntimeKind {
+        RuntimeKind::LocalContainer
+    }
+
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities::LOCAL_CONTAINER
+    }
+
+    fn create(&mut self, spec: &LaunchSpec) -> Result<RuntimeProcess, RuntimeError> {
+        let name = self.container_name(&spec.application);
+        let args = self.arguments(spec, &name)?;
+        for mount in &spec.mounts {
+            std::fs::create_dir_all(&mount.host).map_err(|error| {
+                RuntimeError::Backend(format!("{}: {error}", mount.host.display()))
+            })?;
+        }
+        let stderr = if std::env::var_os("VELINK_CONTAINER_LOG").is_some() {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        };
+        let child = Command::new(&self.config.binary)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .spawn()
+            .map_err(|error| {
+                RuntimeError::Backend(format!("could not start {}: {error}", self.config.binary))
+            })?;
+        let id = child.id();
+        self.children.push(Running {
+            process: RuntimeProcess { id },
+            child,
+            name,
+        });
+        Ok(RuntimeProcess { id })
+    }
+
+    fn stop(&mut self, process: RuntimeProcess) -> Result<(), RuntimeError> {
+        let index = self
+            .children
+            .iter()
+            .position(|running| running.process == process)
+            .ok_or(RuntimeError::UnknownProcess(process))?;
+        let mut running = self.children.remove(index);
+        let _ = running.child.kill();
+        let _ = running.child.wait();
+        self.remove_container(&running.name);
+        Ok(())
+    }
+
+    fn reap(&mut self) -> Vec<RuntimeExit> {
+        let mut exits = Vec::new();
+        let mut index = 0;
+        while index < self.children.len() {
+            match self.children[index].child.try_wait() {
+                Ok(Some(status)) => {
+                    let running = self.children.remove(index);
+                    exits.push(RuntimeExit {
+                        process: running.process,
+                        success: status.success(),
+                    });
+                }
+                Ok(None) | Err(_) => index += 1,
+            }
+        }
+        exits
+    }
+
+    fn stop_all(&mut self) {
+        let names: Vec<String> = self
+            .children
+            .iter_mut()
+            .map(|running| {
+                let _ = running.child.kill();
+                let _ = running.child.wait();
+                running.name.clone()
+            })
+            .collect();
+        self.children.clear();
+        for name in names {
+            self.remove_container(&name);
+        }
+    }
+}
+
+fn is_pinned_image(image: &str) -> bool {
+    let Some((_, digest)) = image.rsplit_once('@') else {
+        return false;
+    };
+    let Some(hex) = digest.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Whether the configured container CLI exists on `PATH`.
+pub fn cli_available(config: &ContainerConfig) -> bool {
+    let binary = Path::new(&config.binary);
+    if binary.components().count() > 1 {
+        return binary.is_file();
+    }
+    std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).any(|dir| dir.join(binary).is_file()))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MountSpec;
+
+    const DIGEST: &str = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    fn runtime() -> ContainerRuntime {
+        ContainerRuntime::new(ContainerConfig::new("podman"))
+    }
+
+    #[test]
+    fn container_capabilities_are_explicit() {
+        let runtime = runtime();
+        let capabilities = runtime.capabilities();
+        assert_eq!(runtime.kind(), RuntimeKind::LocalContainer);
+        assert!(capabilities.isolation);
+        assert!(capabilities.read_only_root);
+        assert!(capabilities.persistent_storage);
+        assert!(!capabilities.snapshot);
+        assert!(!capabilities.detach);
+    }
+
+    #[test]
+    fn command_is_rootless_and_locked_down() {
+        let spec = LaunchSpec::oci(
+            "editor",
+            format!("docker.io/library/alpine@{DIGEST}"),
+            vec!["/bin/sh".to_owned()],
+        )
+        .with_mount(MountSpec::new("/tmp/workspace", "/workspace"))
+        .with_mount(MountSpec::new("/tmp/config", "/config").read_only(true))
+        .with_env("LANG", "C.UTF-8")
+        .with_network(NetworkPolicy::None);
+        let args = runtime().arguments(&spec, "velink-editor-1").unwrap();
+        assert!(args.starts_with(&["run".to_owned(), "--rm".to_owned()]));
+        assert!(args.contains(&"--read-only".to_owned()));
+        assert!(args.contains(&"--network=none".to_owned()));
+        assert!(args.contains(&"--cap-drop=ALL".to_owned()));
+        assert!(args.contains(&"--userns=keep-id".to_owned()));
+        assert!(args.contains(&"LANG=C.UTF-8".to_owned()));
+        assert!(args.contains(&"/tmp/workspace:/workspace".to_owned()));
+        assert!(args.contains(&"/tmp/config:/config:ro".to_owned()));
+        let image = args
+            .iter()
+            .position(|argument| argument.starts_with("docker.io/library/alpine@sha256:"))
+            .unwrap();
+        assert_eq!(args[image + 1], "/bin/sh");
+    }
+
+    #[test]
+    fn unpinned_images_are_rejected() {
+        let spec = LaunchSpec::oci("editor", "docker.io/library/alpine:latest", Vec::new());
+        assert!(matches!(
+            runtime().arguments(&spec, "test"),
+            Err(RuntimeError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn browser_targets_are_rejected() {
+        let spec = LaunchSpec::browser(velink_core::BrowserKind::Firefox, "https://example.com");
+        assert!(matches!(
+            runtime().arguments(&spec, "test"),
+            Err(RuntimeError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn pinned_images_are_checked() {
+        assert!(is_pinned_image(&format!("alpine@{DIGEST}")));
+        assert!(!is_pinned_image("alpine:latest"));
+        assert!(!is_pinned_image(&format!(
+            "alpine@sha256:{}",
+            "g".repeat(64)
+        )));
+    }
+
+    #[test]
+    fn unknown_processes_are_reported() {
+        let mut runtime = runtime();
+        assert!(matches!(
+            runtime.stop(RuntimeProcess { id: 9 }),
+            Err(RuntimeError::UnknownProcess(_))
+        ));
+    }
+}

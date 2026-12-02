@@ -360,7 +360,7 @@ impl Shared {
             ),
             BrowserKind::Chromium => (&chromium_args, vec![("WAYLAND_DISPLAY", display.as_str())]),
         };
-        let mut spec = LaunchSpec::new(kind, url);
+        let mut spec = LaunchSpec::browser(kind, url);
         for (key, value) in envs {
             spec = spec.with_env(key, value);
         }

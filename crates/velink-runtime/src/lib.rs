@@ -2,17 +2,22 @@
 //!
 //! The UI is not allowed to know how an application is executed. Every
 //! execution backend (host process, rootless container, remote environment)
-//! implements [`RuntimeProvider`]. This crate ships the local-native adapter,
-//! which preserves the behaviour that existed before the boundary was
-//! introduced: a host browser process launched against the virtual Wayland
-//! display.
+//! implements [`RuntimeProvider`]. The crate ships two local adapters:
+//! [`LocalNativeRuntime`] for trusted host processes and [`ContainerRuntime`]
+//! for rootless OCI containers.
 //!
-//! Container and remote providers are added in later phases. They must report
-//! unsupported operations explicitly instead of silently degrading.
+//! Later phases add a remote provider. Operations that a backend cannot
+//! support must return [`RuntimeError::Unsupported`] instead of degrading
+//! silently.
+
+pub mod container;
 
 use std::fmt;
+use std::path::PathBuf;
 
 use velink_core::{BrowserKind, BrowserLaunch, BrowserProcess, launch_local_browser_with};
+
+pub use container::{ContainerConfig, ContainerRuntime};
 
 /// Where an application is executed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,9 +28,6 @@ pub enum RuntimeKind {
 }
 
 /// What a provider can actually do.
-///
-/// Capabilities are reported per provider so the shell can hide or disable
-/// operations instead of assuming that every runtime supports them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RuntimeCapabilities {
     /// The application is isolated from the host (namespace / container).
@@ -49,26 +51,98 @@ impl RuntimeCapabilities {
         snapshot: false,
         detach: false,
     };
+
+    pub const LOCAL_CONTAINER: Self = Self {
+        isolation: true,
+        read_only_root: true,
+        persistent_storage: true,
+        snapshot: false,
+        detach: false,
+    };
+}
+
+/// A mount that the backend must expose to the application.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MountSpec {
+    pub host: PathBuf,
+    pub container: PathBuf,
+    pub read_only: bool,
+}
+
+impl MountSpec {
+    pub fn new(host: impl Into<PathBuf>, container: impl Into<PathBuf>) -> Self {
+        Self {
+            host: host.into(),
+            container: container.into(),
+            read_only: false,
+        }
+    }
+
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NetworkPolicy {
+    None,
+    Host,
+}
+
+/// What the backend should start.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LaunchTarget {
+    Browser { kind: BrowserKind, url: String },
+    Oci { image: String, command: Vec<String> },
 }
 
 /// A request to start one application.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaunchSpec {
-    pub browser: BrowserKind,
-    pub url: String,
+    pub application: String,
+    pub target: LaunchTarget,
     /// Extra environment variables for the backend.
     pub env: Vec<(String, String)>,
-    /// Extra command-line arguments for the backend.
+    /// Extra command-line arguments (browser backend only).
     pub args: Vec<String>,
+    pub mounts: Vec<MountSpec>,
+    pub read_only_root: bool,
+    pub network: NetworkPolicy,
 }
 
 impl LaunchSpec {
-    pub fn new(browser: BrowserKind, url: impl Into<String>) -> Self {
+    pub fn browser(kind: BrowserKind, url: impl Into<String>) -> Self {
         Self {
-            browser,
-            url: url.into(),
+            application: "browser".to_owned(),
+            target: LaunchTarget::Browser {
+                kind,
+                url: url.into(),
+            },
             env: Vec::new(),
             args: Vec::new(),
+            mounts: Vec::new(),
+            read_only_root: false,
+            network: NetworkPolicy::None,
+        }
+    }
+
+    pub fn oci(
+        application: impl Into<String>,
+        image: impl Into<String>,
+        command: Vec<String>,
+    ) -> Self {
+        Self {
+            application: application.into(),
+            target: LaunchTarget::Oci {
+                image: image.into(),
+                command,
+            },
+            env: Vec::new(),
+            args: Vec::new(),
+            mounts: Vec::new(),
+            read_only_root: true,
+            network: NetworkPolicy::None,
         }
     }
 
@@ -79,6 +153,21 @@ impl LaunchSpec {
 
     pub fn with_arg(mut self, arg: impl Into<String>) -> Self {
         self.args.push(arg.into());
+        self
+    }
+
+    pub fn with_mount(mut self, mount: MountSpec) -> Self {
+        self.mounts.push(mount);
+        self
+    }
+
+    pub fn with_read_only_root(mut self, read_only: bool) -> Self {
+        self.read_only_root = read_only;
+        self
+    }
+
+    pub fn with_network(mut self, network: NetworkPolicy) -> Self {
+        self.network = network;
         self
     }
 }
@@ -126,9 +215,6 @@ impl fmt::Display for RuntimeError {
 impl std::error::Error for RuntimeError {}
 
 /// Common interface for every execution backend.
-///
-/// The methods mirror the session operations that the UI exposes. Operations
-/// that a backend cannot support must return [`RuntimeError::Unsupported`].
 pub trait RuntimeProvider: Send {
     fn kind(&self) -> RuntimeKind;
 
@@ -150,8 +236,6 @@ pub trait RuntimeProvider: Send {
 /// Host-process backend used by the current MVP.
 ///
 /// This adapter intentionally does not claim isolation or reproducibility.
-/// It exists so that the shell/compositor can move to a container backend
-/// without changing their call sites.
 #[derive(Default)]
 pub struct LocalNativeRuntime {
     children: Vec<BrowserProcess>,
@@ -163,16 +247,17 @@ impl LocalNativeRuntime {
     }
 
     /// Number of handles currently owned by the provider.
-    ///
-    /// Exited processes remain counted until [`RuntimeProvider::reap`] runs.
     pub fn running(&self) -> usize {
         self.children.len()
     }
 
-    fn launch_request(spec: &LaunchSpec) -> Result<BrowserLaunch, RuntimeError> {
+    fn launch_request(target: &LaunchTarget) -> Result<BrowserLaunch, RuntimeError> {
+        let LaunchTarget::Browser { kind, url } = target else {
+            return Err(RuntimeError::Unsupported("OCI container launches"));
+        };
         let request = BrowserLaunch {
-            kind: spec.browser,
-            url: spec.url.clone(),
+            kind: *kind,
+            url: url.clone(),
         };
         request
             .validate()
@@ -191,7 +276,7 @@ impl RuntimeProvider for LocalNativeRuntime {
     }
 
     fn create(&mut self, spec: &LaunchSpec) -> Result<RuntimeProcess, RuntimeError> {
-        let request = Self::launch_request(spec)?;
+        let request = Self::launch_request(&spec.target)?;
         let envs: Vec<(&str, &str)> = spec
             .env
             .iter()
@@ -215,7 +300,6 @@ impl RuntimeProvider for LocalNativeRuntime {
         match child.terminate() {
             Ok(()) => Ok(()),
             Err(error) => {
-                // Keep the handle so the caller can retry or reap it.
                 self.children.push(child);
                 Err(RuntimeError::Backend(error.to_string()))
             }
@@ -264,9 +348,19 @@ mod tests {
     }
 
     #[test]
+    fn local_native_rejects_oci_targets() {
+        let mut runtime = LocalNativeRuntime::new();
+        let spec = LaunchSpec::oci("editor", "alpine@sha256:abc", Vec::new());
+        assert!(matches!(
+            runtime.create(&spec),
+            Err(RuntimeError::Unsupported(_))
+        ));
+    }
+
+    #[test]
     fn invalid_urls_are_rejected_before_spawning() {
         let mut runtime = LocalNativeRuntime::new();
-        let spec = LaunchSpec::new(BrowserKind::Firefox, "velink://internal");
+        let spec = LaunchSpec::browser(BrowserKind::Firefox, "velink://internal");
         assert!(matches!(
             runtime.create(&spec),
             Err(RuntimeError::InvalidRequest(_))
@@ -283,16 +377,16 @@ mod tests {
 
     #[test]
     fn launch_spec_builder_preserves_backend_options() {
-        let spec = LaunchSpec::new(BrowserKind::Chromium, "https://example.com")
+        let spec = LaunchSpec::browser(BrowserKind::Chromium, "https://example.com")
             .with_env("WAYLAND_DISPLAY", "wayland-1")
-            .with_arg("--no-first-run");
-        assert_eq!(spec.browser, BrowserKind::Chromium);
-        assert_eq!(spec.url, "https://example.com");
+            .with_arg("--no-first-run")
+            .with_mount(MountSpec::new("/tmp/a", "/a"));
         assert_eq!(
             spec.env,
             vec![("WAYLAND_DISPLAY".to_owned(), "wayland-1".to_owned())]
         );
         assert_eq!(spec.args, vec!["--no-first-run".to_owned()]);
+        assert_eq!(spec.mounts.len(), 1);
     }
 
     #[test]

@@ -1,0 +1,20 @@
+//! Velink environment model: manifests, lockfile, digests, verification and
+//! snapshots.
+//!
+//! The model is deliberately UI-independent. The CLI, the shell and a future
+//! reconciliation engine all read the same types.
+
+pub mod digest;
+pub mod environment;
+pub mod manifest;
+
+pub use digest::{digest_dir, digest_file, empty_digest, sha256_hex, validate_digest};
+pub use environment::{
+    AppPlan, ApplyPlan, Difference, DifferenceKind, Environment, LockedApplication, LockedRuntime,
+    Lockfile, MountPlan, ResolvedApp, RuntimePlacement, SnapshotInfo,
+};
+pub use manifest::{
+    API_VERSION, ApplicationManifest, ApplicationSpec, DisplaySpec, ImageSpec, LayoutSpec,
+    LayoutTab, Metadata, PermissionsSpec, PlatformSpec, RecoverySpec, ResourcesSpec, RuntimeSpec,
+    SessionSpec, StorageSpec, VolumeSpec, WorkspaceManifest, WorkspaceSpec,
+};

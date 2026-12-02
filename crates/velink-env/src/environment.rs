@@ -1,0 +1,861 @@
+//! Loading, locking, verifying and snapshotting a workspace.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use walkdir::WalkDir;
+
+use crate::digest::{digest_dir, digest_file, validate_digest};
+use crate::manifest::{
+    ApplicationManifest, ManifestError, WorkspaceManifest, load_application, load_workspace,
+    resolve_ref,
+};
+
+pub const LOCK_VERSION: u32 = 1;
+pub const RUNTIME_API: &str = "1";
+const LOCK_FILE: &str = "velink.lock";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockedApplication {
+    pub manifest_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_digest: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockedRuntime {
+    pub platform: String,
+    pub runtime_api: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Lockfile {
+    pub version: u32,
+    #[serde(default)]
+    pub applications: BTreeMap<String, LockedApplication>,
+    pub runtime: LockedRuntime,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RuntimePlacement {
+    LocalNative,
+    LocalContainer,
+    Remote,
+}
+
+impl RuntimePlacement {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalNative => "local-native",
+            Self::LocalContainer => "local-container",
+            Self::Remote => "remote",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountPlan {
+    pub host: PathBuf,
+    pub container: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedApp {
+    pub name: String,
+    pub runtime: RuntimePlacement,
+    /// `repository@sha256:...` when a digest is pinned.
+    pub image: Option<String>,
+    pub command: Vec<String>,
+    pub browser: Option<String>,
+    pub url: String,
+    pub mounts: Vec<MountPlan>,
+    pub read_only_root: bool,
+    pub network: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppPlan {
+    pub application: String,
+    pub runtime: RuntimePlacement,
+    pub mounts: Vec<MountPlan>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplyPlan {
+    pub root: PathBuf,
+    pub applications: Vec<AppPlan>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DifferenceKind {
+    Changed,
+    MissingInLock,
+    MissingInWorkspace,
+    UnpinnedImage,
+    InvalidDigest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Difference {
+    pub application: String,
+    pub field: &'static str,
+    pub expected: Option<String>,
+    pub actual: Option<String>,
+    pub kind: DifferenceKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotInfo {
+    pub name: String,
+    pub path: PathBuf,
+    pub created: u64,
+}
+
+#[derive(Debug)]
+pub enum EnvError {
+    Io(io::Error),
+    Manifest(ManifestError),
+    Invalid(String),
+    NotFound(String),
+}
+
+impl std::fmt::Display for EnvError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "{error}"),
+            Self::Manifest(error) => write!(f, "{error}"),
+            Self::Invalid(message) => write!(f, "{message}"),
+            Self::NotFound(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for EnvError {}
+
+impl From<io::Error> for EnvError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<ManifestError> for EnvError {
+    fn from(error: ManifestError) -> Self {
+        Self::Manifest(error)
+    }
+}
+
+struct LoadedApplication {
+    path: PathBuf,
+    manifest: ApplicationManifest,
+}
+
+pub struct Environment {
+    root: PathBuf,
+    workspace: WorkspaceManifest,
+    applications: BTreeMap<String, LoadedApplication>,
+}
+
+impl Environment {
+    pub fn load(root: &Path) -> Result<Self, EnvError> {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let workspace_path = root.join("workspace.yaml");
+        let workspace = load_workspace(&workspace_path)?;
+        let mut applications = BTreeMap::new();
+        for reference in &workspace.spec.applications {
+            let path = resolve_ref(&root, &reference.reference);
+            let manifest = load_application(&path, None)?;
+            let name = manifest.metadata.name.clone();
+            if applications.contains_key(&name) {
+                return Err(EnvError::Invalid(format!(
+                    "duplicate application {name} in workspace"
+                )));
+            }
+            applications.insert(name, LoadedApplication { path, manifest });
+        }
+        Ok(Self {
+            root,
+            workspace,
+            applications,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn workspace(&self) -> &WorkspaceManifest {
+        &self.workspace
+    }
+
+    pub fn application(&self, name: &str) -> Option<&ApplicationManifest> {
+        self.applications.get(name).map(|entry| &entry.manifest)
+    }
+
+    pub fn application_names(&self) -> impl Iterator<Item = &str> {
+        self.applications.keys().map(String::as_str)
+    }
+
+    pub fn lock_path(&self) -> PathBuf {
+        self.root.join(LOCK_FILE)
+    }
+
+    pub fn computed_lock(&self) -> Result<Lockfile, EnvError> {
+        let mut applications = BTreeMap::new();
+        let mut platform = None;
+        for (name, loaded) in &self.applications {
+            let manifest_digest = digest_file(&loaded.path)?;
+            let image_digest = loaded
+                .manifest
+                .spec
+                .image
+                .as_ref()
+                .and_then(|image| image.digest.clone());
+            let config_digest = digest_dir(&self.root.join("configurations").join(name))?;
+            let data_digest = digest_dir(&self.root.join("data").join(name))?;
+            applications.insert(
+                name.clone(),
+                LockedApplication {
+                    manifest_digest,
+                    image_digest,
+                    config_digest,
+                    data_digest,
+                },
+            );
+            platform.get_or_insert_with(|| {
+                format!(
+                    "{}/{}",
+                    loaded.manifest.spec.platform.os, loaded.manifest.spec.platform.architecture
+                )
+            });
+        }
+        Ok(Lockfile {
+            version: LOCK_VERSION,
+            applications,
+            runtime: LockedRuntime {
+                platform: platform.unwrap_or_else(|| "linux/amd64".to_owned()),
+                runtime_api: RUNTIME_API.to_owned(),
+            },
+        })
+    }
+
+    pub fn read_lock(&self) -> Result<Lockfile, EnvError> {
+        let path = self.lock_path();
+        let text = fs::read_to_string(&path).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                EnvError::NotFound(format!(
+                    "{} is missing; run `velink lock` first",
+                    path.display()
+                ))
+            } else {
+                EnvError::Io(error)
+            }
+        })?;
+        let lock: Lockfile = serde_yaml::from_str(&text)
+            .map_err(|error| EnvError::Invalid(format!("could not parse lockfile: {error}")))?;
+        if lock.version != LOCK_VERSION {
+            return Err(EnvError::Invalid(format!(
+                "unsupported lockfile version {}",
+                lock.version
+            )));
+        }
+        Ok(lock)
+    }
+
+    pub fn write_lock(&self, lock: &Lockfile) -> Result<PathBuf, EnvError> {
+        let path = self.lock_path();
+        if path.exists() {
+            let history = self.root.join(".velink").join("locks");
+            fs::create_dir_all(&history)?;
+            let stamp = now_millis();
+            let previous = history.join(format!("{stamp}.yaml"));
+            fs::copy(&path, previous)?;
+        }
+        let text = serde_yaml::to_string(lock)
+            .map_err(|error| EnvError::Invalid(format!("could not encode lockfile: {error}")))?;
+        fs::write(&path, text)?;
+        Ok(path)
+    }
+
+    /// Differences between the committed lockfile and the current manifests.
+    pub fn verify(&self, lock: &Lockfile, verify_data: bool) -> Result<Vec<Difference>, EnvError> {
+        let current = self.computed_lock()?;
+        let mut differences = Vec::new();
+
+        for (name, actual) in &current.applications {
+            let Some(expected) = lock.applications.get(name) else {
+                differences.push(Difference {
+                    application: name.clone(),
+                    field: "application",
+                    expected: None,
+                    actual: Some("present in workspace".to_owned()),
+                    kind: DifferenceKind::MissingInLock,
+                });
+                continue;
+            };
+            compare(
+                &mut differences,
+                name,
+                "manifestDigest",
+                Some(&expected.manifest_digest),
+                Some(&actual.manifest_digest),
+            );
+            compare(
+                &mut differences,
+                name,
+                "imageDigest",
+                expected.image_digest.as_deref(),
+                actual.image_digest.as_deref(),
+            );
+            compare(
+                &mut differences,
+                name,
+                "configDigest",
+                expected.config_digest.as_deref(),
+                actual.config_digest.as_deref(),
+            );
+            if verify_data {
+                compare(
+                    &mut differences,
+                    name,
+                    "dataDigest",
+                    expected.data_digest.as_deref(),
+                    actual.data_digest.as_deref(),
+                );
+            }
+        }
+        for name in lock.applications.keys() {
+            if !current.applications.contains_key(name) {
+                differences.push(Difference {
+                    application: name.clone(),
+                    field: "application",
+                    expected: Some("present in workspace".to_owned()),
+                    actual: None,
+                    kind: DifferenceKind::MissingInWorkspace,
+                });
+            }
+        }
+
+        for (name, loaded) in &self.applications {
+            if let Some(image) = &loaded.manifest.spec.image {
+                match &image.digest {
+                    Some(digest) if !validate_digest(digest) => differences.push(Difference {
+                        application: name.clone(),
+                        field: "imageDigest",
+                        expected: Some("sha256:<64 hex>".to_owned()),
+                        actual: Some(digest.clone()),
+                        kind: DifferenceKind::InvalidDigest,
+                    }),
+                    Some(_) => {}
+                    None => differences.push(Difference {
+                        application: name.clone(),
+                        field: "imageDigest",
+                        expected: Some("sha256:<64 hex>".to_owned()),
+                        actual: None,
+                        kind: DifferenceKind::UnpinnedImage,
+                    }),
+                }
+            }
+        }
+
+        differences.sort_by(|left, right| {
+            (&left.application, left.field).cmp(&(&right.application, right.field))
+        });
+        Ok(differences)
+    }
+
+    /// Planned mounts without touching the filesystem.
+    pub fn plan(&self) -> Result<ApplyPlan, EnvError> {
+        let mut applications = Vec::new();
+        for (name, loaded) in &self.applications {
+            let mut mounts = Vec::new();
+            for storage in &loaded.manifest.spec.storage {
+                let host = storage_host(&self.root, name, storage)?;
+                mounts.push(MountPlan {
+                    host,
+                    container: storage.mount_path.clone(),
+                });
+            }
+            let runtime = resolve_placement(name, loaded)?;
+            applications.push(AppPlan {
+                application: name.clone(),
+                runtime,
+                mounts,
+            });
+        }
+        Ok(ApplyPlan {
+            root: self.root.clone(),
+            applications,
+        })
+    }
+
+    /// Create the configuration, data and cache directories for every storage
+    /// entry and return the planned mounts.
+    pub fn apply(&self) -> Result<ApplyPlan, EnvError> {
+        let plan = self.plan()?;
+        for application in &plan.applications {
+            if application.mounts.is_empty() {
+                fs::create_dir_all(self.root.join("data").join(&application.application))?;
+                fs::create_dir_all(
+                    self.root
+                        .join("configurations")
+                        .join(&application.application),
+                )?;
+            }
+            for mount in &application.mounts {
+                fs::create_dir_all(&mount.host)?;
+            }
+        }
+        Ok(plan)
+    }
+
+    pub fn resolve(&self, name: &str) -> Result<ResolvedApp, EnvError> {
+        let loaded = self
+            .applications
+            .get(name)
+            .ok_or_else(|| EnvError::NotFound(format!("unknown application {name}")))?;
+        let runtime = resolve_placement(name, loaded)?;
+        let spec = &loaded.manifest.spec;
+        let image = spec.image.as_ref().and_then(|image| {
+            if image.repository.contains('@') {
+                Some(image.repository.clone())
+            } else {
+                image
+                    .digest
+                    .as_ref()
+                    .map(|digest| format!("{}@{digest}", image.repository))
+            }
+        });
+        let mounts = spec
+            .storage
+            .iter()
+            .map(|storage| {
+                Ok(MountPlan {
+                    host: storage_host(&self.root, name, storage)?,
+                    container: storage.mount_path.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, EnvError>>()?;
+        Ok(ResolvedApp {
+            name: name.to_owned(),
+            runtime,
+            image,
+            command: spec.command.clone(),
+            browser: spec.browser.clone(),
+            url: spec.url.clone().unwrap_or_else(|| "about:blank".to_owned()),
+            mounts,
+            read_only_root: spec.runtime.read_only_root_filesystem,
+            network: spec.permissions.network.clone(),
+        })
+    }
+
+    pub fn create_snapshot(&self, name: &str) -> Result<SnapshotInfo, EnvError> {
+        validate_snapshot_name(name)?;
+        let path = self.root.join("snapshots").join(name);
+        if path.exists() {
+            return Err(EnvError::Invalid(format!("snapshot {name} already exists")));
+        }
+        fs::create_dir_all(&path)?;
+        copy_if_present(&self.root.join("data"), &path.join("data"))?;
+        copy_if_present(
+            &self.root.join("configurations"),
+            &path.join("configurations"),
+        )?;
+        let created = now_millis();
+        let metadata = format!("version: 1\nname: {name}\ncreated: {created}\n");
+        fs::write(path.join("snapshot.yaml"), metadata)?;
+        Ok(SnapshotInfo {
+            name: name.to_owned(),
+            path,
+            created,
+        })
+    }
+
+    pub fn restore_snapshot(&self, name: &str) -> Result<SnapshotInfo, EnvError> {
+        validate_snapshot_name(name)?;
+        let path = self.root.join("snapshots").join(name);
+        if !path.is_dir() {
+            return Err(EnvError::NotFound(format!(
+                "snapshot {name} does not exist"
+            )));
+        }
+        replace_dir(&path.join("data"), &self.root.join("data"))?;
+        replace_dir(
+            &path.join("configurations"),
+            &self.root.join("configurations"),
+        )?;
+        Ok(SnapshotInfo {
+            name: name.to_owned(),
+            path,
+            created: now_millis(),
+        })
+    }
+
+    pub fn list_snapshots(&self) -> Result<Vec<SnapshotInfo>, EnvError> {
+        let directory = self.root.join("snapshots");
+        if !directory.exists() {
+            return Ok(Vec::new());
+        }
+        let mut snapshots = Vec::new();
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let created = fs::read_to_string(entry.path().join("snapshot.yaml"))
+                .ok()
+                .and_then(|text| {
+                    text.lines()
+                        .find_map(|line| line.strip_prefix("created: "))
+                        .and_then(|value| value.parse().ok())
+                })
+                .unwrap_or(0);
+            snapshots.push(SnapshotInfo {
+                name,
+                path: entry.path(),
+                created,
+            });
+        }
+        snapshots.sort_by_key(|snapshot| std::cmp::Reverse(snapshot.created));
+        Ok(snapshots)
+    }
+
+    /// Restore a previous lockfile from `.velink/locks`.
+    pub fn rollback_lock(&self, to: Option<&str>) -> Result<PathBuf, EnvError> {
+        let history = self.root.join(".velink").join("locks");
+        let mut entries: Vec<PathBuf> = fs::read_dir(&history)
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    EnvError::NotFound("no lock history; run `velink lock` first".to_owned())
+                } else {
+                    EnvError::Io(error)
+                }
+            })?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "yaml"))
+            .collect();
+        entries.sort();
+        let chosen = match to {
+            Some(name) => entries
+                .iter()
+                .find(|path| {
+                    path.file_stem()
+                        .is_some_and(|stem| stem.to_string_lossy() == name)
+                })
+                .cloned()
+                .ok_or_else(|| EnvError::NotFound(format!("no lock history entry {name}")))?,
+            None => entries
+                .pop()
+                .ok_or_else(|| EnvError::NotFound("no lock history".to_owned()))?,
+        };
+        fs::copy(&chosen, self.lock_path())?;
+        Ok(chosen)
+    }
+}
+
+fn resolve_placement(name: &str, loaded: &LoadedApplication) -> Result<RuntimePlacement, EnvError> {
+    let spec = &loaded.manifest.spec;
+    match spec.runtime.placement.as_str() {
+        "local-native" => Ok(RuntimePlacement::LocalNative),
+        "local-container" => Ok(RuntimePlacement::LocalContainer),
+        "remote" => Ok(RuntimePlacement::Remote),
+        "auto" => {
+            if spec.browser.is_some() {
+                Ok(RuntimePlacement::LocalNative)
+            } else if spec.image.is_some() {
+                Ok(RuntimePlacement::LocalContainer)
+            } else {
+                Err(EnvError::Invalid(format!(
+                    "{name}: runtime placement is auto but neither browser nor image is set"
+                )))
+            }
+        }
+        other => Err(EnvError::Invalid(format!(
+            "{name}: unknown runtime placement {other}"
+        ))),
+    }
+}
+
+fn storage_host(
+    root: &Path,
+    application: &str,
+    storage: &crate::manifest::StorageSpec,
+) -> Result<PathBuf, EnvError> {
+    let path = match storage.storage_type.as_str() {
+        "persistent" => root.join("data").join(application).join(&storage.name),
+        "versioned" => root
+            .join("configurations")
+            .join(application)
+            .join(&storage.name),
+        "ephemeral" => root
+            .join(".velink")
+            .join("cache")
+            .join(application)
+            .join(&storage.name),
+        other => {
+            return Err(EnvError::Invalid(format!(
+                "{application}: unknown storage type {other}"
+            )));
+        }
+    };
+    Ok(path)
+}
+
+fn compare(
+    differences: &mut Vec<Difference>,
+    application: &str,
+    field: &'static str,
+    expected: Option<&str>,
+    actual: Option<&str>,
+) {
+    if expected != actual {
+        differences.push(Difference {
+            application: application.to_owned(),
+            field,
+            expected: expected.map(str::to_owned),
+            actual: actual.map(str::to_owned),
+            kind: DifferenceKind::Changed,
+        });
+    }
+}
+
+fn validate_snapshot_name(name: &str) -> Result<(), EnvError> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        return Err(EnvError::Invalid(format!("invalid snapshot name {name:?}")));
+    }
+    Ok(())
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn copy_if_present(source: &Path, target: &Path) -> io::Result<()> {
+    if source.exists() {
+        copy_dir(source, target)?;
+    }
+    Ok(())
+}
+
+fn copy_dir(source: &Path, target: &Path) -> io::Result<()> {
+    fs::create_dir_all(target)?;
+    for entry in WalkDir::new(source).follow_links(false) {
+        let entry = entry.map_err(io::Error::other)?;
+        let relative = entry
+            .path()
+            .strip_prefix(source)
+            .map_err(io::Error::other)?;
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        let destination = target.join(relative);
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(&destination)?;
+        } else if entry.file_type().is_file() {
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(entry.path(), &destination)?;
+        }
+    }
+    Ok(())
+}
+
+fn replace_dir(source: &Path, target: &Path) -> io::Result<()> {
+    if target.exists() {
+        fs::remove_dir_all(target)?;
+    }
+    if source.exists() {
+        copy_dir(source, target)?;
+    } else {
+        fs::create_dir_all(target)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_sample(root: &Path) -> PathBuf {
+        fs::create_dir_all(root.join("applications")).unwrap();
+        fs::write(
+            root.join("workspace.yaml"),
+            r#"
+apiVersion: velink.io/v1alpha1
+kind: Workspace
+metadata:
+  name: development
+spec:
+  applications:
+    - ref: applications/browser.yaml
+    - ref: applications/editor.yaml
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("applications/browser.yaml"),
+            r#"
+apiVersion: velink.io/v1alpha1
+kind: Application
+metadata:
+  name: browser
+spec:
+  runtime:
+    placement: local-native
+  browser: firefox
+  url: https://example.com
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("applications/editor.yaml"),
+            r#"
+apiVersion: velink.io/v1alpha1
+kind: Application
+metadata:
+  name: editor
+spec:
+  image:
+    repository: docker.io/library/alpine
+    digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+  command: ["/bin/sh"]
+  storage:
+    - name: workspace
+      mountPath: /workspace
+      type: persistent
+    - name: config
+      mountPath: /config
+      type: versioned
+    - name: cache
+      mountPath: /cache
+      type: ephemeral
+"#,
+        )
+        .unwrap();
+        root.join("workspace.yaml")
+    }
+
+    #[test]
+    fn loads_and_locks_a_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        write_sample(directory.path());
+        let environment = Environment::load(directory.path()).unwrap();
+        assert_eq!(environment.application_names().count(), 2);
+        let lock = environment.computed_lock().unwrap();
+        assert_eq!(lock.version, LOCK_VERSION);
+        assert_eq!(lock.applications.len(), 2);
+        assert!(lock.applications["browser"].image_digest.is_none());
+        assert_eq!(
+            lock.applications["editor"].image_digest.as_deref(),
+            Some("sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        );
+    }
+
+    #[test]
+    fn apply_creates_storage_directories_and_mounts() {
+        let directory = tempfile::tempdir().unwrap();
+        write_sample(directory.path());
+        let environment = Environment::load(directory.path()).unwrap();
+        let plan = environment.apply().unwrap();
+        let editor = plan
+            .applications
+            .iter()
+            .find(|app| app.application == "editor")
+            .unwrap();
+        assert_eq!(editor.mounts.len(), 3);
+        for mount in &editor.mounts {
+            assert!(mount.host.is_dir(), "{}", mount.host.display());
+        }
+        assert!(
+            editor
+                .mounts
+                .iter()
+                .any(|mount| mount.container == "/cache")
+        );
+    }
+
+    #[test]
+    fn verify_reports_changed_files_and_unpinned_images() {
+        let directory = tempfile::tempdir().unwrap();
+        write_sample(directory.path());
+        let environment = Environment::load(directory.path()).unwrap();
+        let lock = environment.computed_lock().unwrap();
+        environment.write_lock(&lock).unwrap();
+        assert!(environment.verify(&lock, false).unwrap().is_empty());
+
+        let browser = directory.path().join("applications/browser.yaml");
+        let text = fs::read_to_string(&browser).unwrap();
+        fs::write(
+            &browser,
+            text.replace("https://example.com", "https://changed.example"),
+        )
+        .unwrap();
+        let differences = environment.verify(&lock, false).unwrap();
+        assert!(differences.iter().any(|difference| {
+            difference.application == "browser"
+                && difference.field == "manifestDigest"
+                && difference.kind == DifferenceKind::Changed
+        }));
+    }
+
+    #[test]
+    fn snapshots_round_trip_data() {
+        let directory = tempfile::tempdir().unwrap();
+        write_sample(directory.path());
+        let environment = Environment::load(directory.path()).unwrap();
+        fs::create_dir_all(directory.path().join("data/editor")).unwrap();
+        fs::write(directory.path().join("data/editor/note.txt"), "before").unwrap();
+        environment.create_snapshot("first").unwrap();
+        fs::write(directory.path().join("data/editor/note.txt"), "after").unwrap();
+        environment.restore_snapshot("first").unwrap();
+        assert_eq!(
+            fs::read_to_string(directory.path().join("data/editor/note.txt")).unwrap(),
+            "before"
+        );
+        assert_eq!(environment.list_snapshots().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unknown_application_is_reported() {
+        let directory = tempfile::tempdir().unwrap();
+        write_sample(directory.path());
+        let environment = Environment::load(directory.path()).unwrap();
+        assert!(matches!(
+            environment.resolve("missing"),
+            Err(EnvError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn lock_history_can_be_rolled_back() {
+        let directory = tempfile::tempdir().unwrap();
+        write_sample(directory.path());
+        let environment = Environment::load(directory.path()).unwrap();
+        let lock = environment.computed_lock().unwrap();
+        environment.write_lock(&lock).unwrap();
+        let mut changed = lock.clone();
+        changed.runtime.runtime_api = "2".to_owned();
+        environment.write_lock(&changed).unwrap();
+        environment.rollback_lock(None).unwrap();
+        assert_eq!(
+            environment.read_lock().unwrap().runtime.runtime_api,
+            RUNTIME_API
+        );
+    }
+}

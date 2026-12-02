@@ -1,0 +1,20 @@
+[package]
+name = "velink-cli"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "velink"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+tar.workspace = true
+velink-core.workspace = true
+velink-env.workspace = true
+velink-runtime.workspace = true
+
+[dev-dependencies]
+tempfile = "=3.27.0"

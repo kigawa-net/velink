@@ -4,9 +4,11 @@ members = [
     "crates/velink-core",
     "crates/velink-ipc",
     "crates/velink-runtime",
+    "crates/velink-env",
     "crates/wayland-compositor",
     "apps/desktop",
     "apps/shell",
+    "apps/cli",
     "crates/velink-remote",
 ]
 
@@ -19,7 +21,14 @@ rust-version = "1.85"
 velink-core = { path = "crates/velink-core" }
 velink-ipc = { path = "crates/velink-ipc" }
 velink-runtime = { path = "crates/velink-runtime" }
+velink-env = { path = "crates/velink-env" }
 wayland-compositor = { path = "crates/wayland-compositor" }
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+sha2 = "0.10"
+walkdir = "2"
+clap = { version = "4.5", features = ["derive"] }
+tar = "0.4"
 tokio = { version = "=1.43.0", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
 tokio-tungstenite = "=0.26.2"
 futures-util = { version = "=0.3.31", features = ["sink"] }

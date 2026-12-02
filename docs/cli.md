@@ -1,0 +1,170 @@
+# Velink CLI
+
+`velink` は、環境定義（Manifest）からコンピューティング環境を構築・検証・実行する
+コマンドです。要件は [requirements-v3.md](requirements-v3.md) を参照してください。
+
+```sh
+cargo build -p velink-cli
+./target/debug/velink --help
+```
+
+## 基本の流れ
+
+```sh
+velink --dir ~/dev/myenv init myenv
+velink --dir ~/dev/myenv lock
+velink --dir ~/dev/myenv apply
+velink --dir ~/dev/myenv verify
+```
+
+`--dir` は `workspace.yaml` を含むディレクトリです。省略するとカレントディレクトリを
+使います。
+
+### 1. 環境定義を作る
+
+```sh
+velink init [--name NAME] [DIR]
+```
+
+次の構成を生成します。
+
+```text
+workspace/
+├── workspace.yaml
+├── applications/
+│   ├── browser.yaml
+│   └── editor.yaml
+├── configurations/
+├── policies/
+├── layouts/
+├── snapshots/
+└── data/
+```
+
+`editor.yaml` のイメージは初期状態では Digest が未固定です。再現性を検証するには
+`spec.image.digest` に `sha256:<64 hex>` を設定してください。
+
+### 2. 構成を固定する
+
+```sh
+velink lock
+```
+
+Manifest の Digest、設定ディレクトリの Digest、データディレクトリの Digest を
+`velink.lock` に記録します。既存の `velink.lock` は `.velink/locks/` に履歴として
+退避されます。
+
+### 3. 環境を構築する
+
+```sh
+velink apply [--dry-run]
+```
+
+`data/`、`configurations/`、`.velink/cache/` にアプリケーションごとの保存領域を作り、
+マウント計画を表示します。`--dry-run` はディレクトリを作らず計画だけを表示します。
+
+### 4. 再現性を検証する
+
+```sh
+velink verify [--data]
+velink diff
+```
+
+`verify` は現在の Manifest / 設定と `velink.lock` を比較します。差分があれば終了コード
+1 を返します。`--data` を付けるとユーザーデータ層の Digest も比較します。
+`diff` は差分を表示しますが、終了コードは 0 です。
+
+次の場合は検証エラーになります。
+
+- Manifest が変更されている
+- 設定ファイルが変更されている
+- イメージ Digest が未固定、または形式が不正
+- Lockfile にあるアプリが Workspace から消えている
+
+### 5. アプリケーションを実行する
+
+```sh
+velink run editor
+velink run browser --detach
+```
+
+`run` は Manifest の `runtime.placement` に応じてバックエンドを選びます。
+
+| placement | 動作 |
+| --- | --- |
+| `local-native` | ホストの Firefox / Chromium を起動（信頼済みアプリのみ） |
+| `local-container` | Rootless Podman で OCI コンテナを起動 |
+| `remote` | 未対応（exkes 統合待ち） |
+
+コンテナ実行には Podman が必要です。別の CLI を使う場合は
+`VELINK_CONTAINER_BIN` を設定してください。`VELINK_CONTAINER_LOG=1` でコンテナの
+標準エラーを表示します。
+
+`WAYLAND_DISPLAY` と `XDG_RUNTIME_DIR` が設定されている場合、コンテナには Wayland
+Socket だけがマウントされます。ホストの Wayland Socket をそのまま公開しません。
+
+コンテナイメージは `repository@sha256:<64 hex>` の形式で固定されている必要があります。
+未固定の場合は実行を拒否します。
+
+### 6. スナップショット
+
+```sh
+velink snapshot create [NAME]
+velink snapshot list
+velink snapshot restore NAME
+```
+
+`snapshots/<NAME>/` に `data/` と `configurations/` を保存します。`restore` は現在の
+`data/` と `configurations/` を置き換えます。
+
+### 7. 環境の持ち出し
+
+```sh
+velink export environment.tar
+velink --dir /path/to/new import environment.tar
+```
+
+`export` は `workspace.yaml`、`velink.lock`、`applications/`、`configurations/`、
+`policies/`、`layouts/` を tar にまとめます。`data/` と `snapshots/` は含みません。
+`import` は既存の `workspace.yaml` がある場合、`--force` なしでは失敗します。
+
+### 8. ロールバック
+
+```sh
+velink rollback
+velink rollback --to 1730000000000
+```
+
+`.velink/locks/` の履歴から `velink.lock` を復元します。環境定義のロールバックと
+ユーザーデータのロールバックは独立しています。データは `snapshot restore` を使います。
+
+## まだ実装していないコマンド
+
+| コマンド | 理由 |
+| --- | --- |
+| `velink attach` | セッション再接続のバックエンドが未実装 |
+| `velink deploy --node` | exkes / Kubernetes 連携が未実装 |
+
+どちらも終了コード 2 で、未対応であることを明示します。
+
+## 環境変数
+
+| 変数 | 内容 |
+| --- | --- |
+| `VELINK_CONTAINER_BIN` | コンテナ CLI（既定: `podman`） |
+| `VELINK_CONTAINER_LOG` | 設定するとコンテナの stderr を表示 |
+| `WAYLAND_DISPLAY` | コンテナへ渡す Wayland Display |
+| `XDG_RUNTIME_DIR` | Wayland Socket の親ディレクトリ |
+
+## 現在の再現性レベル
+
+| レベル | 状態 |
+| --- | --- |
+| Level 1 アプリケーション・依存関係 | イメージ Digest の固定と検証まで実装 |
+| Level 2 設定・権限・実行環境 | 設定 Digest、読み取り専用 rootfs、ネットワーク制限を実装（実行は Podman 必須） |
+| Level 3 ユーザーデータ | データ層の分離、Digest、スナップショットを実装 |
+| Level 4 ワークスペース全体 | `export` / `import` と別ディレクトリ再構築まで実装 |
+| Level 5 プロセス状態 | 未対応（CRIU、P3） |
+
+Level 4 の「別ノード」での確認は、同じ `velink.lock` と `environment.tar` を別ホストへ
+持っていき、`import` → `velink verify` → `apply` で確認します。
