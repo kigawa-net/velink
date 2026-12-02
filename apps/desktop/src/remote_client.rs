@@ -1094,4 +1094,59 @@ mod tests {
         assert_eq!(pointer_event(5, 300, 400), [5, 5, 1, 44, 1, 144]);
         assert_eq!(keysym(Key::A, true), Some(65));
     }
+
+    /// End-to-end check against a real server, for example through
+    /// `kubectl -n kigawa-net-velink port-forward svc/velink-remote 18080:8080`:
+    ///
+    /// ```sh
+    /// VELINK_TEST_ENDPOINT=ws://127.0.0.1:18080/vnc \
+    ///   cargo test -p velink-desktop -- --ignored live_zrle
+    /// ```
+    #[tokio::test]
+    #[ignore = "needs a running velink-remote; set VELINK_TEST_ENDPOINT"]
+    async fn live_zrle_updates_from_a_real_server() {
+        let Ok(endpoint) = std::env::var("VELINK_TEST_ENDPOINT") else {
+            return;
+        };
+        let state = Arc::new(Mutex::new(Shared {
+            session: RemoteSession::new(&endpoint).unwrap(),
+            frame: Frame::default(),
+        }));
+        let (mut stream, transport) = tokio::io::duplex(256 * 1024);
+        let bridge_endpoint = endpoint.clone();
+        let bridge = tokio::spawn(async move { bridge(&bridge_endpoint, None, transport).await });
+        let frame = handshake(&mut stream).await.unwrap();
+        assert!(frame.width > 0 && frame.height > 0);
+        let (width, height) = (frame.width, frame.height);
+        {
+            let mut shared = state.lock().unwrap();
+            shared.session.state = VncConnectionState::Connected { width, height };
+            shared.frame = frame;
+        }
+        let (read, mut write) = tokio::io::split(stream);
+        let (send, mut receive) = mpsc::channel::<Vec<u8>>(8);
+        let writer = tokio::spawn(async move {
+            while let Some(request) = receive.recv().await {
+                if write.write_all(&request).await.is_err() {
+                    break;
+                }
+            }
+        });
+        // Updates keep arriving; the decoder must survive several seconds of them.
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_updates(read, state.clone(), send),
+        )
+        .await;
+        bridge.abort();
+        writer.abort();
+        assert!(result.is_err(), "read_updates stopped early: {result:?}");
+        let shared = state.lock().unwrap();
+        assert_eq!(shared.frame.width, width);
+        assert_eq!(shared.frame.height, height);
+        assert!(
+            shared.frame.pixels.iter().any(|pixel| *pixel != 0),
+            "no pixel was decoded"
+        );
+    }
 }
