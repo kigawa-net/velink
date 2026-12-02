@@ -128,11 +128,14 @@ velink snapshot restore NAME
 
 ```sh
 velink export environment.tar
+velink export environment.tar --with-snapshots
 velink --dir /path/to/new import environment.tar
 ```
 
 `export` は `workspace.yaml`、`velink.lock`、`applications/`、`configurations/`、
-`policies/`、`layouts/` を tar にまとめます。`data/` と `snapshots/` は含みません。
+`policies/`、`layouts/` を tar にまとめます。`data/` は含みません。
+`snapshots/` は既定で含まず、`--with-snapshots` を付けると含みます
+（データ移行時はスナップショット経由で運び、移行先で `snapshot restore` します）。
 `import` は既存の `workspace.yaml` がある場合、`--force` なしでは失敗します。
 
 ### 8. ロールバック

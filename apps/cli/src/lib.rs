@@ -101,7 +101,12 @@ pub enum Command {
         to: Option<String>,
     },
     /// Export manifests and lockfile as a tar archive.
-    Export { file: PathBuf },
+    Export {
+        file: PathBuf,
+        /// Include snapshots/ so data and configurations travel with the archive.
+        #[arg(long)]
+        with_snapshots: bool,
+    },
     /// Import a tar archive created by `velink export`.
     Import {
         file: PathBuf,
@@ -228,7 +233,10 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
         } => resume(&cli.dir, application.as_deref(), all, stray),
         Command::Snapshot { command } => snapshot(&cli.dir, command),
         Command::Rollback { to } => rollback(&cli.dir, to),
-        Command::Export { file } => export(&cli.dir, &file),
+        Command::Export {
+            file,
+            with_snapshots,
+        } => export(&cli.dir, &file, with_snapshots),
         Command::Import { file, force } => import(&cli.dir, &file, force),
         Command::Attach { socket, watch } => attach(socket.as_deref(), watch),
         Command::Deploy { node } => Err(CliError::Unsupported(format!(
@@ -801,7 +809,7 @@ fn rollback(dir: &Path, to: Option<String>) -> Result<(), CliError> {
     Ok(())
 }
 
-fn export(dir: &Path, file: &Path) -> Result<(), CliError> {
+fn export(dir: &Path, file: &Path, with_snapshots: bool) -> Result<(), CliError> {
     let environment = Environment::load(dir)?;
     if !environment.lock_path().exists() {
         return Err(CliError::Message(
@@ -818,6 +826,12 @@ fn export(dir: &Path, file: &Path) -> Result<(), CliError> {
         let path = environment.root().join(directory);
         if path.is_dir() {
             builder.append_dir_all(directory, path)?;
+        }
+    }
+    if with_snapshots {
+        let path = environment.root().join("snapshots");
+        if path.is_dir() {
+            builder.append_dir_all("snapshots", path)?;
         }
     }
     builder.finish()?;
@@ -1573,7 +1587,7 @@ mod tests {
         init(source.path(), Some("exported".to_owned())).unwrap();
         lock(source.path()).unwrap();
         let archive = source.path().join("environment.tar");
-        export(source.path(), &archive).unwrap();
+        export(source.path(), &archive, false).unwrap();
 
         let target = tempfile::tempdir().unwrap();
         import(target.path(), &archive, false).unwrap();
@@ -1583,12 +1597,57 @@ mod tests {
     }
 
     #[test]
+    fn export_with_snapshots_carries_them() {
+        let source = tempfile::tempdir().unwrap();
+        init(source.path(), Some("snap".to_owned())).unwrap();
+        lock(source.path()).unwrap();
+        snapshot(
+            source.path(),
+            SnapshotCommand::Create {
+                name: Some("s1".to_owned()),
+            },
+        )
+        .unwrap();
+        assert!(source.path().join("snapshots/s1").is_dir());
+
+        let plain = source.path().join("plain.tar");
+        export(source.path(), &plain, false).unwrap();
+        let names: Vec<String> = tar_names(&plain);
+        assert!(
+            !names.iter().any(|name| name.starts_with("snapshots")),
+            "{names:?}"
+        );
+
+        let full = source.path().join("full.tar");
+        export(source.path(), &full, true).unwrap();
+        let names: Vec<String> = tar_names(&full);
+        assert!(
+            names.iter().any(|name| name.starts_with("snapshots")),
+            "{names:?}"
+        );
+
+        let target = tempfile::tempdir().unwrap();
+        import(target.path(), &full, false).unwrap();
+        assert!(target.path().join("snapshots/s1").is_dir());
+    }
+
+    fn tar_names(archive: &Path) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut reader = tar::Archive::new(std::fs::File::open(archive).unwrap());
+        for entry in reader.entries().unwrap() {
+            let entry = entry.unwrap();
+            names.push(entry.path().unwrap().to_string_lossy().into_owned());
+        }
+        names
+    }
+
+    #[test]
     fn import_refuses_to_overwrite_without_force() {
         let source = tempfile::tempdir().unwrap();
         init(source.path(), None).unwrap();
         lock(source.path()).unwrap();
         let archive = source.path().join("environment.tar");
-        export(source.path(), &archive).unwrap();
+        export(source.path(), &archive, false).unwrap();
         assert!(import(source.path(), &archive, false).is_err());
         import(source.path(), &archive, true).unwrap();
     }
