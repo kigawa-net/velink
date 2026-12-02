@@ -12,6 +12,34 @@ use crate::{
     RuntimeKind, RuntimeProcess, RuntimeProvider,
 };
 
+/// Retry a spawn that fails with `ETXTBSY` ("Text file busy").
+///
+/// Under heavy parallel spawn load the kernel can refuse `exec` transiently.
+/// The failure happens before the new process exists, so retrying the same
+/// command is side-effect free. Any other error returns immediately.
+fn spawn_with_retry(command: &mut Command) -> std::io::Result<Child> {
+    retry_busy(|| command.spawn())
+}
+
+/// Same as [`spawn_with_retry`] for commands run to completion.
+fn output_with_retry(command: &mut Command) -> std::io::Result<std::process::Output> {
+    retry_busy(|| command.output())
+}
+
+fn retry_busy<T>(mut attempt: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    const ETXTBSY: i32 = 26;
+    let mut tries = 0;
+    loop {
+        match attempt() {
+            Err(error) if error.raw_os_error() == Some(ETXTBSY) && tries < 5 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContainerConfig {
     /// Container CLI. Defaults to `$VELINK_CONTAINER_BIN` or `podman`.
@@ -156,14 +184,14 @@ impl ContainerRuntime {
             .into_iter()
             .filter(|container| container.application == application)
         {
-            let output = std::process::Command::new(&self.config.binary)
+            let mut command = std::process::Command::new(&self.config.binary);
+            command
                 .args(["rm", "-f", &container.name])
                 .stdin(Stdio::null())
-                .stderr(Stdio::piped())
-                .output()
-                .map_err(|error| {
-                    RuntimeError::Backend(format!("could not stop {}: {error}", container.name))
-                })?;
+                .stderr(Stdio::piped());
+            let output = output_with_retry(&mut command).map_err(|error| {
+                RuntimeError::Backend(format!("could not stop {}: {error}", container.name))
+            })?;
             if !output.status.success() {
                 return Err(RuntimeError::Backend(format!(
                     "could not stop {}: {}",
@@ -204,15 +232,15 @@ impl RuntimeProvider for ContainerRuntime {
         } else {
             Stdio::null()
         };
-        let child = Command::new(&self.config.binary)
+        let mut command = Command::new(&self.config.binary);
+        command
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(stderr)
-            .spawn()
-            .map_err(|error| {
-                RuntimeError::Backend(format!("could not start {}: {error}", self.config.binary))
-            })?;
+            .stderr(stderr);
+        let child = spawn_with_retry(&mut command).map_err(|error| {
+            RuntimeError::Backend(format!("could not start {}: {error}", self.config.binary))
+        })?;
         let id = child.id();
         self.children.push(Running {
             process: RuntimeProcess { id },
@@ -275,7 +303,8 @@ impl ContainerRuntime {
     /// label), queried from the container CLI. Used for drift detection:
     /// anything running that the workspace does not describe is reported.
     pub fn list(&self) -> Result<Vec<RunningContainer>, RuntimeError> {
-        let output = std::process::Command::new(&self.config.binary)
+        let mut command = std::process::Command::new(&self.config.binary);
+        command
             .args([
                 "ps",
                 "--filter",
@@ -284,14 +313,13 @@ impl ContainerRuntime {
                 "{{.ID}} {{.Names}} {{.Labels}}",
             ])
             .stdin(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|error| {
-                RuntimeError::Backend(format!(
-                    "could not list containers with {}: {error}",
-                    self.config.binary
-                ))
-            })?;
+            .stderr(Stdio::piped());
+        let output = output_with_retry(&mut command).map_err(|error| {
+            RuntimeError::Backend(format!(
+                "could not list containers with {}: {error}",
+                self.config.binary
+            ))
+        })?;
         if !output.status.success() {
             return Err(RuntimeError::Backend(format!(
                 "{} ps failed: {}",
@@ -450,6 +478,8 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Sync so the stub is never executed while still being flushed.
+            std::fs::File::open(&stub).unwrap().sync_all().unwrap()
         }
         (directory, stub)
     }
@@ -492,6 +522,8 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Sync so the stub is never executed while still being flushed.
+            std::fs::File::open(&stub).unwrap().sync_all().unwrap()
         }
         let runtime = ContainerRuntime::new(ContainerConfig::new(stub.to_string_lossy()));
         assert!(matches!(runtime.list(), Err(RuntimeError::Backend(_))));
@@ -514,6 +546,8 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Sync so the stub is never executed while still being flushed.
+            std::fs::File::open(&stub).unwrap().sync_all().unwrap()
         }
         (directory, stub, log)
     }

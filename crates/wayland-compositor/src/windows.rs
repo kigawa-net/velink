@@ -680,6 +680,8 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Sync so the stub is never executed while still being flushed.
+            std::fs::File::open(&stub).unwrap().sync_all().unwrap()
         }
         stub
     }

@@ -72,6 +72,7 @@ fn stub_container_bin(dir: &std::path::Path, log: &std::path::Path) -> PathBuf {
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::File::open(&stub).unwrap().sync_all().unwrap();
     }
     stub
 }
