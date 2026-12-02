@@ -159,7 +159,30 @@ velink status --json
 並べて表示します。ワークスペースに無いコンテナは stray として報告します。
 `--json` は CI / 自動化向けの機械可読出力（CL-13）です。
 
-### 10. 停止
+### 10. ドリフトの修復
+
+```sh
+velink repair
+velink repair editor
+velink repair --dry-run
+velink repair --relock
+velink repair --strays
+```
+
+定義から再作成できるものだけを冪等に修復します（RC-02 / RC-04 / RC-05）。
+
+- 欠けている設定・データ・キャッシュのディレクトリを作り直す（既存データは消さない）
+- `local-container` アプリが停止していれば起動する（`--dry-run` では起動しない）
+- ワークスペースに属さない stray コンテナを報告し、`--strays` で停止する
+- Manifest が `velink.lock` とずれている場合は自動で採用せず、`velink lock` または
+  `repair --relock` を促す。`--relock` を付けたときだけ、現在の Manifest を新しい
+  望ましい状態として `velink.lock` を更新する
+- イメージ未固定・コンテナ CLI 不在・Remote 配置など、修復できないものは
+  `unresolved` として表示し、終了コード 1 を返す
+
+`--dry-run` はディレクトリ作成・コンテナ起動・stray 停止を行わず、変更内容だけを表示します。
+
+### 11. 停止
 
 ```sh
 velink stop editor
@@ -191,7 +214,7 @@ velink resume editor
 
 終了コード 2 で、未対応であることを明示します。
 
-### 11. セッションへの接続
+### 12. セッションへの接続
 
 ```sh
 velink attach [--socket PATH] [--watch]

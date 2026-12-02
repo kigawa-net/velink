@@ -94,6 +94,20 @@ pub enum Command {
         #[command(subcommand)]
         command: SnapshotCommand,
     },
+    /// Reconcile drift: recreate layer directories and restart missing containers.
+    Repair {
+        /// Limit repair to one application.
+        application: Option<String>,
+        /// Show what would change without creating directories or starting apps.
+        #[arg(long)]
+        dry_run: bool,
+        /// Recompute velink.lock from the manifests before repairing.
+        #[arg(long)]
+        relock: bool,
+        /// Stop stray Velink containers that no workspace application owns.
+        #[arg(long)]
+        strays: bool,
+    },
     /// Restore a previous velink.lock from history.
     Rollback {
         /// History entry (file stem). Defaults to the newest.
@@ -151,6 +165,7 @@ pub enum CliError {
     Message(String),
     Unsupported(String),
     VerificationFailed(usize),
+    RepairIncomplete(usize),
 }
 
 impl std::fmt::Display for CliError {
@@ -162,6 +177,7 @@ impl std::fmt::Display for CliError {
             Self::Message(message) => write!(f, "{message}"),
             Self::Unsupported(message) => write!(f, "{message}"),
             Self::VerificationFailed(count) => write!(f, "{count} difference(s)"),
+            Self::RepairIncomplete(count) => write!(f, "{count} unresolved item(s)"),
         }
     }
 }
@@ -192,6 +208,10 @@ pub fn main_entry() -> i32 {
         Ok(()) => 0,
         Err(CliError::VerificationFailed(count)) => {
             eprintln!("velink: {count} difference(s)");
+            1
+        }
+        Err(CliError::RepairIncomplete(count)) => {
+            eprintln!("velink: repair incomplete: {count} unresolved item(s)");
             1
         }
         Err(CliError::Unsupported(message)) => {
@@ -231,6 +251,20 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
             all,
             stray,
         } => resume(&cli.dir, application.as_deref(), all, stray),
+        Command::Repair {
+            application,
+            dry_run,
+            relock,
+            strays,
+        } => repair(
+            &cli.dir,
+            application.as_deref(),
+            RepairOptions {
+                dry_run,
+                relock,
+                strays,
+            },
+        ),
         Command::Snapshot { command } => snapshot(&cli.dir, command),
         Command::Rollback { to } => rollback(&cli.dir, to),
         Command::Export {
@@ -534,11 +568,6 @@ fn run(dir: &Path, application: &str, detach: bool) -> Result<(), CliError> {
             }
         }
         RuntimePlacement::LocalContainer => {
-            let image = resolved.image.clone().ok_or_else(|| {
-                CliError::Message(format!(
-                    "{application}: image is not pinned; set spec.image.digest and run velink lock"
-                ))
-            })?;
             let config = velink_runtime::ContainerConfig::from_env();
             if !cli_available(&config) {
                 return Err(CliError::Message(format!(
@@ -546,17 +575,7 @@ fn run(dir: &Path, application: &str, detach: bool) -> Result<(), CliError> {
                     config.binary
                 )));
             }
-            let mut spec = LaunchSpec::oci(application, image, resolved.command.clone())
-                .with_read_only_root(resolved.read_only_root)
-                .with_network(if resolved.network == "restricted" {
-                    NetworkPolicy::None
-                } else {
-                    NetworkPolicy::Host
-                });
-            for mount in &resolved.mounts {
-                spec = spec.with_mount(MountSpec::new(&mount.host, &mount.container));
-            }
-            spec = with_wayland(spec);
+            let spec = container_spec(&environment, application)?;
             let mut runtime = ContainerRuntime::new(config);
             let process = runtime.create(&spec)?;
             println!("started {application} (pid {})", process.id);
@@ -588,6 +607,197 @@ fn with_wayland(spec: LaunchSpec) -> LaunchSpec {
     spec.with_env("WAYLAND_DISPLAY", &display)
         .with_env("XDG_RUNTIME_DIR", "/run/velink")
         .with_mount(MountSpec::new(socket, target).read_only(false))
+}
+
+/// Build the container launch described by an application manifest.
+fn container_spec(environment: &Environment, application: &str) -> Result<LaunchSpec, CliError> {
+    let resolved = environment.resolve(application)?;
+    let image = resolved.image.clone().ok_or_else(|| {
+        CliError::Message(format!(
+            "{application}: image is not pinned; set spec.image.digest and run velink lock"
+        ))
+    })?;
+    let mut spec = LaunchSpec::oci(application, image, resolved.command.clone())
+        .with_read_only_root(resolved.read_only_root)
+        .with_network(if resolved.network == "restricted" {
+            NetworkPolicy::None
+        } else {
+            NetworkPolicy::Host
+        });
+    for mount in &resolved.mounts {
+        spec = spec.with_mount(MountSpec::new(&mount.host, &mount.container));
+    }
+    Ok(with_wayland(spec))
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RepairOptions {
+    dry_run: bool,
+    relock: bool,
+    strays: bool,
+}
+
+/// Bring the running environment back in line with the definition without
+/// touching user data.
+///
+/// Repairable drift is limited to things the definition can recreate:
+/// missing configuration/data/cache directories and containers that are
+/// defined but not running. Manifest drift is never adopted silently; pass
+/// `--relock` when the changed manifests are the new intended state.
+fn repair(dir: &Path, application: Option<&str>, options: RepairOptions) -> Result<(), CliError> {
+    repair_with(dir, application, options, &mut ContainerRuntime::from_env())
+}
+
+fn repair_with(
+    dir: &Path,
+    application: Option<&str>,
+    options: RepairOptions,
+    runtime: &mut ContainerRuntime,
+) -> Result<(), CliError> {
+    use velink_env::RuntimePlacement;
+
+    let environment = Environment::load(dir)?;
+    if let Some(name) = application {
+        // Fail precisely on typos before changing anything.
+        environment.resolve(name)?;
+    }
+
+    if options.relock {
+        if options.dry_run {
+            println!("would relock {}", environment.lock_path().display());
+        } else {
+            let lock = environment.computed_lock()?;
+            let path = environment.write_lock(&lock)?;
+            println!(
+                "relocked {} application(s) -> {}",
+                lock.applications.len(),
+                path.display()
+            );
+        }
+    }
+
+    // Missing layer directories are recreated idempotently. `apply` never
+    // removes or rewrites existing data, so user data is preserved.
+    let plan = environment.plan()?;
+    let missing: Vec<&PathBuf> = plan
+        .applications
+        .iter()
+        .flat_map(|app| app.mounts.iter().map(|mount| &mount.host))
+        .filter(|path| !path.exists())
+        .collect();
+    if !options.dry_run {
+        environment.apply()?;
+    }
+    if options.dry_run {
+        if missing.is_empty() {
+            println!("environment layers: ready");
+        } else {
+            println!("would create {} layer director(ies)", missing.len());
+        }
+    } else if !missing.is_empty() {
+        println!("created {} layer director(ies)", missing.len());
+    }
+
+    let committed = environment.read_lock().ok();
+    let differences = committed
+        .as_ref()
+        .map(|lock| environment.verify(lock, false))
+        .transpose()?;
+    let drifted: std::collections::HashSet<&str> = differences
+        .as_ref()
+        .map(|items| items.iter().map(|item| item.application.as_str()).collect())
+        .unwrap_or_default();
+
+    let names: Vec<String> = match application {
+        Some(name) => vec![name.to_owned()],
+        None => environment.application_names().map(str::to_owned).collect(),
+    };
+
+    // A missing container CLI means "unknown", not "stopped". Never start
+    // something without observing whether it is already running.
+    let running = if runtime.cli_available() {
+        runtime.list().ok()
+    } else {
+        None
+    };
+
+    let mut unresolved = 0usize;
+    for name in &names {
+        let resolved = environment.resolve(name)?;
+        if committed.is_none() {
+            println!("{name}: blocked (no velink.lock; run velink lock)");
+            unresolved += 1;
+            continue;
+        }
+        if drifted.contains(name.as_str()) {
+            println!(
+                "{name}: blocked (manifest differs from velink.lock; run velink lock or repair --relock)"
+            );
+            unresolved += 1;
+            continue;
+        }
+        match resolved.runtime {
+            RuntimePlacement::LocalNative => {
+                println!("{name}: local-native (not managed by repair)");
+            }
+            RuntimePlacement::Remote => {
+                println!("{name}: remote (requires exkes; cannot repair here)");
+                unresolved += 1;
+            }
+            RuntimePlacement::LocalContainer => {
+                match running
+                    .as_ref()
+                    .map(|containers| containers.iter().any(|c| &c.application == name))
+                {
+                    Some(true) => println!("{name}: running"),
+                    Some(false) if options.dry_run => println!("{name}: would start"),
+                    Some(false) => {
+                        let spec = container_spec(&environment, name)?;
+                        let process = runtime.create(&spec)?;
+                        println!("{name}: started (pid {})", process.id);
+                    }
+                    None => {
+                        println!(
+                            "{name}: unknown ({} is not available; set VELINK_CONTAINER_BIN or install Rootless Podman)",
+                            runtime.binary_name()
+                        );
+                        unresolved += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(containers) = &running {
+        let mut stray_apps: Vec<&str> = containers
+            .iter()
+            .filter(|container| environment.application(&container.application).is_none())
+            .map(|container| container.application.as_str())
+            .collect();
+        stray_apps.sort_unstable();
+        stray_apps.dedup();
+        for stray in stray_apps {
+            if !options.strays {
+                println!("stray: {stray} (run repair --strays to stop)");
+                continue;
+            }
+            if options.dry_run {
+                println!("would stop stray {stray}");
+                continue;
+            }
+            for name in runtime.remove_by_application(stray)? {
+                println!("stopped stray {name}");
+            }
+        }
+    }
+
+    if unresolved > 0 {
+        return Err(CliError::RepairIncomplete(unresolved));
+    }
+    if !options.dry_run {
+        println!("repair complete");
+    }
+    Ok(())
 }
 
 fn stop(dir: &Path, application: Option<&str>, all: bool, stray: bool) -> Result<(), CliError> {
@@ -1657,6 +1867,263 @@ mod tests {
         assert_eq!(parse_browser("Firefox"), Some(BrowserKind::Firefox));
         assert_eq!(parse_browser("chromium"), Some(BrowserKind::Chromium));
         assert_eq!(parse_browser("webkit"), None);
+    }
+
+    /// Pin the editor image so `verify` and container launches pass.
+    fn pin_editor(workspace: &Path) {
+        let editor = workspace.join("applications/editor.yaml");
+        let text = std::fs::read_to_string(&editor).unwrap();
+        std::fs::write(
+            &editor,
+            text.replace(
+                "# digest: sha256:<64 hex characters>",
+                "digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+        )
+        .unwrap();
+    }
+
+    /// Container CLI stub whose `ps` output is read from a file, so a test
+    /// can change the observed running set between calls.
+    fn stub_state_runtime() -> (tempfile::TempDir, ContainerRuntime, PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let ps = directory.path().join("ps.txt");
+        let log = directory.path().join("calls.log");
+        std::fs::write(&ps, "").unwrap();
+        std::fs::write(&log, "").unwrap();
+        let stub = directory.path().join("podman-stub");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = ps ]; then cat '{}'; else printf '%s\\n' \"$*\" >> '{}';\nfi\nexit 0\n",
+                ps.display(),
+                log.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::File::open(&stub).unwrap().sync_all().unwrap();
+        let runtime =
+            ContainerRuntime::new(velink_runtime::ContainerConfig::new(stub.to_string_lossy()));
+        (directory, runtime, log)
+    }
+
+    #[test]
+    fn repair_parses_its_flags() {
+        let cli = Cli::try_parse_from([
+            "velink",
+            "repair",
+            "editor",
+            "--dry-run",
+            "--relock",
+            "--strays",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Repair {
+                application,
+                dry_run: true,
+                relock: true,
+                strays: true,
+            } if application.as_deref() == Some("editor")
+        ));
+    }
+
+    #[test]
+    fn repair_creates_layers_starts_missing_containers_and_is_idempotent() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("repair".to_owned())).unwrap();
+        pin_editor(workspace.path());
+        lock(workspace.path()).unwrap();
+
+        let (_directory, mut runtime, log) = stub_state_runtime();
+        repair_with(
+            workspace.path(),
+            Some("editor"),
+            RepairOptions::default(),
+            &mut runtime,
+        )
+        .unwrap();
+
+        for layer in [
+            "data/editor/workspace",
+            "configurations/editor/config",
+            ".velink/cache/editor/cache",
+        ] {
+            assert!(
+                workspace.path().join(layer).is_dir(),
+                "{layer} was not created"
+            );
+        }
+        // Wait for the stub `run` to finish so its log line is flushed.
+        wait_for_exit(&mut runtime);
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            calls.lines().any(|line| line.starts_with("run ")),
+            "{calls}"
+        );
+        assert!(calls.contains("--read-only"), "{calls}");
+        assert!(
+            calls.contains("docker.io/library/alpine@sha256:"),
+            "{calls}"
+        );
+
+        // The same repair against the now-running container changes nothing.
+        std::fs::write(
+            _directory.path().join("ps.txt"),
+            "abc123 velink-editor-1 velink.application=editor\n",
+        )
+        .unwrap();
+        repair_with(
+            workspace.path(),
+            Some("editor"),
+            RepairOptions::default(),
+            &mut runtime,
+        )
+        .unwrap();
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| line.starts_with("run "))
+                .count(),
+            1,
+            "{calls}"
+        );
+    }
+
+    #[test]
+    fn repair_preserves_user_data() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("repair".to_owned())).unwrap();
+        pin_editor(workspace.path());
+        lock(workspace.path()).unwrap();
+        apply(workspace.path(), false).unwrap();
+        let keep = workspace.path().join("data/editor/keep.txt");
+        std::fs::write(&keep, "precious").unwrap();
+
+        let (_directory, mut runtime, _log) = stub_state_runtime();
+        std::fs::write(
+            _directory.path().join("ps.txt"),
+            "abc123 velink-editor-1 velink.application=editor\n",
+        )
+        .unwrap();
+        repair_with(
+            workspace.path(),
+            Some("editor"),
+            RepairOptions::default(),
+            &mut runtime,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&keep).unwrap(), "precious");
+    }
+
+    #[test]
+    fn repair_blocks_stale_lock_and_relock_adopts_manifests() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("repair".to_owned())).unwrap();
+        pin_editor(workspace.path());
+        lock(workspace.path()).unwrap();
+        let browser = workspace.path().join("applications/browser.yaml");
+        let text = std::fs::read_to_string(&browser).unwrap();
+        std::fs::write(
+            &browser,
+            text.replace("https://example.com", "https://drifted.example"),
+        )
+        .unwrap();
+
+        let (directory, mut runtime, _log) = stub_state_runtime();
+        std::fs::write(
+            directory.path().join("ps.txt"),
+            "abc123 velink-editor-1 velink.application=editor\n",
+        )
+        .unwrap();
+        let error = repair_with(
+            workspace.path(),
+            None,
+            RepairOptions::default(),
+            &mut runtime,
+        )
+        .unwrap_err();
+        assert!(matches!(error, CliError::RepairIncomplete(1)), "{error:?}");
+
+        repair_with(
+            workspace.path(),
+            None,
+            RepairOptions {
+                relock: true,
+                ..RepairOptions::default()
+            },
+            &mut runtime,
+        )
+        .unwrap();
+        verify(workspace.path(), false).unwrap();
+    }
+
+    #[test]
+    fn repair_stops_strays_only_when_asked() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("repair".to_owned())).unwrap();
+        pin_editor(workspace.path());
+        lock(workspace.path()).unwrap();
+
+        let (directory, mut runtime, log) = stub_state_runtime();
+        std::fs::write(
+            directory.path().join("ps.txt"),
+            "abc123 velink-editor-1 velink.application=editor\n\
+             zzz999 velink-ghost-1 velink.application=ghost\n",
+        )
+        .unwrap();
+        repair_with(
+            workspace.path(),
+            Some("editor"),
+            RepairOptions::default(),
+            &mut runtime,
+        )
+        .unwrap();
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(!calls.contains("rm -f"), "{calls}");
+
+        repair_with(
+            workspace.path(),
+            Some("editor"),
+            RepairOptions {
+                strays: true,
+                ..RepairOptions::default()
+            },
+            &mut runtime,
+        )
+        .unwrap();
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("rm -f velink-ghost-1"), "{calls}");
+        assert!(!calls.contains("velink-editor-1"), "{calls}");
+    }
+
+    #[test]
+    fn repair_dry_run_changes_nothing() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("repair".to_owned())).unwrap();
+        pin_editor(workspace.path());
+        lock(workspace.path()).unwrap();
+
+        let (_directory, mut runtime, log) = stub_state_runtime();
+        repair_with(
+            workspace.path(),
+            Some("editor"),
+            RepairOptions {
+                dry_run: true,
+                ..RepairOptions::default()
+            },
+            &mut runtime,
+        )
+        .unwrap();
+        assert!(!workspace.path().join("data/editor").exists());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
     }
 
     fn canned_running(editor_running: bool) -> Option<Vec<RunningContainer>> {
