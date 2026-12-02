@@ -40,6 +40,9 @@ struct Frame {
     width: u16,
     height: u16,
     pixels: Vec<u32>,
+    /// Incremented whenever a rectangle is written, so the window only redraws
+    /// when something changed.
+    generation: u64,
 }
 struct Shared {
     session: RemoteSession,
@@ -179,6 +182,7 @@ async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> Result<
         width,
         height,
         pixels: vec![0; count],
+        generation: 0,
     })
 }
 
@@ -273,6 +277,7 @@ fn blit(frame: &mut Frame, x: usize, y: usize, width: usize, height: usize, pixe
         frame.pixels[destination..destination + width]
             .copy_from_slice(&pixels[source..source + width]);
     }
+    frame.generation = frame.generation.wrapping_add(1);
 }
 
 fn fill_tile(
@@ -798,7 +803,13 @@ fn display(state: State, send: mpsc::Sender<Vec<u8>>) -> Result<()> {
         send.try_send(message)
             .map_err(|e| format!("input queue: {e}"))
     };
+    let mut snapshot: Vec<u32> = Vec::new();
+    let mut presented = u64::MAX;
     while window.is_open() {
+        // Copy the framebuffer under the lock and present it after releasing it:
+        // minifb blocks until the frame is on screen, and holding the mutex there
+        // would stall the network reader.
+        let mut redraw = None;
         {
             let shared = state.lock().unwrap();
             match &shared.session.state {
@@ -810,14 +821,25 @@ fn display(state: State, send: mpsc::Sender<Vec<u8>>) -> Result<()> {
                     // A server-side resolution change keeps the same window and
                     // is scaled by minifb instead of being recreated.
                     dimensions = (*width, *height);
-                    window.update_with_buffer(
-                        &shared.frame.pixels,
-                        *width as usize,
-                        *height as usize,
-                    )?;
+                    if shared.frame.generation != presented {
+                        snapshot.clear();
+                        snapshot.extend_from_slice(&shared.frame.pixels);
+                        redraw = Some(shared.frame.generation);
+                    }
                 }
-                _ => window.update(),
+                _ => {}
             }
+        }
+        match redraw {
+            Some(generation) => {
+                window.update_with_buffer(
+                    &snapshot,
+                    dimensions.0 as usize,
+                    dimensions.1 as usize,
+                )?;
+                presented = generation;
+            }
+            None => window.update(),
         }
         if dimensions == (0, 0) {
             continue;
