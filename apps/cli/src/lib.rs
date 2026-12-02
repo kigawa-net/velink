@@ -56,6 +56,13 @@ pub enum Command {
         #[arg(long)]
         detach: bool,
     },
+    /// Stop running containers for an application.
+    Stop {
+        application: String,
+        /// Stop containers for every application in the workspace.
+        #[arg(long)]
+        all: bool,
+    },
     /// Create, restore or list environment snapshots.
     Snapshot {
         #[command(subcommand)]
@@ -170,6 +177,7 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
             application,
             detach,
         } => run(&cli.dir, &application, detach),
+        Command::Stop { application, all } => stop(&cli.dir, &application, all),
         Command::Snapshot { command } => snapshot(&cli.dir, command),
         Command::Rollback { to } => rollback(&cli.dir, to),
         Command::Export { file } => export(&cli.dir, &file),
@@ -400,6 +408,50 @@ fn with_wayland(spec: LaunchSpec) -> LaunchSpec {
     spec.with_env("WAYLAND_DISPLAY", &display)
         .with_env("XDG_RUNTIME_DIR", "/run/velink")
         .with_mount(MountSpec::new(socket, target).read_only(false))
+}
+
+fn stop(dir: &Path, application: &str, all: bool) -> Result<(), CliError> {
+    use velink_env::RuntimePlacement;
+
+    let environment = Environment::load(dir)?;
+    let mut targets: Vec<String> = if all {
+        environment.application_names().map(str::to_owned).collect()
+    } else {
+        // Resolve first so unknown applications fail before touching runtimes.
+        let resolved = environment.resolve(application)?;
+        if !matches!(resolved.runtime, RuntimePlacement::LocalContainer) {
+            return Err(CliError::Message(format!(
+                "{application} does not use the container runtime"
+            )));
+        }
+        vec![application.to_owned()]
+    };
+    targets.sort();
+    targets.dedup();
+
+    let config = velink_runtime::ContainerConfig::from_env();
+    if !velink_runtime::container::cli_available(&config) {
+        return Err(CliError::Message(format!(
+            "{} is not installed; set VELINK_CONTAINER_BIN or install Rootless Podman",
+            config.binary
+        )));
+    }
+    let runtime = ContainerRuntime::from_env();
+    let mut stopped = 0;
+    for target in &targets {
+        let resolved = environment.resolve(target)?;
+        if !matches!(resolved.runtime, RuntimePlacement::LocalContainer) {
+            continue;
+        }
+        for name in runtime.remove_by_application(target)? {
+            println!("stopped {name}");
+            stopped += 1;
+        }
+    }
+    if stopped == 0 {
+        println!("no running containers");
+    }
+    Ok(())
 }
 
 fn wait_for_exit(runtime: &mut dyn RuntimeProvider) {
@@ -849,6 +901,47 @@ mod tests {
                 command: SnapshotCommand::List
             }
         ));
+    }
+
+    #[test]
+    fn stop_parses_application_and_all() {
+        let cli = Cli::try_parse_from(["velink", "stop", "editor"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Stop {
+                application,
+                all: false
+            } if application == "editor"
+        ));
+        let cli = Cli::try_parse_from(["velink", "stop", "--all", "ignored"]).unwrap();
+        assert!(matches!(cli.command, Command::Stop { all: true, .. }));
+    }
+
+    #[test]
+    fn stop_rejects_non_container_applications() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("st".to_owned())).unwrap();
+        let result = stop(workspace.path(), "browser", false);
+        assert!(matches!(result, Err(CliError::Message(_))));
+        let result = stop(workspace.path(), "missing", false);
+        assert!(matches!(result, Err(CliError::Env(_))));
+    }
+
+    #[test]
+    fn stop_without_a_container_cli_is_actionable() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("st".to_owned())).unwrap();
+        let key = "VELINK_CONTAINER_BIN";
+        let previous = std::env::var_os(key);
+        unsafe { std::env::set_var(key, "/nonexistent-podman") };
+        let result = stop(workspace.path(), "editor", false);
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        assert!(matches!(result, Err(CliError::Message(_))));
     }
 
     #[test]

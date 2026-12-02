@@ -145,6 +145,36 @@ impl ContainerRuntime {
             .stderr(Stdio::null())
             .status();
     }
+
+    /// Stop every running container that carries the application's label.
+    /// Returns the stopped container names. Missing CLI or daemon errors
+    /// surface as errors here, unlike the best-effort cleanup in `stop`.
+    pub fn remove_by_application(&self, application: &str) -> Result<Vec<String>, RuntimeError> {
+        let mut removed = Vec::new();
+        for container in self
+            .list()?
+            .into_iter()
+            .filter(|container| container.application == application)
+        {
+            let output = std::process::Command::new(&self.config.binary)
+                .args(["rm", "-f", &container.name])
+                .stdin(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|error| {
+                    RuntimeError::Backend(format!("could not stop {}: {error}", container.name))
+                })?;
+            if !output.status.success() {
+                return Err(RuntimeError::Backend(format!(
+                    "could not stop {}: {}",
+                    container.name,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+            removed.push(container.name);
+        }
+        Ok(removed)
+    }
 }
 
 impl RuntimeProvider for ContainerRuntime {
@@ -465,5 +495,48 @@ mod tests {
         }
         let runtime = ContainerRuntime::new(ContainerConfig::new(stub.to_string_lossy()));
         assert!(matches!(runtime.list(), Err(RuntimeError::Backend(_))));
+    }
+
+    /// Stub answering `ps` with canned output and recording `rm` targets.
+    fn stub_ps_rm_bin(ps: &str) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let stub = directory.path().join("podman-stub");
+        let log = directory.path().join("rm.log");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = ps ]; then printf '%s' '{ps}'; else printf '%s\\n' \"$@\" >> {};\nfi\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        (directory, stub, log)
+    }
+
+    #[test]
+    fn remove_by_application_stops_only_its_own_containers() {
+        let (_directory, stub, log) = stub_ps_rm_bin(
+            "abc123 velink-editor-9 velink.application=editor\n\
+             def456 velink-browser-2 velink.application=browser\n",
+        );
+        let runtime = ContainerRuntime::new(ContainerConfig::new(stub.to_string_lossy()));
+        let removed = runtime.remove_by_application("editor").unwrap();
+        assert_eq!(removed, vec!["velink-editor-9".to_owned()]);
+        let recorded = std::fs::read_to_string(&log).unwrap();
+        assert!(recorded.contains("velink-editor-9"), "{recorded}");
+        assert!(!recorded.contains("velink-browser-2"), "{recorded}");
+    }
+
+    #[test]
+    fn remove_by_application_is_a_no_op_when_nothing_runs() {
+        let (_directory, stub, log) = stub_ps_rm_bin("");
+        let runtime = ContainerRuntime::new(ContainerConfig::new(stub.to_string_lossy()));
+        assert!(runtime.remove_by_application("editor").unwrap().is_empty());
+        assert!(!log.exists());
     }
 }

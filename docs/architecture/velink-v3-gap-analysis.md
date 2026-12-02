@@ -379,6 +379,9 @@ v2.1 は履歴として保持し、新規の設計・実装では v3 を参照�
 出口条件: DEMO 06 の「Digest を並べて一致を言う」は `status`（人手表示と
 `--json`）で到達。残りはイメージ署名検証（Cosign、SE-09 / RP-09）と
 自動修復（RC-03 / RC-04）。
+追記: ライフサイクルの欠けとして `velink stop`（SS-06 の CLI 対応、CL-14）を
+追加。`stop <app>` / `stop --all` で稼働コンテナを停止・削除する。
+`status --json` は CL-15 として要件化した。
 
 ### M4. Remote / exkes 統合
 

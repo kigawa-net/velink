@@ -584,6 +584,8 @@ Manifest は望ましい環境を定義し、Lockfile は解決済みの環境�
 | CL-11 | `velink export` / `import` | 環境のエクスポート・インポート | P1 |
 | CL-12 | `velink rollback` | 環境構成のロールバック | P1 |
 | CL-13 | 終了コードと機械可読出力 | CI / 自動化向け | P1 |
+| CL-14 | `velink stop` | アプリケーションの停止（SS-06 の CLI 対応） | P1 |
+| CL-15 | `velink status` | 望ましい状態・Lockfile・稼働状態の表示 | P1 |
 
 ### 4.17 exkes 統合
 
