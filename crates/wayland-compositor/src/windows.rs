@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use velink_core::BrowserKind;
 use velink_ipc::{Browser, Frame, FrameHeader, PixelFormat, WindowInfo};
-use velink_runtime::{LaunchSpec, LocalNativeRuntime, RuntimeProvider};
+use velink_runtime::{
+    ContainerRuntime, LaunchSpec, LocalNativeRuntime, MountSpec, RuntimeProvider,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum CompositorCommand {
@@ -277,6 +279,14 @@ impl WindowTable {
     }
 }
 
+/// Locate the virtual display socket without exposing the host socket path
+/// to the caller. Returns `None` when the socket is not (yet) visible.
+fn wayland_socket(display: &str) -> Option<std::path::PathBuf> {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let socket = std::path::PathBuf::from(runtime_dir).join(display);
+    socket.exists().then_some(socket)
+}
+
 /// State shared by the Wayland event loop, the IPC server and launchers.
 pub struct Shared {
     table: Mutex<WindowTable>,
@@ -285,6 +295,7 @@ pub struct Shared {
     host_clipboard: Mutex<(u64, String)>,
     cursor: Mutex<String>,
     runtime: Mutex<Box<dyn RuntimeProvider>>,
+    containers: Mutex<ContainerRuntime>,
 }
 
 impl Default for Shared {
@@ -302,6 +313,7 @@ impl Shared {
             host_clipboard: Mutex::new((0, String::new())),
             cursor: Mutex::new("default".to_owned()),
             runtime: Mutex::new(Box::new(LocalNativeRuntime::new())),
+            containers: Mutex::new(ContainerRuntime::from_env()),
         }
     }
 
@@ -385,6 +397,7 @@ impl Shared {
 
     fn reap(&self) {
         self.runtime.lock().expect("runtime provider").reap();
+        self.containers.lock().expect("container runtime").reap();
     }
 
     pub fn list_windows(&self) -> Vec<WindowInfo> {
@@ -398,6 +411,56 @@ impl Shared {
 
     pub fn terminate_browsers(&self) {
         self.runtime.lock().expect("runtime provider").stop_all();
+        self.containers
+            .lock()
+            .expect("container runtime")
+            .stop_all();
+    }
+
+    /// Start an OCI application from a pinned image on the virtual display.
+    ///
+    /// Returns the launch request ID, which the first window binds to exactly
+    /// like a browser launch. The container only ever sees the virtual
+    /// display: the host Wayland socket is never passed through.
+    pub fn launch_container(
+        &self,
+        application: &str,
+        image: &str,
+        command: &[String],
+    ) -> io::Result<u64> {
+        let display = self.wayland_display();
+        if display.is_empty() {
+            return Err(io::Error::other("Wayland display is not ready"));
+        }
+        let launch = {
+            let mut table = self.table.lock().expect("window table");
+            table.request_launch()
+        };
+        let mut spec = LaunchSpec::oci(application, image, command.to_vec())
+            .with_env("WAYLAND_DISPLAY", display.clone())
+            .with_env("XDG_RUNTIME_DIR", "/run/velink");
+        if let Some(socket) = wayland_socket(&display) {
+            let target = std::path::PathBuf::from(format!("/run/velink/{display}"));
+            spec = spec.with_mount(MountSpec::new(socket, target));
+        }
+        let created = self
+            .containers
+            .lock()
+            .expect("container runtime")
+            .create(&spec);
+        match created {
+            Ok(_) => {
+                self.reap();
+                Ok(launch)
+            }
+            Err(error) => {
+                self.table
+                    .lock()
+                    .expect("window table")
+                    .cancel_launch(launch);
+                Err(io::Error::other(error.to_string()))
+            }
+        }
     }
 
     pub fn open_window(&self) -> u64 {
@@ -574,6 +637,7 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use velink_runtime::ContainerConfig;
 
     #[test]
     fn windows_bind_to_pending_launches_in_order() {
@@ -595,6 +659,93 @@ mod tests {
         table.cancel_launch(launch);
         table.open_window();
         assert_eq!(table.list()[0].launch, None);
+    }
+
+    /// A fake container CLI that records its arguments instead of running a
+    /// container. Lets the compositor path be tested without Podman.
+    fn stub_container_bin(log: &std::path::Path) -> std::path::PathBuf {
+        let dir = log.parent().unwrap().join("bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let stub = dir.join("podman-stub");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\nprintf 'WAYLAND_DISPLAY=%s\\n' \"$WAYLAND_DISPLAY\" >> {}\n",
+                log.display(),
+                log.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        stub
+    }
+
+    #[test]
+    fn container_launches_reach_the_container_cli() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("args.log");
+        let stub = stub_container_bin(&log);
+        let shared = Shared::new();
+        // Point this instance at the stub without affecting other tests that
+        // construct their own Shared.
+        *shared.containers.lock().expect("container runtime") =
+            ContainerRuntime::new(ContainerConfig::new(stub.to_string_lossy()));
+        shared.set_wayland_display("wayland-99");
+
+        let image = "example.com/editor@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let launch = shared
+            .launch_container("editor", image, &["/bin/editor".to_owned()])
+            .unwrap();
+        assert!(launch > 0);
+
+        // The stub exits immediately; wait for it, then check the log.
+        let mut collected = 0;
+        for _ in 0..100 {
+            collected += shared.containers.lock().expect("runtime").reap().len();
+            if collected > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(collected, 1);
+        let recorded = std::fs::read_to_string(&log).unwrap();
+        assert!(recorded.contains(image), "{recorded}");
+        assert!(recorded.contains("--read-only"), "{recorded}");
+        assert!(recorded.contains("--network=none"), "{recorded}");
+        assert!(
+            recorded.contains("WAYLAND_DISPLAY=wayland-99"),
+            "{recorded}"
+        );
+    }
+
+    #[test]
+    fn unpinned_container_images_are_rejected_before_spawning() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("args.log");
+        let stub = stub_container_bin(&log);
+        let shared = Shared::new();
+        *shared.containers.lock().expect("container runtime") =
+            ContainerRuntime::new(ContainerConfig::new(stub.to_string_lossy()));
+        shared.set_wayland_display("wayland-99");
+
+        let result = shared.launch_container("editor", "example.com/editor:latest", &[]);
+        assert!(result.is_err());
+        assert!(!log.exists(), "stub must not run for unpinned images");
+    }
+
+    #[test]
+    fn container_launches_need_a_display() {
+        let shared = Shared::new();
+        let result = shared.launch_container(
+            "editor",
+            "example.com/editor@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            &[],
+        );
+        assert!(result.is_err());
     }
 
     #[test]

@@ -111,6 +111,14 @@ pub enum Request {
         browser: Browser,
         url: String,
     },
+    /// Start an OCI application from a pinned image. The image must carry a
+    /// `repository@sha256:<hex>` digest; the compositor rejects anything else.
+    /// The new window binds to the returned launch ID like a browser launch.
+    LaunchContainer {
+        application: String,
+        image: String,
+        command: Vec<String>,
+    },
     GetFrame {
         window: u64,
     },
@@ -395,6 +403,20 @@ fn unexpected(response: &Response) -> io::Error {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn container_launches_round_trip() {
+        let request = Request::LaunchContainer {
+            application: "editor".into(),
+            image: "example.com/editor@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+            command: vec!["/bin/editor".into()],
+        };
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, &request, &[]).unwrap();
+        let (decoded, payload): (Request, Vec<u8>) = read_message(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(decoded, request);
+        assert!(payload.is_empty());
+    }
 
     #[test]
     fn messages_round_trip_without_payload() {

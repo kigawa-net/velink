@@ -150,9 +150,14 @@ impl RuntimeProvider for ContainerRuntime {
         let name = self.container_name(&spec.application);
         let args = self.arguments(spec, &name)?;
         for mount in &spec.mounts {
-            std::fs::create_dir_all(&mount.host).map_err(|error| {
-                RuntimeError::Backend(format!("{}: {error}", mount.host.display()))
-            })?;
+            // The host side usually needs its directory created (workspace,
+            // config, cache). Skip it when something already exists there, so
+            // file mounts such as the Wayland socket are left alone.
+            if !mount.host.exists() {
+                std::fs::create_dir_all(&mount.host).map_err(|error| {
+                    RuntimeError::Backend(format!("{}: {error}", mount.host.display()))
+                })?;
+            }
         }
         let stderr = if std::env::var_os("VELINK_CONTAINER_LOG").is_some() {
             Stdio::inherit()
