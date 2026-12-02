@@ -321,6 +321,19 @@ impl Shell {
 
     fn shutdown_runtime(&mut self) {
         self.audit.log("runtime_stop", "local");
+        self.drop_session();
+        self.toast("Browser runtime stopped; reopen tabs to apply settings".to_owned());
+    }
+
+    /// The compositor session died (or is being shut down): drop the IPC
+    /// connection and every ID that belongs to it.
+    ///
+    /// Window, surface, texture, focus and pending-launch IDs come from the
+    /// dead compositor, whose numbering restarts at 1. They must never
+    /// address windows of a future session, or input and frames would go to
+    /// unrelated applications. Tabs stay open but marked closed until the
+    /// user relaunches them.
+    fn drop_session(&mut self) {
         self.session = None;
         self.textures.clear();
         self.last_resize.clear();
@@ -330,19 +343,19 @@ impl Shell {
         self.sent_modifiers = [false; 4];
         self.pointer_inside = false;
         self.pending_launches.clear();
-        let tabs: Vec<TabId> = self
+        self.ime_composing = false;
+        let ids: Vec<WorkspaceId> = self
             .workspaces
             .iter()
-            .flat_map(|workspace| {
-                workspace.browser.tabs().filter_map(|tab| {
-                    matches!(tab.target, ContentTarget::ExternalBrowser { .. }).then_some(tab.id)
-                })
-            })
+            .map(|workspace| workspace.id)
             .collect();
-        for tab in tabs {
-            self.closed_tabs.insert(tab);
+        for id in ids {
+            if let Some(workspace) = self.workspaces.get_mut(id) {
+                for tab in workspace.browser.invalidate_runtime_bindings() {
+                    self.closed_tabs.insert(tab);
+                }
+            }
         }
-        self.toast("Browser runtime stopped; reopen tabs to apply settings".to_owned());
     }
 
     fn draw_settings(&mut self, ctx: &egui::Context) {
@@ -648,7 +661,7 @@ impl Shell {
         {
             Ok(launch) => launch,
             Err(error) => {
-                self.session = None;
+                self.drop_session();
                 self.toast(format!(
                     "Could not start {}: {error}",
                     browser_name(browser)
@@ -722,7 +735,7 @@ impl Shell {
         {
             Ok(launch) => launch,
             Err(error) => {
-                self.session = None;
+                self.drop_session();
                 self.toast(format!("Could not start {}: {error}", browser_name(kind)));
                 return;
             }
@@ -1070,7 +1083,7 @@ impl Shell {
                     self.toast(format!("Navigating to {url}"));
                 }
                 Err(error) => {
-                    self.session = None;
+                    self.drop_session();
                     self.toast(format!("Navigation failed: {error}"));
                 }
             }
@@ -1385,11 +1398,8 @@ impl Shell {
         let windows = match session.client().list_windows() {
             Ok(windows) => windows,
             Err(error) => {
-                self.session = None;
+                self.drop_session();
                 drop(session);
-                self.input_focus = None;
-                self.sent_modifiers = [false; 4];
-                self.pointer_inside = false;
                 self.toast(format!("Browser runtime stopped: {error}"));
                 return;
             }
@@ -1429,7 +1439,11 @@ impl Shell {
                 None => windows.iter().find(|window| window.launch == Some(launch)),
             };
             let Some(window) = window else {
-                if window_id.is_some() {
+                // No matching window: either the binding died with its
+                // session (drop_session clears it and marks the tab closed)
+                // or the launch is still in flight. Only keep waiting while
+                // the launch is pending; otherwise the tab can never bind.
+                if window_id.is_some() || !self.pending_launches.contains_key(&tab_id) {
                     self.closed_tabs.insert(tab_id);
                 }
                 continue;
@@ -1483,11 +1497,8 @@ impl Shell {
         }
 
         if let Some(message) = failure {
-            self.session = None;
+            self.drop_session();
             drop(session);
-            self.input_focus = None;
-            self.sent_modifiers = [false; 4];
-            self.pointer_inside = false;
             self.toast(format!("Browser runtime stopped: {message}"));
             return;
         }
@@ -1932,10 +1943,7 @@ impl Shell {
         }
 
         if session.client().batch(&requests).is_err() {
-            self.input_focus = None;
-            self.sent_modifiers = [false; 4];
-            self.pointer_inside = false;
-            self.session = None;
+            self.drop_session();
         } else {
             self.session = Some(session);
             self.pointer_inside = pointer_inside;

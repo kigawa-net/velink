@@ -135,8 +135,12 @@ UI の骨格は v3 構想とほぼ一致している。不足は **Terminal / AI
 | Checkpoint | ⬜ | 未対応 |
 
 v2 追記が定義する `runtime_generation` / `session_epoch` / `connection_epoch` /
-`display_epoch` / `focus_epoch` のうち、実装されているのは**フレームの generation のみ**。
-入力イベントに世代は付いておらず、再接続時の古い入力破棄は保証されない。
+`display_epoch` / `focus_epoch` のうち、フレームの generation に加え、
+セッション世代の無効化を実装した（`drop_session`）。
+compositor の再起動でウィンドウ番号は 1 から振り直されるため、
+死んだセッションの window / surface / texture / focus / pending-launch ID を
+すべて破棄し、タブは再起動対象として closed に戻す。
+ID 単調増加と不明ウィンドウ入力破棄と合わせ、古い入力が別窓へ届かない。
 
 ### 2.8 実行モード（第11章）
 
@@ -280,10 +284,10 @@ DEMO 01 / 05 / 06 は宣言モデルとコンテナ Runtime が揃うまで不�
 4. **再現性の検証手段が無い**
    イメージ Digest、設定 Digest、データ整合性を出す仕組みが無い。DEMO 06 の前提。
 
-5. **セッション所有権が曖昧**
-   v2 追記の状態モデルは文書だけで、Runtime / GUI Session / Connection / Window /
-   Stream の状態機械がコードに無い。特に `focus_epoch` が無く、再接続時の古い入力破棄を
-   保証できない。
+5. **セッション所有権の明確化（対応済み）**
+   v2 追記の状態モデルに基づき、セッション断で compositor 由来の ID をすべて
+   無効化する（`drop_session`）。`focus_epoch` 相当としてフォーカスも破棄し、
+   再接続時の古い入力破棄を保証する。完全な世代カウンタは将来の VDSP で扱う。
 
 6. **GPU / 映像転送が初期実装のまま**
    コンテンツは SHM → CPU コピー → egui テクスチャ。DMA-BUF も H.264 も無い。

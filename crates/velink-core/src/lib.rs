@@ -445,6 +445,31 @@ impl BrowserState {
         self.layout.as_ref()
     }
 
+    /// Drop every runtime binding (window/surface IDs) without closing tabs.
+    ///
+    /// Window numbers belong to the dead compositor session: a replacement
+    /// session restarts numbering from 1, so a stale ID could address an
+    /// unrelated window. Returns the affected tab IDs so the UI can mark
+    /// them closed until the user relaunches them.
+    pub fn invalidate_runtime_bindings(&mut self) -> Vec<TabId> {
+        let mut invalidated = Vec::new();
+        for tab in self.tabs.values_mut() {
+            if let ContentTarget::ExternalBrowser {
+                window_id,
+                surface_id,
+                ..
+            } = &mut tab.target
+            {
+                if window_id.is_some() || surface_id.is_some() {
+                    *window_id = None;
+                    *surface_id = None;
+                    invalidated.push(tab.id);
+                }
+            }
+        }
+        invalidated
+    }
+
     pub fn add_tab(&mut self, tab: Tab) -> Result<(), ModelError> {
         if self.tabs.contains_key(&tab.id) {
             return Err(ModelError::DuplicateTab);
@@ -755,6 +780,43 @@ mod tests {
             layout.split_leaf(TabId(9), TabId(2), SplitAxis::Vertical, 0.5),
             Err(ModelError::UnknownTab)
         );
+    }
+
+    #[test]
+    fn invalidating_bindings_keeps_tabs_but_drops_windows() {
+        let mut state = BrowserState::default();
+        state.add_tab(internal_tab(1, "https://a.example")).unwrap();
+        state
+            .add_tab(Tab {
+                id: TabId(2),
+                content_id: ContentId(2),
+                title: "browser".into(),
+                target: ContentTarget::ExternalBrowser {
+                    launch_request_id: LaunchRequestId(7),
+                    runtime_instance_id: RuntimeInstanceId(1),
+                    session_id: None,
+                    window_id: Some(ManagedWindowId(3)),
+                    surface_id: Some(SurfaceId(3)),
+                    url: "https://example.com/".into(),
+                    browser: Some(BrowserKind::Firefox),
+                },
+            })
+            .unwrap();
+        let invalidated = state.invalidate_runtime_bindings();
+        assert_eq!(invalidated, vec![TabId(2)]);
+        // Tabs stay; only the dead runtime's IDs are gone.
+        assert_eq!(state.tabs_in_order().len(), 2);
+        let target = &state.tab(TabId(2)).unwrap().target;
+        assert!(matches!(
+            target,
+            ContentTarget::ExternalBrowser {
+                window_id: None,
+                surface_id: None,
+                ..
+            }
+        ));
+        // Second call is a no-op: nothing left to invalidate.
+        assert!(state.invalidate_runtime_bindings().is_empty());
     }
 
     #[test]
