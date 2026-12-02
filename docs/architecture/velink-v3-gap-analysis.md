@@ -346,15 +346,24 @@ v2.1 は履歴として保持し、新規の設計・実装では v3 を参照�
 `export` → 別ディレクトリ `import` → `verify` が relock なしで通ることを確認した。
 改ざん検出（終了コード 1 と Digest 差分表示）も確認した。
 
-### M2. Rootless Podman による GUI コンテナ
+### M2. Rootless Podman による GUI コンテナ（配線完了: `ef45272`、実機確認は残る）
 
-- 読み取り専用 rootfs、`/workspace` / `/config` / `/cache` の分離。
-- 仮想 Wayland Socket をコンテナへ渡し、ウィンドウを既存 Compositor に登録。
-- `velink apply` でコンテナを作り直せるようにする（DEMO 01 / 05 の原型）。
-- Snap 回避やブラウザ検出はコンテナ内に移す。
+- 読み取り専用 rootfs、`/workspace` / `/config` / `/cache` の分離（M1 の `ContainerRuntime`）。
+- 仮想 Wayland Socket をコンテナへ渡す配線を実装。compositor の `LaunchContainer`
+  IPC が `ContainerRuntime` へ流れる。渡すのは `WAYLAND_DISPLAY` と仮想ソケットの
+  マウントのみで、ホストソケットは渡さない。shell は新規トップレベルを自動で
+  タブ化するため、表示側の変更は不要。
+- `velink run`（CLI）がマニフェストから直接コンテナを起動できる。
+- 未固定イメージは起動前に拒否し、保留中の launch を残さない。
+- 検証: stub コンテナ CLI による単体テストと、実 compositor バイナリを起動して
+  IPC で `LaunchContainer` を送る E2E テストが通る。`velink run --detach` の
+  生成コマンドライン（`--read-only`、`--network=none`、3 マウント、固定 Digest）
+  を stub で確認した。
+- 残り: Podman 実機での GUI アプリ起動と画面表示の確認（この環境に Podman が
+  ないため未実施）。Compositor 起動中の `stop_all` は両ランタイムを停止する。
 
 出口条件: ホストにアプリを入れずに、定義から GUI アプリが 1 つ起動し、
-削除 → 再作成で同じ画面状態に戻る。
+削除 → 再作成で同じ画面状態に戻る。→ 配線は完了、実機確認が残る。
 
 ### M3. 再現性とスナップショット
 
