@@ -21,6 +21,15 @@ const LOCK_FILE: &str = "velink.lock";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LockedEnv {
+    pub name: String,
+    /// Where the value comes from at run time: `literal`,
+    /// `env:<VAR>` or `file:<workspace-relative path>`. Never a value.
+    pub source: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LockedApplication {
     pub manifest_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -29,6 +38,10 @@ pub struct LockedApplication {
     pub config_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_digest: Option<String>,
+    /// Environment declarations without values. The lockfile must never
+    /// contain secrets (EC-12); values are resolved at `velink run` time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<LockedEnv>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +117,9 @@ pub enum DifferenceKind {
     MissingInWorkspace,
     UnpinnedImage,
     InvalidDigest,
+    /// A secret-looking variable carries an inline value. Move it to
+    /// `valueFrom.env` or `valueFrom.file` (EC-12).
+    SecretValue,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,6 +293,16 @@ impl Environment {
                 .and_then(|image| image.digest.clone());
             let config_digest = digest_dir(&self.root.join("configurations").join(name))?;
             let data_digest = digest_dir(&self.root.join("data").join(name))?;
+            let env = loaded
+                .manifest
+                .spec
+                .env
+                .iter()
+                .map(|var| LockedEnv {
+                    name: var.name.clone(),
+                    source: env_source(var),
+                })
+                .collect();
             applications.insert(
                 name.clone(),
                 LockedApplication {
@@ -284,6 +310,7 @@ impl Environment {
                     image_digest,
                     config_digest,
                     data_digest,
+                    env,
                 },
             );
             platform.get_or_insert_with(|| {
@@ -420,6 +447,52 @@ impl Environment {
                     }),
                 }
             }
+            // Environment declarations (names and sources, never values).
+            let current_env: Vec<LockedEnv> = loaded
+                .manifest
+                .spec
+                .env
+                .iter()
+                .map(|var| LockedEnv {
+                    name: var.name.clone(),
+                    source: env_source(var),
+                })
+                .collect();
+            if let Some(expected) = lock
+                .applications
+                .get(name)
+                .map(|locked| locked.env.clone())
+                .filter(|locked| !locked.is_empty() || !current_env.is_empty())
+            {
+                let render = |env: &[LockedEnv]| {
+                    env.iter()
+                        .map(|entry| format!("{}={}", entry.name, entry.source))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                if expected != current_env {
+                    differences.push(Difference {
+                        application: name.clone(),
+                        field: "env",
+                        expected: Some(render(&expected)),
+                        actual: Some(render(&current_env)),
+                        kind: DifferenceKind::Changed,
+                    });
+                }
+            }
+            // Inline values for secret-looking names fail verification.
+            // Secrets must arrive via valueFrom at run time (EC-12).
+            for var in &loaded.manifest.spec.env {
+                if var.value.is_some() && crate::manifest::is_secret_name(&var.name) {
+                    differences.push(Difference {
+                        application: name.clone(),
+                        field: "env",
+                        expected: Some(format!("{}.valueFrom", var.name)),
+                        actual: Some(format!("{}.value inline", var.name)),
+                        kind: DifferenceKind::SecretValue,
+                    });
+                }
+            }
         }
 
         differences.sort_by(|left, right| {
@@ -463,9 +536,15 @@ impl Environment {
         }
 
         // Level 2: configuration digest and container permissions/runtime.
+        // Environment declarations and inline secrets are configuration:
+        // a leaked or drifted secret fails this level (EC-12, RP-04).
         let mut level2: Vec<String> = differences
             .iter()
-            .filter(|difference| difference.field == "configDigest")
+            .filter(|difference| {
+                difference.field == "configDigest"
+                    || difference.field == "env"
+                    || matches!(difference.kind, DifferenceKind::SecretValue)
+            })
             .map(describe_difference)
             .collect();
         for (name, loaded) in &self.applications {
@@ -647,6 +726,62 @@ impl Environment {
             read_only_root: spec.runtime.read_only_root_filesystem,
             network: spec.permissions.network.clone(),
         })
+    }
+
+    /// Environment values for `velink run`, resolved on this machine.
+    ///
+    /// Inline `value`s are taken as-is. `valueFrom.env` reads a host
+    /// environment variable and `valueFrom.file` reads a workspace-relative
+    /// file. Values never come from the manifest text beyond literals, and
+    /// never from the lockfile (EC-12).
+    pub fn resolve_env(&self, name: &str) -> Result<Vec<(String, String)>, EnvError> {
+        self.resolve_env_with(name, &|key| std::env::var(key).ok())
+    }
+
+    /// [`resolve_env`](Self::resolve_env) with an injected host lookup, so
+    /// tests do not depend on (or mutate) process-global environment.
+    pub fn resolve_env_with(
+        &self,
+        name: &str,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Vec<(String, String)>, EnvError> {
+        let loaded = self
+            .applications
+            .get(name)
+            .ok_or_else(|| EnvError::NotFound(format!("unknown application {name}")))?;
+        let mut resolved = Vec::new();
+        for var in &loaded.manifest.spec.env {
+            if let Some(value) = &var.value {
+                resolved.push((var.name.clone(), value.clone()));
+            } else if let Some(from) = &var.value_from {
+                if let Some(key) = &from.env {
+                    match lookup(key) {
+                        Some(value) => resolved.push((var.name.clone(), value)),
+                        None => {
+                            return Err(EnvError::Invalid(format!(
+                                "{name}: env.{} needs host variable {key} \
+                                 (export {key}=... before `velink run`)",
+                                var.name
+                            )));
+                        }
+                    }
+                } else if let Some(file) = &from.file {
+                    let path =
+                        crate::signature::resolve_key(&self.root, file).ok_or_else(|| {
+                            EnvError::Invalid(format!(
+                                "{name}: env.{} file {file:?} must be a file inside the workspace",
+                                var.name
+                            ))
+                        })?;
+                    let content = fs::read_to_string(&path)?;
+                    resolved.push((
+                        var.name.clone(),
+                        content.trim_end_matches(['\r', '\n']).to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(resolved)
     }
 
     /// Collect every declared image signature requirement.
@@ -898,6 +1033,24 @@ fn describe_difference(difference: &Difference) -> String {
             "{}.{} differs from velink.lock",
             difference.application, difference.field
         ),
+        DifferenceKind::SecretValue => format!(
+            "{}.{} carries a secret inline; use valueFrom.env or valueFrom.file",
+            difference.application, difference.field
+        ),
+    }
+}
+
+/// Lockfile source label for an env declaration. Values never appear here.
+fn env_source(var: &crate::manifest::EnvVar) -> String {
+    if var.value.is_some() {
+        return "literal".to_owned();
+    }
+    match var.value_from.as_ref() {
+        Some(from) if from.env.is_some() => {
+            format!("env:{}", from.env.as_deref().unwrap_or_default())
+        }
+        Some(from) => format!("file:{}", from.file.as_deref().unwrap_or_default()),
+        None => "literal".to_owned(),
     }
 }
 
@@ -1244,5 +1397,219 @@ spec:
             environment.read_lock().unwrap().runtime.runtime_api,
             RUNTIME_API
         );
+    }
+
+    fn write_env_sample(root: &Path) {
+        fs::create_dir_all(root.join("applications")).unwrap();
+        fs::create_dir_all(root.join("secrets")).unwrap();
+        fs::write(
+            root.join("workspace.yaml"),
+            r#"
+apiVersion: velink.io/v1alpha1
+kind: Workspace
+metadata:
+  name: development
+spec:
+  applications:
+    - ref: applications/app.yaml
+"#,
+        )
+        .unwrap();
+        fs::write(root.join("secrets/db.txt"), "s3cr3t\n").unwrap();
+        fs::write(
+            root.join("applications/app.yaml"),
+            r#"
+apiVersion: velink.io/v1alpha1
+kind: Application
+metadata:
+  name: app
+spec:
+  runtime:
+    placement: local-container
+  image:
+    repository: docker.io/library/alpine
+    digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+  command: ["/bin/sh"]
+  env:
+    - name: LOG_LEVEL
+      value: debug
+    - name: API_TOKEN
+      valueFrom:
+        env: TEST_VELINK_API_TOKEN
+    - name: DB_PASSWORD
+      valueFrom:
+        file: secrets/db.txt
+"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn env_declarations_lock_without_values() {
+        let directory = tempfile::tempdir().unwrap();
+        write_env_sample(directory.path());
+        let environment = Environment::load(directory.path()).unwrap();
+        let lock = environment.computed_lock().unwrap();
+        // Names and sources are locked; values never are.
+        assert_eq!(
+            lock.applications["app"]
+                .env
+                .iter()
+                .map(|entry| (entry.name.as_str(), entry.source.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("LOG_LEVEL", "literal"),
+                ("API_TOKEN", "env:TEST_VELINK_API_TOKEN"),
+                ("DB_PASSWORD", "file:secrets/db.txt"),
+            ]
+        );
+        environment.write_lock(&lock).unwrap();
+        let text = fs::read_to_string(environment.lock_path()).unwrap();
+        assert!(!text.contains("s3cr3t"), "{text}");
+        // valueFrom declarations verify clean without any host setup.
+        assert!(environment.verify(&lock, false).unwrap().is_empty());
+        // Resolution reads the host and files at run time.
+        let lookup = |key: &str| (key == "TEST_VELINK_API_TOKEN").then(|| "tok-123".to_owned());
+        assert_eq!(
+            environment.resolve_env_with("app", &lookup).unwrap(),
+            [
+                ("LOG_LEVEL".to_owned(), "debug".to_owned()),
+                ("API_TOKEN".to_owned(), "tok-123".to_owned()),
+                ("DB_PASSWORD".to_owned(), "s3cr3t".to_owned()),
+            ]
+        );
+        // A missing host variable fails precisely instead of launching
+        // without the secret.
+        let empty = |_: &str| None;
+        assert!(matches!(
+            environment.resolve_env_with("app", &empty),
+            Err(EnvError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn verify_flags_inline_secrets() {
+        let directory = tempfile::tempdir().unwrap();
+        write_env_sample(directory.path());
+        let app = directory.path().join("applications/app.yaml");
+        let text = fs::read_to_string(&app).unwrap();
+        fs::write(
+            &app,
+            text.replace(
+                "    - name: DB_PASSWORD\n      valueFrom:\n        file: secrets/db.txt\n",
+                "    - name: DB_PASSWORD\n      value: hunter2\n",
+            ),
+        )
+        .unwrap();
+        let environment = Environment::load(directory.path()).unwrap();
+        let lock = environment.computed_lock().unwrap();
+        let differences = environment.verify(&lock, false).unwrap();
+        assert!(
+            differences
+                .iter()
+                .any(|difference| difference.kind == DifferenceKind::SecretValue),
+            "{differences:?}"
+        );
+        // Inline secrets fail the configuration level.
+        let levels = environment.reproducibility(&lock, false).unwrap();
+        assert_eq!(levels[1].state, LevelState::Fail);
+    }
+
+    #[test]
+    fn env_drift_against_the_lock_is_reported() {
+        let directory = tempfile::tempdir().unwrap();
+        write_env_sample(directory.path());
+        let environment = Environment::load(directory.path()).unwrap();
+        let lock = environment.computed_lock().unwrap();
+        environment.write_lock(&lock).unwrap();
+
+        let app = directory.path().join("applications/app.yaml");
+        let text = fs::read_to_string(&app).unwrap();
+        // Values are never locked, so changing one is not declaration
+        // drift. Pointing at a different host variable is.
+        fs::write(
+            &app,
+            text.replace(
+                "env: TEST_VELINK_API_TOKEN",
+                "env: TEST_VELINK_API_TOKEN_V2",
+            ),
+        )
+        .unwrap();
+        let environment = Environment::load(directory.path()).unwrap();
+        let differences = environment.verify(&lock, false).unwrap();
+        assert!(
+            differences.iter().any(|difference| {
+                difference.kind == DifferenceKind::Changed
+                    && difference.application == "app"
+                    && difference.field == "env"
+                    && difference
+                        .actual
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("API_TOKEN=env:TEST_VELINK_API_TOKEN_V2")
+            }),
+            "{differences:?}"
+        );
+    }
+
+    #[test]
+    fn manifest_rejects_bad_env_declarations() {
+        let directory = tempfile::tempdir().unwrap();
+        write_env_sample(directory.path());
+        let app = directory.path().join("applications/app.yaml");
+        let valid = fs::read_to_string(&app).unwrap();
+
+        // Both value and valueFrom.
+        fs::write(
+            &app,
+            valid.replace(
+                "    - name: LOG_LEVEL\n      value: debug\n",
+                "    - name: LOG_LEVEL\n      value: debug\n      valueFrom:\n        env: X\n",
+            ),
+        )
+        .unwrap();
+        assert!(Environment::load(directory.path()).is_err());
+
+        // Neither value nor valueFrom.
+        fs::write(
+            &app,
+            valid.replace(
+                "    - name: LOG_LEVEL\n      value: debug\n",
+                "    - name: LOG_LEVEL\n",
+            ),
+        )
+        .unwrap();
+        assert!(Environment::load(directory.path()).is_err());
+
+        // File escapes the workspace.
+        fs::write(
+            &app,
+            valid.replace("file: secrets/db.txt", "file: ../outside.txt"),
+        )
+        .unwrap();
+        assert!(Environment::load(directory.path()).is_err());
+
+        // Duplicate and invalid names.
+        fs::write(
+            &app,
+            valid.replace("    - name: LOG_LEVEL\n", "    - name: API_TOKEN\n"),
+        )
+        .unwrap();
+        assert!(Environment::load(directory.path()).is_err());
+        fs::write(
+            &app,
+            valid.replace("    - name: LOG_LEVEL\n", "    - name: 9LIVES\n"),
+        )
+        .unwrap();
+        assert!(Environment::load(directory.path()).is_err());
+    }
+
+    #[test]
+    fn secret_name_matching_covers_common_markers() {
+        assert!(crate::manifest::is_secret_name("DB_PASSWORD"));
+        assert!(crate::manifest::is_secret_name("apiToken"));
+        assert!(crate::manifest::is_secret_name("AWS_SECRET_ACCESS_KEY"));
+        assert!(!crate::manifest::is_secret_name("LOG_LEVEL"));
+        assert!(!crate::manifest::is_secret_name("PORT"));
     }
 }

@@ -104,6 +104,7 @@ Level 1〜2 の判定に失敗した場合、`verify --levels` も終了コー�
 - 設定ファイルが変更されている
 - イメージ Digest が未固定、または形式が不正
 - Lockfile にあるアプリが Workspace から消えている
+- 秘密情報らしい名前の環境変数にインライン値を書いている（EC-12）
 - 宣言されたイメージ署名を Cosign で検証できない
 
 Manifest で `spec.image.signatures` に公開鍵（ワークスペース内の相対パス）を
@@ -136,6 +137,37 @@ Socket だけがマウントされます。ホストの Wayland Socket をその
 
 コンテナイメージは `repository@sha256:<64 hex>` の形式で固定されている必要があります。
 未固定の場合は実行を拒否します。
+
+### 5b. 環境変数と秘密情報
+
+Manifest の `spec.env` で、実行時にコンテナ（と `local-native`）へ渡す
+環境変数を宣言します。値の出所は3種類です。
+
+```yaml
+spec:
+  env:
+    - name: LOG_LEVEL
+      value: debug
+    - name: API_TOKEN
+      valueFrom:
+        env: PROD_API_TOKEN
+    - name: DB_PASSWORD
+      valueFrom:
+        file: secrets/db.txt
+```
+
+- `value`: 秘密でない設定だけに使います。
+- `valueFrom.env`: 実行するマシンの環境変数を読みます。未設定なら
+  `run` は起動せず、何が足りないかを表示します。
+- `valueFrom.file`: ワークスペース内の相対パスの内容を読みます。
+  ワークスペース外への参照は Manifest の読み込み時に拒否します。
+  末尾の改行は取り除きます。
+
+秘密情報らしい名前（`password`、`secret`、`token`、`api_key` など）に
+インライン値を書くと `verify` が失敗します（EC-12）。`valueFrom` に
+書き換えてください。`velink.lock` は変数名と出所だけを記録し、
+値を一切含みません。宣言の変更は `verify` の差分（`env`）として検出し、
+Level 2 の判定にも反映します。
 
 ### 6. スナップショット
 

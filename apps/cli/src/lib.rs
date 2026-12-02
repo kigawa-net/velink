@@ -568,6 +568,13 @@ fn render_differences(differences: &[Difference]) {
                     difference.application, difference.actual
                 );
             }
+            DifferenceKind::SecretValue => {
+                println!(
+                    "! {}: {} has an inline value (move it to valueFrom.env or valueFrom.file)",
+                    difference.application,
+                    difference.expected.as_deref().unwrap_or("env.?")
+                );
+            }
             DifferenceKind::Changed => {
                 println!(
                     "~ {}.{}: {} -> {}",
@@ -623,7 +630,10 @@ fn run(dir: &Path, application: &str, detach: bool) -> Result<(), CliError> {
                     "{application}: unknown browser {browser} (use firefox or chromium)"
                 ))
             })?;
-            let spec = LaunchSpec::browser(kind, &resolved.url);
+            let mut spec = LaunchSpec::browser(kind, &resolved.url);
+            for (key, value) in environment.resolve_env(application)? {
+                spec = spec.with_env(key, value);
+            }
             let mut runtime = LocalNativeRuntime::new();
             let process = runtime.create(&spec)?;
             println!("started {application} (pid {})", process.id);
@@ -690,6 +700,9 @@ fn container_spec(environment: &Environment, application: &str) -> Result<Launch
         });
     for mount in &resolved.mounts {
         spec = spec.with_mount(MountSpec::new(&mount.host, &mount.container));
+    }
+    for (key, value) in environment.resolve_env(application)? {
+        spec = spec.with_env(key, value);
     }
     Ok(with_wayland(spec))
 }
@@ -1368,6 +1381,7 @@ fn assemble_report(
                 image_digest: None,
                 config_digest: None,
                 data_digest: None,
+                env: Vec::new(),
             });
         let running_names: Vec<String> = running
             .as_ref()
@@ -1576,6 +1590,17 @@ spec:
     detachOnClose: true
   recovery:
     strategy: recreate
+  # Environment variables injected at `velink run` time. Inline `value` is
+  # for non-secrets only; secret-looking names must use valueFrom:
+  # env:
+  #   - name: LOG_LEVEL
+  #     value: debug
+  #   - name: API_TOKEN
+  #     valueFrom:
+  #       env: PROD_API_TOKEN
+  #   - name: DB_PASSWORD
+  #     valueFrom:
+  #       file: secrets/db.txt
 "#;
 
 /// A stable digest for generated files, useful in diagnostics.
@@ -2003,6 +2028,45 @@ mod tests {
         let environment = Environment::load(target.path()).unwrap();
         assert_eq!(environment.workspace().metadata.name, "exported");
         assert!(target.path().join("velink.lock").exists());
+    }
+
+    #[test]
+    fn verify_rejects_inline_secrets() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("sec".to_owned())).unwrap();
+        let editor = workspace.path().join("applications/editor.yaml");
+        let text = fs::read_to_string(&editor).unwrap();
+        fs::write(
+            &editor,
+            text.replace(
+                "# digest: sha256:<64 hex characters>",
+                "digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ) + "  env:\n    - name: BACKUP_PASSWORD\n      value: hunter2\n",
+        )
+        .unwrap();
+        lock(workspace.path()).unwrap();
+        let error = verify(workspace.path(), false, false).unwrap_err();
+        assert!(matches!(error, CliError::VerificationFailed(_)), "{error}");
+        let lock_text = fs::read_to_string(workspace.path().join("velink.lock")).unwrap();
+        assert!(!lock_text.contains("hunter2"), "{lock_text}");
+    }
+
+    #[test]
+    fn verify_accepts_referenced_secrets() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("sec".to_owned())).unwrap();
+        let editor = workspace.path().join("applications/editor.yaml");
+        let text = fs::read_to_string(&editor).unwrap();
+        fs::write(
+            &editor,
+            text.replace(
+                "# digest: sha256:<64 hex characters>",
+                "digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ) + "  env:\n    - name: BACKUP_PASSWORD\n      valueFrom:\n        env: TEST_VELINK_BACKUP_PASSWORD\n",
+        )
+        .unwrap();
+        lock(workspace.path()).unwrap();
+        verify(workspace.path(), false, false).unwrap();
     }
 
     #[test]

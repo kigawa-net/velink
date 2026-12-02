@@ -407,6 +407,11 @@ Manifest の変更は `--relock` を明示したときだけ採用し、ユー�
 追記: ライフサイクルの欠けとして `velink stop`（SS-06 の CLI 対応、CL-14）を
 追加。`stop <app>` / `stop --all` で稼働コンテナを停止・削除する。
 `status --json` は CL-15 として要件化した。
+追記: 環境変数と秘密情報（EC-12）。`spec.env` で実行時注入を宣言し、
+`value`（非秘密のみ）、`valueFrom.env`（ホスト環境変数）、
+`valueFrom.file`（ワークスペース内ファイル）を使い分ける。
+秘密らしい名前のインライン値は `verify` が `SecretValue` として失敗し、
+Level 2 にも反映する。lockfile は変数名と出所だけを記録し、値は含まない。
 
 ### M4. Remote / exkes 統合
 

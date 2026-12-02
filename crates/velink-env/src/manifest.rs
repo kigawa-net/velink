@@ -195,6 +195,30 @@ fn default_recovery() -> String {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct EnvValueFrom {
+    /// Name of a host environment variable read at `velink run` time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+    /// Workspace-relative file whose content becomes the value.
+    /// Read at `velink run` time; never stored in the manifest or lockfile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvVar {
+    pub name: String,
+    /// Inline value for non-secret configuration only. Secret-looking
+    /// names must use `value_from` so the value never lands in Git.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_from: Option<EnvValueFrom>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ApplicationSpec {
     #[serde(default)]
     pub runtime: RuntimeSpec,
@@ -222,6 +246,11 @@ pub struct ApplicationSpec {
     pub session: SessionSpec,
     #[serde(default)]
     pub recovery: RecoverySpec,
+    /// Environment variables injected at `velink run` time.
+    /// Values are resolved on the machine that runs the application;
+    /// the lockfile records only names and sources, never values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<EnvVar>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,6 +333,92 @@ impl std::fmt::Display for ManifestError {
 
 impl std::error::Error for ManifestError {}
 
+/// Names that look like they carry secrets. Inline `value`s for these are
+/// rejected by `verify`: use `valueFrom.env` or `valueFrom.file` so the
+/// value never lands in Git, the manifest, or the lockfile.
+pub fn is_secret_name(name: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "private_key",
+        "privatekey",
+        "credential",
+        "access_key",
+        "accesskey",
+    ];
+    let lower = name.to_ascii_lowercase();
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|char| char.is_ascii_alphanumeric() || char == '_')
+}
+
+/// Structural checks for `spec.env` that do not need the workspace root.
+fn validate_env(path: &Path, spec: &ApplicationSpec) -> Result<(), ManifestError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for var in &spec.env {
+        let where_ = format!("{}: env.{}", path.display(), var.name);
+        if !valid_env_name(&var.name) {
+            return Err(ManifestError::Invalid(format!(
+                "{where_}: invalid environment variable name"
+            )));
+        }
+        if !seen.insert(var.name.clone()) {
+            return Err(ManifestError::Invalid(format!(
+                "{where_}: duplicate environment variable"
+            )));
+        }
+        match (&var.value, &var.value_from) {
+            (Some(_), Some(_)) | (None, None) => {
+                return Err(ManifestError::Invalid(format!(
+                    "{where_}: set exactly one of value or valueFrom"
+                )));
+            }
+            (Some(_), None) => {}
+            (None, Some(from)) => match (&from.env, &from.file) {
+                (Some(_), Some(_)) | (None, None) => {
+                    return Err(ManifestError::Invalid(format!(
+                        "{where_}: valueFrom needs exactly one of env or file"
+                    )));
+                }
+                (Some(name), None) if name.is_empty() => {
+                    return Err(ManifestError::Invalid(format!(
+                        "{where_}: valueFrom.env must not be empty"
+                    )));
+                }
+                (None, Some(file)) => {
+                    let relative = Path::new(file);
+                    if file.is_empty()
+                        || relative.is_absolute()
+                        || relative.components().any(|component| {
+                            matches!(
+                                component,
+                                std::path::Component::ParentDir | std::path::Component::Prefix(_)
+                            )
+                        })
+                    {
+                        return Err(ManifestError::Invalid(format!(
+                            "{where_}: valueFrom.file must stay inside the workspace"
+                        )));
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    Ok(())
+}
+
 pub fn load_application(
     path: &Path,
     expected_name: Option<&str>,
@@ -341,6 +456,7 @@ pub fn load_application(
             )));
         }
     }
+    validate_env(path, &manifest.spec)?;
     Ok(manifest)
 }
 
