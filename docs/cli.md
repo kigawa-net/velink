@@ -184,10 +184,31 @@ velink resume editor
 
 | コマンド | 理由 |
 | --- | --- |
-| `velink attach` | セッション再接続のバックエンドが未実装 |
 | `velink deploy --node` | exkes / Kubernetes 連携が未実装 |
 
-どちらも終了コード 2 で、未対応であることを明示します。
+終了コード 2 で、未対応であることを明示します。
+
+### 11. セッションへの接続
+
+```sh
+velink attach [--socket PATH] [--watch]
+```
+
+稼働中の compositor セッションに接続し、ウィンドウ一覧を表示します（SS-02）。
+`--watch` を付けると変化があるたびに再表示します（終了は Ctrl+C）。
+
+```sh
+# 別端末で共有する常設 compositor を起動する
+velink-compositor --wayland-display velink-shared &
+# どの端末からでも同じセッションへ接続できる
+VELINK_COMPOSITOR_SOCKET=$XDG_RUNTIME_DIR/velink-compositor.sock velink attach
+# shell も同じソケットに接続してウィンドウを継承する
+VELINK_COMPOSITOR_SOCKET=$XDG_RUNTIME_DIR/velink-compositor.sock velink-shell
+```
+
+ソケットの決定順序は `--socket`、`VELINK_COMPOSITOR_SOCKET`、
+`$XDG_RUNTIME_DIR/velink-compositor.sock` です。接続先が無い場合は
+compositor の起動方法を示して終了します。
 
 ## 環境変数
 
