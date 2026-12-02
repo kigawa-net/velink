@@ -47,6 +47,7 @@ pub struct WorkspaceSnapshot {
 pub enum TabKind {
     Internal,
     Browser,
+    Terminal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +68,9 @@ pub struct TabSnapshot {
     pub launch: Option<u64>,
     #[serde(default)]
     pub browser: Option<BrowserSnapshot>,
+    /// Terminal command line. Only meaningful for `TabKind::Terminal`.
+    #[serde(default)]
+    pub command: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,9 +165,9 @@ pub fn snapshot(
                 .tabs_in_order()
                 .into_iter()
                 .map(|tab| {
-                    let (kind, url, launch, browser) = match &tab.target {
+                    let (kind, url, launch, browser, command) = match &tab.target {
                         ContentTarget::InternalPage { url } => {
-                            (TabKind::Internal, url.clone(), None, None)
+                            (TabKind::Internal, url.clone(), None, None, Vec::new())
                         }
                         ContentTarget::ExternalBrowser {
                             launch_request_id,
@@ -178,6 +182,14 @@ pub fn snapshot(
                                 BrowserKind::Firefox => BrowserSnapshot::Firefox,
                                 BrowserKind::Chromium => BrowserSnapshot::Chromium,
                             }),
+                            Vec::new(),
+                        ),
+                        ContentTarget::Terminal { command } => (
+                            TabKind::Terminal,
+                            String::new(),
+                            None,
+                            None,
+                            command.clone(),
                         ),
                     };
                     TabSnapshot {
@@ -187,6 +199,7 @@ pub fn snapshot(
                         url,
                         launch,
                         browser,
+                        command,
                     }
                 })
                 .collect();
@@ -261,6 +274,18 @@ pub fn restore(snapshot: &SessionSnapshot) -> Option<Restored> {
                             BrowserSnapshot::Firefox => BrowserKind::Firefox,
                             BrowserSnapshot::Chromium => BrowserKind::Chromium,
                         }),
+                    }
+                }
+                TabKind::Terminal => {
+                    // Terminals respawn on restart with the same command; the
+                    // shell (not the session file) decides which ones to
+                    // relaunch by skipping tabs in `closed`.
+                    ContentTarget::Terminal {
+                        command: if tab.command.is_empty() {
+                            vec!["sh".to_owned()]
+                        } else {
+                            tab.command.clone()
+                        },
                     }
                 }
             };
@@ -382,6 +407,39 @@ mod tests {
         let _ = set.create("Second").unwrap();
         let _ = set.switch(active);
         set
+    }
+
+    #[test]
+    fn terminal_tabs_round_trip_with_their_command() {
+        let mut set = WorkspaceSet::with_default();
+        set.active_mut()
+            .unwrap()
+            .browser
+            .add_tab(Tab {
+                id: TabId(9),
+                content_id: ContentId(9),
+                title: "Terminal".into(),
+                target: ContentTarget::Terminal {
+                    command: vec!["fish".into(), "-l".into()],
+                },
+            })
+            .unwrap();
+        let snapshot = snapshot(&set, Some(TabId(9)), 10, 10);
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let decoded: SessionSnapshot = serde_json::from_str(&json).unwrap();
+        let restored = restore(&decoded).unwrap();
+        let tab = restored
+            .workspaces
+            .active()
+            .unwrap()
+            .browser
+            .tab(TabId(9))
+            .unwrap();
+        assert!(matches!(
+            &tab.target,
+            ContentTarget::Terminal { command }
+            if command == &vec!["fish".to_owned(), "-l".to_owned()]
+        ));
     }
 
     #[test]

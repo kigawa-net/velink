@@ -8,6 +8,7 @@ use velink_core::{BrowserKind, SplitAxis, TabId, WorkspaceId};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     NewTab,
+    NewTerminal,
     CloseFocusedTab,
     CloseTab(TabId),
     ActivateTab(TabId),
@@ -105,6 +106,7 @@ impl Palette {
 pub fn static_items() -> Vec<PaletteItem> {
     vec![
         PaletteItem::new("New Tab", "Ctrl+T", Action::NewTab),
+        PaletteItem::new("New Terminal", "", Action::NewTerminal),
         PaletteItem::new(
             "Open in Firefox",
             "virtual Wayland",

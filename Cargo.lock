@@ -3345,6 +3345,7 @@ dependencies = [
  "tempfile",
  "velink-core",
  "velink-ipc",
+ "velink-term",
 ]
 
 [[package]]

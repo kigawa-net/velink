@@ -67,6 +67,9 @@ pub enum ContentTarget {
     /// up yet, so these tabs currently show the internal start page or a
     /// placeholder for the requested URL.
     InternalPage { url: String },
+    /// A local terminal backed by a PTY. The shell owns the process; only the
+    /// command line is persisted, so restarts respawn a fresh shell.
+    Terminal { command: Vec<String> },
 }
 
 impl ContentTarget {
@@ -74,6 +77,7 @@ impl ContentTarget {
         match self {
             Self::InternalPage { url } => Some(url),
             Self::ExternalBrowser { url, .. } => Some(url),
+            Self::Terminal { .. } => None,
         }
     }
 }

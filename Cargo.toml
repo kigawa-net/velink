@@ -23,6 +23,7 @@ velink-core = { path = "crates/velink-core" }
 velink-ipc = { path = "crates/velink-ipc" }
 velink-runtime = { path = "crates/velink-runtime" }
 velink-env = { path = "crates/velink-env" }
+velink-term = { path = "crates/velink-term" }
 wayland-compositor = { path = "crates/wayland-compositor" }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"

@@ -17,6 +17,7 @@ use velink_core::{
     BrowserKind, ContentId, ContentTarget, LaunchRequestId, ManagedWindowId, RuntimeInstanceId,
     SplitAxis, SurfaceId, Tab, TabId, Workspace, WorkspaceId, WorkspaceSet,
 };
+use velink_term::{Parser as VtParser, PtySession, PtySize, Screen as TermScreen};
 
 use crate::audit::AuditLog;
 use crate::bookmarks::{self, Bookmarks};
@@ -58,6 +59,15 @@ struct ClosedTab {
     index: usize,
 }
 
+/// Live state for one terminal tab: the PTY process, the incremental VT
+/// parser and the screen model. Dropped when the tab closes; the child
+/// process is terminated with it.
+struct TerminalState {
+    pty: PtySession,
+    parser: VtParser,
+    screen: TermScreen,
+}
+
 struct PopupView {
     texture: egui::TextureId,
     offset: (i32, i32),
@@ -75,6 +85,9 @@ enum PaneContent {
         closed: bool,
         popups: Vec<PopupView>,
         browser: Option<BrowserKind>,
+    },
+    Terminal {
+        closed: bool,
     },
 }
 
@@ -101,6 +114,7 @@ pub struct Shell {
     session: Option<BrowserSession>,
     textures: HashMap<u64, TextureEntry>,
     closed_tabs: HashSet<TabId>,
+    terminals: HashMap<TabId, TerminalState>,
     last_resize: HashMap<TabId, (u32, u32)>,
     window_tabs: HashMap<u64, TabId>,
     popups: HashMap<u64, Vec<PopupInfo>>,
@@ -179,6 +193,7 @@ impl Shell {
             session: None,
             textures: HashMap::new(),
             closed_tabs: closed,
+            terminals: HashMap::new(),
             last_resize: HashMap::new(),
             window_tabs: HashMap::new(),
             popups: HashMap::new(),
@@ -220,7 +235,87 @@ impl Shell {
             shell.open_internal_tab(START_URL);
         }
         shell.last_saved = shell.snapshot_json();
+        // Terminals do not survive a restart: respawn live ones with the
+        // same command. Tabs that were closed stay closed.
+        let terminal_tabs: Vec<(WorkspaceId, TabId, Vec<String>)> = shell
+            .workspaces
+            .iter()
+            .flat_map(|workspace| {
+                let id = workspace.id;
+                workspace
+                    .browser
+                    .tabs()
+                    .filter_map(move |tab| match &tab.target {
+                        ContentTarget::Terminal { command } => Some((id, tab.id, command.clone())),
+                        _ => None,
+                    })
+            })
+            .collect();
+        for (_workspace, tab, command) in terminal_tabs {
+            if shell.closed_tabs.contains(&tab) {
+                continue;
+            }
+            if shell.spawn_terminal(tab, &command).is_err() {
+                shell.closed_tabs.insert(tab);
+            }
+        }
         shell
+    }
+
+    /// Login shell for new terminals, honoring `$SHELL`.
+    fn default_shell_command() -> Vec<String> {
+        vec![std::env::var("SHELL").unwrap_or_else(|_| "sh".to_owned())]
+    }
+
+    /// Open a new terminal tab running `command` (default: login shell).
+    fn open_terminal(&mut self, command: Option<Vec<String>>) -> TabId {
+        let command = command.unwrap_or_else(Self::default_shell_command);
+        self.next_tab_id += 1;
+        self.next_content_id += 1;
+        let id = TabId(self.next_tab_id);
+        let tab = Tab {
+            id,
+            content_id: ContentId(self.next_content_id),
+            title: "Terminal".to_owned(),
+            target: ContentTarget::Terminal {
+                command: command.clone(),
+            },
+        };
+        self.workspaces
+            .active_mut()
+            .expect("the shell always has an active workspace")
+            .browser
+            .add_tab(tab)
+            .expect("tab IDs are allocated monotonically");
+        if self.spawn_terminal(id, &command).is_err() {
+            self.closed_tabs.insert(id);
+        }
+        self.activate_tab(id);
+        id
+    }
+
+    /// Start (or restart) the PTY behind a terminal tab.
+    fn spawn_terminal(&mut self, tab: TabId, command: &[String]) -> Result<(), String> {
+        let argv: Vec<&str> = command.iter().map(String::as_str).collect();
+        if argv.is_empty() {
+            return Err("terminal command is empty".to_owned());
+        }
+        let mut pty =
+            PtySession::spawn(&argv, PtySize::new(80, 24)).map_err(|error| error.to_string())?;
+        // Drain the login banner eagerly so the first frame is not blank.
+        let banner = pty.read().unwrap_or_default();
+        let mut parser = VtParser::new();
+        let mut screen = TermScreen::new(80, 24);
+        screen.apply_all(&parser.feed(&banner));
+        self.terminals.insert(
+            tab,
+            TerminalState {
+                pty,
+                parser,
+                screen,
+            },
+        );
+        Ok(())
     }
 
     fn snapshot_json(&self) -> String {
@@ -806,6 +901,8 @@ impl Shell {
         self.closed_tabs.remove(&id);
         self.pending_launches.remove(&id);
         self.window_tabs.retain(|_, tab| *tab != id);
+        // Dropping the state terminates the PTY child process.
+        self.terminals.remove(&id);
 
         let was_focused = self.focused == Some(id);
         let empty = {
@@ -1137,6 +1234,10 @@ impl Shell {
                 self.open_internal_tab(START_URL);
                 self.chrome_hold_until = self.now + 1.2;
             }
+            Action::NewTerminal => {
+                self.open_terminal(None);
+                self.chrome_hold_until = self.now + 1.2;
+            }
             Action::OpenBrowser(kind) => self.open_browser(kind),
             Action::OpenWorkspaceBrowser => {
                 let kind = self
@@ -1415,7 +1516,7 @@ impl Shell {
                     window_id,
                     ..
                 } => Some((tab.id, launch_request_id.0, window_id.map(|id| id.0))),
-                ContentTarget::InternalPage { .. } => None,
+                ContentTarget::InternalPage { .. } | ContentTarget::Terminal { .. } => None,
             })
             .collect();
         let visible: HashSet<TabId> = self
@@ -1655,6 +1756,16 @@ impl Shell {
         Some((window, pane.rect))
     }
 
+    fn focused_terminal(&self, area: Rect) -> Option<(TabId, Rect)> {
+        let tab = self.focused_tab()?;
+        if !matches!(tab.target, ContentTarget::Terminal { .. }) {
+            return None;
+        }
+        let panes = layout::panes(self.active_browser().layout()?, area);
+        let pane = panes.into_iter().find(|pane| pane.tab_id == tab.id)?;
+        Some((tab.id, pane.rect))
+    }
+
     fn window_layout(&self, window: u64, pane: Rect) -> (Rect, f32) {
         let (width, height) = self
             .textures
@@ -1687,6 +1798,67 @@ impl Shell {
             ),
             vec2(width as f32 * scale, height as f32 * scale),
         )
+    }
+
+    /// Terminal input: printable text and IME commits go to the PTY as
+    /// bytes; special keys map to escape sequences. Physical keys are
+    /// suppressed while an IME composition is in flight.
+    fn capture_terminal_input(&mut self, ctx: &egui::Context, tab: TabId, rect: Rect) {
+        ctx.output_mut(|output| {
+            output.ime = Some(egui::output::IMEOutput {
+                rect,
+                cursor_rect: Rect::from_min_size(
+                    pos2(rect.left(), rect.bottom() - 2.0),
+                    vec2(2.0, 2.0),
+                ),
+            });
+        });
+        let events = ctx.input(|input| input.events.clone());
+        let mut committed: Vec<String> = Vec::new();
+        for event in &events {
+            if let Event::Ime(egui::ImeEvent::Commit(text)) = event {
+                if !text.is_empty() {
+                    committed.push(text.clone());
+                }
+            }
+        }
+        let mut output: Vec<u8> = Vec::new();
+        for event in events {
+            match event {
+                Event::Ime(ime) => {
+                    self.ime_composing = ime_composing(&ime, self.ime_composing);
+                    if let egui::ImeEvent::Commit(text) = ime {
+                        output.extend_from_slice(text.as_bytes());
+                    }
+                }
+                Event::Text(text) => {
+                    // Skip text that already arrived as an IME commit.
+                    if !committed.iter().any(|commit| commit == &text) {
+                        output.extend_from_slice(text.as_bytes());
+                    }
+                }
+                Event::Key {
+                    key,
+                    pressed,
+                    modifiers,
+                    ..
+                } => {
+                    if !pressed {
+                        continue;
+                    }
+                    if let Some(bytes) = terminal_key_bytes(key, modifiers, self.ime_composing) {
+                        output.extend_from_slice(&bytes);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if output.is_empty() {
+            return;
+        }
+        if let Some(state) = self.terminals.get_mut(&tab) {
+            let _ = state.pty.write(&output);
+        }
     }
 
     fn keyboard_target(&self, base: u64) -> u64 {
@@ -1785,11 +1957,6 @@ impl Shell {
     }
 
     fn capture_input(&mut self, ctx: &egui::Context) {
-        let Some((window, rect)) = self.focused_external(ctx.screen_rect()) else {
-            self.release_modifiers();
-            self.ime_composing = false;
-            return;
-        };
         if self.palette.is_some() {
             self.release_modifiers();
             self.ime_composing = false;
@@ -1805,6 +1972,15 @@ impl Shell {
             self.ime_composing = false;
             return;
         }
+        if let Some((tab, rect)) = self.focused_terminal(ctx.screen_rect()) {
+            self.capture_terminal_input(ctx, tab, rect);
+            return;
+        }
+        let Some((window, rect)) = self.focused_external(ctx.screen_rect()) else {
+            self.release_modifiers();
+            self.ime_composing = false;
+            return;
+        };
         // Ask the OS input method to target this window. The composition
         // result comes back as IME events below and is forwarded through the
         // text-input channel; other widgets (palette, settings) set their
@@ -1981,6 +2157,9 @@ impl Shell {
                     ContentTarget::InternalPage { url } => {
                         PaneContent::Internal { url: url.clone() }
                     }
+                    ContentTarget::Terminal { .. } => PaneContent::Terminal {
+                        closed: self.closed_tabs.contains(&tab.id),
+                    },
                     ContentTarget::ExternalBrowser {
                         url,
                         window_id,
@@ -2026,15 +2205,28 @@ impl Shell {
                     let is_focused = focused == Some(pane.tab_id);
                     ui.scope_builder(UiBuilder::new().max_rect(pane.rect), |ui| {
                         ui.set_clip_rect(pane.rect);
-                        draw_page(
-                            ui,
-                            pane.tab_id,
-                            pane.rect,
-                            &pane.title,
-                            &pane.content,
-                            is_focused,
-                            &mut pending,
-                        );
+                        match &pane.content {
+                            PaneContent::Terminal { closed } => {
+                                self.draw_terminal_pane(
+                                    ui,
+                                    pane.tab_id,
+                                    pane.rect,
+                                    is_focused,
+                                    *closed,
+                                );
+                            }
+                            _ => {
+                                draw_page(
+                                    ui,
+                                    pane.tab_id,
+                                    pane.rect,
+                                    &pane.title,
+                                    &pane.content,
+                                    is_focused,
+                                    &mut pending,
+                                );
+                            }
+                        }
                         let response = ui.interact(
                             pane.rect,
                             Id::new(("velink-pane", pane.tab_id.0)),
@@ -2049,6 +2241,117 @@ impl Shell {
 
         if let Some(action) = pending {
             self.execute(action, ctx);
+        }
+    }
+
+    /// Read all terminal output, apply it to the screens and close tabs
+    /// whose process exited. Runs once per frame, before input and drawing.
+    /// Returns true while at least one terminal is still running.
+    fn pump_terminals(&mut self) -> bool {
+        let ids: Vec<TabId> = self.terminals.keys().copied().collect();
+        for id in ids {
+            let exited = {
+                let Some(state) = self.terminals.get_mut(&id) else {
+                    continue;
+                };
+                let bytes = state.pty.read().unwrap_or_default();
+                let ops = state.parser.feed(&bytes);
+                state.screen.apply_all(&ops);
+                matches!(state.pty.try_wait(), Ok(Some(_)))
+            };
+            if exited {
+                self.terminals.remove(&id);
+                self.closed_tabs.insert(id);
+            }
+        }
+        !self.terminals.is_empty()
+    }
+
+    fn draw_terminal_pane(
+        &mut self,
+        ui: &mut Ui,
+        tab: TabId,
+        rect: Rect,
+        focused: bool,
+        closed: bool,
+    ) {
+        let Some(state) = self.terminals.get_mut(&tab).filter(|_| !closed) else {
+            draw_terminal_exited(ui, rect);
+            return;
+        };
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, theme::page_bg());
+
+        let font_id = egui::FontId::monospace(14.0);
+        let (char_width, row_height) = ui.ctx().fonts(|fonts| {
+            (
+                fonts.glyph_width(&font_id, 'M').max(1.0),
+                fonts.row_height(&font_id).max(1.0),
+            )
+        });
+        let cols = ((rect.width() - 8.0) / char_width).floor().max(1.0) as usize;
+        let rows = ((rect.height() - 8.0) / row_height).floor().max(1.0) as usize;
+        if cols != state.screen.cols() || rows != state.screen.rows() {
+            state.screen.resize(cols, rows);
+            let _ = state.pty.resize(PtySize::new(cols as u16, rows as u16));
+        }
+
+        let origin = pos2(rect.left() + 4.0, rect.top() + 4.0);
+        let painter = ui.painter().clone();
+        for row in 0..state.screen.rows() {
+            let Some(line) = state.screen.line(row) else {
+                continue;
+            };
+            let mut col = 0;
+            let mut run = String::new();
+            let mut run_fg = None;
+            let mut run_bold = false;
+            let flush_run = |col: &mut usize, run: &mut String, fg: Option<u8>, bold: bool| {
+                if run.is_empty() {
+                    return;
+                }
+                let width = run.chars().count();
+                painter.text(
+                    pos2(
+                        origin.x + *col as f32 * char_width,
+                        origin.y + row as f32 * row_height,
+                    ),
+                    Align2::LEFT_TOP,
+                    std::mem::take(run),
+                    font_id.clone(),
+                    ansi_color(fg, bold),
+                );
+                *col += width;
+            };
+            for cell in line.iter() {
+                if cell.ch == '\0' {
+                    col += 1;
+                    continue;
+                }
+                if cell.fg != run_fg || cell.bold != run_bold {
+                    flush_run(&mut col, &mut run, run_fg, run_bold);
+                    run_fg = cell.fg;
+                    run_bold = cell.bold;
+                }
+                run.push(cell.ch);
+            }
+            flush_run(&mut col, &mut run, run_fg, run_bold);
+        }
+
+        if focused {
+            let cursor = state.screen.cursor();
+            let cursor_rect = Rect::from_min_size(
+                pos2(
+                    origin.x + cursor.col as f32 * char_width,
+                    origin.y + cursor.row as f32 * row_height,
+                ),
+                vec2(char_width, row_height),
+            );
+            ui.painter().rect_filled(
+                cursor_rect,
+                CornerRadius::ZERO,
+                Color32::from_rgb(200, 200, 200).gamma_multiply(0.7),
+            );
         }
     }
 
@@ -2407,6 +2710,7 @@ impl eframe::App for Shell {
         self.handle_shortcuts(ctx);
         self.sync_browser(ctx);
         self.sync_host_clipboard(ctx);
+        let terminals_alive = self.pump_terminals();
         self.capture_input(ctx);
         self.sync_cursor(ctx);
         self.expire_launches();
@@ -2426,8 +2730,12 @@ impl eframe::App for Shell {
             || self.now < self.switcher_until
             || self.now < self.chrome_hold_until
             || self.session.is_some()
+            || terminals_alive
         {
             ctx.request_repaint_after(Duration::from_millis(16));
+        } else if !self.terminals.is_empty() {
+            // Exited terminals waiting to be viewed: poll slowly.
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
 
@@ -2538,6 +2846,94 @@ fn evdev_button(button: PointerButton) -> u32 {
         PointerButton::Extra1 => 0x113,
         PointerButton::Extra2 => 0x114,
     }
+}
+
+/// Standard 16-color ANSI palette on a dark background.
+fn ansi_color(color: Option<u8>, bold: bool) -> Color32 {
+    const NORMAL: [[u8; 3]; 8] = [
+        [128, 128, 128], // black as gray so it stays readable
+        [205, 49, 49],
+        [13, 188, 121],
+        [229, 229, 16],
+        [36, 114, 200],
+        [188, 63, 188],
+        [17, 168, 205],
+        [229, 229, 229],
+    ];
+    const BRIGHT: [[u8; 3]; 8] = [
+        [102, 102, 102],
+        [241, 76, 76],
+        [35, 220, 142],
+        [245, 245, 67],
+        [59, 142, 234],
+        [214, 112, 214],
+        [41, 184, 219],
+        [255, 255, 255],
+    ];
+    match color {
+        None if bold => Color32::WHITE,
+        None => Color32::from_rgb(220, 220, 220),
+        Some(index) => {
+            let [r, g, b] = if bold || index >= 8 {
+                BRIGHT[(index as usize) % 8]
+            } else {
+                NORMAL[index as usize]
+            };
+            Color32::from_rgb(r, g, b)
+        }
+    }
+}
+
+fn draw_terminal_exited(ui: &mut Ui, rect: Rect) {
+    ui.painter()
+        .rect_filled(rect, CornerRadius::ZERO, theme::page_bg());
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "terminal exited — reopen it from the palette",
+        egui::FontId::monospace(13.0),
+        Color32::from_rgb(150, 150, 150),
+    );
+}
+
+/// Map a physical key press to terminal input bytes, or `None` to ignore it.
+/// While `composing` is true the keystroke belongs to the IME composition and
+/// the committed text arrives separately.
+fn terminal_key_bytes(key: Key, modifiers: Modifiers, composing: bool) -> Option<Vec<u8>> {
+    use velink_term::Key as TermKey;
+    if composing {
+        return None;
+    }
+    if modifiers.ctrl && !modifiers.shift {
+        // Ctrl+letter sends the corresponding control character. Shell
+        // shortcuts run earlier in the frame; the ones that move focus away
+        // naturally stop reaching the terminal here.
+        let name = format!("{key:?}");
+        if name.len() == 1 {
+            let upper = name.as_bytes()[0];
+            if upper.is_ascii_uppercase() {
+                return Some(vec![upper - b'A' + 1]);
+            }
+        }
+    }
+    if modifiers.ctrl || modifiers.alt {
+        return None;
+    }
+    let term_key = match key {
+        Key::Enter => TermKey::Enter,
+        Key::Backspace => TermKey::Backspace,
+        Key::Tab => TermKey::Tab,
+        Key::Escape => TermKey::Escape,
+        Key::ArrowUp => TermKey::Up,
+        Key::ArrowDown => TermKey::Down,
+        Key::ArrowRight => TermKey::Right,
+        Key::ArrowLeft => TermKey::Left,
+        Key::Home => TermKey::Home,
+        Key::End => TermKey::End,
+        Key::Delete => return Some(b"\x1b[3~".to_vec()),
+        _ => return None,
+    };
+    Some(velink_term::encode_key(term_key))
 }
 
 /// Map an egui IME event to compositor text-input requests.
@@ -2675,6 +3071,11 @@ fn draw_page(
             browser,
             ..
         } => draw_closed_page(ui, rect, title, url, tab_id, *browser, pending),
+        PaneContent::Terminal { .. } => {
+            // Terminals are drawn by `draw_terminal_pane`, which needs the
+            // shell for PTY pumping and resizing.
+            unreachable!("terminal panes never reach draw_page");
+        }
         PaneContent::External {
             url, texture: None, ..
         } => draw_starting_page(ui, rect, title, url, tab_id, pending),
@@ -3062,6 +3463,34 @@ fn draw_palette(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_keys_map_to_bytes() {
+        assert_eq!(
+            terminal_key_bytes(Key::Enter, Modifiers::NONE, false),
+            Some(b"\r".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(Key::ArrowUp, Modifiers::NONE, false),
+            Some(b"\x1b[A".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(Key::Delete, Modifiers::NONE, false),
+            Some(b"\x1b[3~".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(Key::C, Modifiers::CTRL, false),
+            Some(vec![3])
+        );
+        assert_eq!(terminal_key_bytes(Key::A, Modifiers::NONE, false), None);
+        // Composing keystrokes belong to the IME, not the PTY.
+        assert_eq!(terminal_key_bytes(Key::Enter, Modifiers::NONE, true), None);
+        // Shift-modified control keys stay with the shell.
+        assert_eq!(
+            terminal_key_bytes(Key::C, Modifiers::CTRL | Modifiers::SHIFT, false),
+            None
+        );
+    }
 
     #[test]
     fn ime_events_map_to_text_input_requests() {
