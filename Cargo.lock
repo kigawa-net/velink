@@ -3269,6 +3269,7 @@ dependencies = [
  "tempfile",
  "velink-core",
  "velink-env",
+ "velink-ipc",
  "velink-runtime",
 ]
 

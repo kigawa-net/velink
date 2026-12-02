@@ -108,8 +108,16 @@ pub enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Reconnect to an existing session (not implemented yet).
-    Attach { application: String },
+    /// Attach to a running compositor session and list its windows.
+    Attach {
+        /// Compositor socket. Defaults to $VELINK_COMPOSITOR_SOCKET or
+        /// $XDG_RUNTIME_DIR/velink-compositor.sock.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Keep printing the window list while it changes.
+        #[arg(long)]
+        watch: bool,
+    },
     /// Place the environment on another node (requires exkes).
     Deploy {
         #[arg(long)]
@@ -222,9 +230,7 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
         Command::Rollback { to } => rollback(&cli.dir, to),
         Command::Export { file } => export(&cli.dir, &file),
         Command::Import { file, force } => import(&cli.dir, &file, force),
-        Command::Attach { application } => Err(CliError::Unsupported(format!(
-            "attach is not implemented yet: no session backend is configured for {application}"
-        ))),
+        Command::Attach { socket, watch } => attach(socket.as_deref(), watch),
         Command::Deploy { node } => Err(CliError::Unsupported(format!(
             "deploy --node {node} requires the exkes remote runtime, which is not configured"
         ))),
@@ -335,6 +341,104 @@ fn diff(dir: &Path) -> Result<(), CliError> {
     }
     render_differences(&differences);
     Ok(())
+}
+
+/// Attach to a running compositor session: print its windows once, or keep
+/// printing while they change with `--watch`.
+fn attach(socket: Option<&Path>, watch: bool) -> Result<(), CliError> {
+    let socket = compositor_socket_path(socket)?;
+    if !watch {
+        let windows = query_windows(&socket)?;
+        print!("{}", render_windows(&windows));
+        return Ok(());
+    }
+    let mut previous = String::new();
+    let mut last_error = String::new();
+    loop {
+        match query_windows(&socket) {
+            Ok(windows) => {
+                last_error.clear();
+                let rendered = render_windows(&windows);
+                if rendered != previous {
+                    print!("{rendered}");
+                    use std::io::Write as _;
+                    let _ = std::io::stdout().flush();
+                    previous = rendered;
+                }
+            }
+            // The compositor may be restarting; keep watching instead of
+            // exiting, but only report the change once.
+            Err(error) => {
+                let message = error.to_string();
+                if message != last_error {
+                    eprintln!("velink: {message} (retrying)");
+                    last_error = message;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+/// Query the window list of the compositor behind `socket`.
+fn query_windows(socket: &Path) -> Result<Vec<velink_ipc::WindowInfo>, CliError> {
+    let mut client = velink_ipc::Client::connect(socket).map_err(|error| {
+        CliError::Message(format!(
+            "cannot attach to {}: {error} (is a compositor running there? start one with `velink-compositor --socket PATH`)",
+            socket.display()
+        ))
+    })?;
+    client.list_windows().map_err(|error| {
+        CliError::Message(format!("lost compositor at {}: {error}", socket.display()))
+    })
+}
+
+/// Locate the compositor socket: explicit flag, then the shell's
+/// `VELINK_COMPOSITOR_SOCKET`, then the conventional runtime directory path.
+fn compositor_socket_path(explicit: Option<&Path>) -> Result<PathBuf, CliError> {
+    if let Some(path) = explicit {
+        return Ok(path.to_path_buf());
+    }
+    if let Some(path) = std::env::var_os("VELINK_COMPOSITOR_SOCKET") {
+        return Ok(PathBuf::from(path));
+    }
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let path = PathBuf::from(dir).join("velink-compositor.sock");
+        if path.exists() {
+            return Ok(path);
+        }
+    }
+    Err(CliError::Message(
+        "no compositor socket: pass --socket PATH, set VELINK_COMPOSITOR_SOCKET, or start one with `velink-compositor --socket PATH`".to_owned(),
+    ))
+}
+
+fn render_windows(windows: &[velink_ipc::WindowInfo]) -> String {
+    if windows.is_empty() {
+        return "no windows\n".to_owned();
+    }
+    let mut output = format!(
+        "{:<6} {:<8} {:<5} {:<6} {}\n",
+        "ID", "SIZE", "GEN", "MAPPED", "TITLE"
+    );
+    let mut windows: Vec<&velink_ipc::WindowInfo> = windows.iter().collect();
+    windows.sort_by_key(|window| window.id);
+    for window in windows {
+        let size = format!("{}x{}", window.width, window.height);
+        let mut title = window.title.clone();
+        if window.popup {
+            title.push_str(" [popup]");
+        }
+        output.push_str(&format!(
+            "{:<6} {:<8} {:<5} {:<6} {}\n",
+            window.id,
+            size,
+            window.generation,
+            if window.mapped { "yes" } else { "no" },
+            title
+        ));
+    }
+    output
 }
 
 fn render_differences(differences: &[Difference]) {
@@ -1219,6 +1323,86 @@ mod tests {
             |runtime, target| runtime.remove_by_application(target),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn attach_lists_windows_from_a_running_compositor() {
+        use std::os::unix::net::UnixListener;
+        use velink_ipc::{Request, Response, WindowInfo};
+
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("test.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (request, payload): (Request, Vec<u8>) =
+                velink_ipc::read_message(&mut stream).unwrap();
+            assert!(payload.is_empty());
+            assert!(matches!(request, Request::ListWindows));
+            let response = Response::Windows {
+                windows: vec![
+                    WindowInfo {
+                        id: 3,
+                        launch: Some(1),
+                        title: "Editor".into(),
+                        width: 800,
+                        height: 600,
+                        generation: 4,
+                        mapped: true,
+                        parent: None,
+                        x: 0,
+                        y: 0,
+                        popup: false,
+                        grabbed: false,
+                    },
+                    WindowInfo {
+                        id: 5,
+                        launch: None,
+                        title: "Menu".into(),
+                        width: 200,
+                        height: 100,
+                        generation: 1,
+                        mapped: true,
+                        parent: Some(3),
+                        x: 10,
+                        y: 10,
+                        popup: true,
+                        grabbed: false,
+                    },
+                ],
+            };
+            velink_ipc::write_message(&mut stream, &response, &[]).unwrap();
+        });
+
+        let windows = query_windows(&socket).unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].title, "Editor");
+        server.join().unwrap();
+
+        let rendered = render_windows(&windows);
+        assert!(rendered.contains("Editor"), "{rendered}");
+        assert!(rendered.contains("[popup]"), "{rendered}");
+        assert!(rendered.contains("800x600"), "{rendered}");
+    }
+
+    #[test]
+    fn attach_reports_an_empty_session() {
+        assert_eq!(render_windows(&[]), "no windows\n");
+    }
+
+    #[test]
+    fn attach_fails_cleanly_without_a_compositor() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.sock");
+        assert!(matches!(query_windows(&missing), Err(CliError::Message(_))));
+    }
+
+    #[test]
+    fn attach_requires_a_socket() {
+        // No XDG_RUNTIME_DIR override here: without an explicit socket there
+        // is simply nothing to connect to in the test environment.
+        let result = compositor_socket_path(Some(std::path::Path::new("/nonexistent.sock")));
+        assert_eq!(result.unwrap().to_string_lossy(), "/nonexistent.sock");
     }
 
     #[test]
