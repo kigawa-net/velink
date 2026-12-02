@@ -3138,6 +3138,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "velink-runtime"
+version = "0.1.0"
+dependencies = [
+ "velink-core",
+]
+
+[[package]]
 name = "velink-shell"
 version = "0.1.0"
 dependencies = [
@@ -3278,6 +3285,7 @@ dependencies = [
  "tempfile",
  "velink-core",
  "velink-ipc",
+ "velink-runtime",
  "wayland-client",
  "wayland-protocols",
 ]

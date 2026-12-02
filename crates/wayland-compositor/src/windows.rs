@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use velink_core::{BrowserKind, BrowserLaunch, BrowserProcess, launch_local_browser_with};
+use velink_core::BrowserKind;
 use velink_ipc::{Browser, Frame, FrameHeader, PixelFormat, WindowInfo};
+use velink_runtime::{LaunchSpec, LocalNativeRuntime, RuntimeProvider};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum CompositorCommand {
@@ -283,7 +284,7 @@ pub struct Shared {
     wayland_display: Mutex<String>,
     host_clipboard: Mutex<(u64, String)>,
     cursor: Mutex<String>,
-    children: Mutex<Vec<BrowserProcess>>,
+    runtime: Mutex<Box<dyn RuntimeProvider>>,
 }
 
 impl Default for Shared {
@@ -300,7 +301,7 @@ impl Shared {
             wayland_display: Mutex::new(String::new()),
             host_clipboard: Mutex::new((0, String::new())),
             cursor: Mutex::new("default".to_owned()),
-            children: Mutex::new(Vec::new()),
+            runtime: Mutex::new(Box::new(LocalNativeRuntime::new())),
         }
     }
 
@@ -333,10 +334,6 @@ impl Shared {
             Browser::Firefox => BrowserKind::Firefox,
             Browser::Chromium => BrowserKind::Chromium,
         };
-        let request = BrowserLaunch {
-            kind,
-            url: url.to_owned(),
-        };
         // Isolate the browser profile so an instance already running on the
         // host display cannot absorb the launch and leave us without a window.
         let profile =
@@ -363,10 +360,17 @@ impl Shared {
             ),
             BrowserKind::Chromium => (&chromium_args, vec![("WAYLAND_DISPLAY", display.as_str())]),
         };
-        match launch_local_browser_with(&request, &envs, args) {
-            Ok(process) => {
+        let mut spec = LaunchSpec::new(kind, url);
+        for (key, value) in envs {
+            spec = spec.with_env(key, value);
+        }
+        for arg in args {
+            spec = spec.with_arg(*arg);
+        }
+        let created = self.runtime.lock().expect("runtime provider").create(&spec);
+        match created {
+            Ok(_) => {
                 self.reap();
-                self.children.lock().expect("children").push(process);
                 Ok(launch)
             }
             Err(error) => {
@@ -380,10 +384,7 @@ impl Shared {
     }
 
     fn reap(&self) {
-        self.children
-            .lock()
-            .expect("children")
-            .retain_mut(|process| !matches!(process.try_wait(), Ok(Some(_))));
+        self.runtime.lock().expect("runtime provider").reap();
     }
 
     pub fn list_windows(&self) -> Vec<WindowInfo> {
@@ -396,11 +397,7 @@ impl Shared {
     }
 
     pub fn terminate_browsers(&self) {
-        let mut children = self.children.lock().expect("children");
-        for process in children.iter_mut() {
-            let _ = process.terminate();
-        }
-        children.clear();
+        self.runtime.lock().expect("runtime provider").stop_all();
     }
 
     pub fn open_window(&self) -> u64 {

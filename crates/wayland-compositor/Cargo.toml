@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 velink-core.workspace = true
 velink-ipc.workspace = true
+velink-runtime.workspace = true
 smithay = { version = "0.7.0", default-features = false, features = ["wayland_frontend"] }
 calloop = "0.14"
 wayland-protocols = { version = "0.32", features = ["server"] }
