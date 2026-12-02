@@ -5,6 +5,7 @@ members = [
     "crates/velink-ipc",
     "crates/velink-runtime",
     "crates/velink-env",
+    "crates/velink-term",
     "crates/wayland-compositor",
     "apps/desktop",
     "apps/shell",
@@ -33,3 +34,4 @@ tokio = { version = "=1.43.0", features = ["rt-multi-thread", "macros", "net", "
 tokio-tungstenite = "=0.26.2"
 futures-util = { version = "=0.3.31", features = ["sink"] }
 miniz_oxide = "=0.8.9"
+libc = "=0.2.191"

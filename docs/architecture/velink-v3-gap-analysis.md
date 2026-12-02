@@ -73,7 +73,7 @@ Snap 版ブラウザは仮想ソケットに到達できないため明示的に
 | --- | --- | --- |
 | Web Tab | ✅ | 内部スタートページ + 外部ブラウザタブ |
 | Native Application Tab | 🟡 | ブラウザのみ。汎用 GUI アプリの起動 API が無い |
-| Terminal Tab | ⬜ | 未実装 |
+| Terminal Tab | 🟡 | バックエンド（`velink-term`: PTY/VT/画面モデル）実装済み。UI 統合は残る |
 | Browser Runtime Tab | ✅ | 外部ブラウザタブとして実装 |
 | Workspace Tab | 🟡 | Palette とキーボード操作のみ。管理画面は無い |
 | AI Tab | ⬜ | 未実装 |

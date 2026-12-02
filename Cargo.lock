@@ -3348,6 +3348,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "velink-term"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "version-compare"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

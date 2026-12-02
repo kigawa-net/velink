@@ -1,0 +1,383 @@
+//! Minimal ANSI/VT parser: bytes in, screen operations out.
+//!
+//! Only the sequences a shell prompt and common CLI tools emit are covered:
+//! printable text, C0 controls, SGR colors and cursor movement/erasing.
+//! Anything else is ignored (never an error), so unknown extensions degrade
+//! to plain text instead of garbage.
+
+/// Attributes selected by SGR.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Attributes {
+    pub bold: bool,
+    /// 0-7 normal, 8-15 bright, `None` for the default color.
+    pub fg: Option<u8>,
+    /// 0-7 normal, 8-15 bright, `None` for the default color.
+    pub bg: Option<u8>,
+}
+
+/// One parsed screen operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// Printable character (already decoded as UTF-8).
+    Text(char),
+    /// Line feed: cursor down, scrolling if needed.
+    Newline,
+    /// Carriage return: cursor to column 0.
+    CarriageReturn,
+    Backspace,
+    Tab,
+    CursorUp(u16),
+    CursorDown(u16),
+    CursorForward(u16),
+    CursorBack(u16),
+    CursorPosition {
+        row: u16,
+        col: u16,
+    },
+    /// Erase in display. `0` = below, `1` = above, `2` = all.
+    EraseDisplay(u8),
+    /// Erase in line. `0` = right, `1` = left, `2` = whole line.
+    EraseLine(u8),
+    SetAttributes(Attributes),
+}
+
+#[derive(Debug, Default)]
+enum State {
+    #[default]
+    Ground,
+    Escape,
+    Csi {
+        params: Vec<u16>,
+        current: u16,
+        seen: bool,
+    },
+}
+
+/// Incremental byte parser. Keeps incomplete sequences across `feed` calls.
+#[derive(Debug, Default)]
+pub struct Parser {
+    state: State,
+    pending_utf8: Vec<u8>,
+}
+
+impl Parser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed raw PTY bytes, returning the decoded operations in order.
+    /// Invalid UTF-8 becomes U+FFFD; incomplete sequences wait for the next
+    /// feed. Nothing ever errors.
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<Op> {
+        let mut ops = Vec::new();
+        for &byte in bytes {
+            self.feed_byte(byte, &mut ops);
+        }
+        ops
+    }
+
+    fn feed_byte(&mut self, byte: u8, ops: &mut Vec<Op>) {
+        match self.state {
+            State::Ground => match byte {
+                0x1b => {
+                    self.flush_utf8(ops);
+                    self.state = State::Escape;
+                }
+                0x07 | 0x00 => {}
+                0x08 => ops.push(Op::Backspace),
+                0x09 => ops.push(Op::Tab),
+                0x0a..=0x0c => ops.push(Op::Newline),
+                0x0d => ops.push(Op::CarriageReturn),
+                0x00..=0x1f => {}
+                0x7f => {}
+                _ => self.feed_utf8(byte, ops),
+            },
+            State::Escape => match byte {
+                b'[' => {
+                    self.state = State::Csi {
+                        params: Vec::new(),
+                        current: 0,
+                        seen: false,
+                    };
+                }
+                b'(' | b')' => {
+                    // Charset selection: consume one more byte, ignore both.
+                    self.state = State::Ground;
+                    self.pending_utf8.push(byte);
+                }
+                b'M' => {
+                    // Reverse index: treat as cursor up.
+                    ops.push(Op::CursorUp(1));
+                    self.state = State::Ground;
+                }
+                _ => {
+                    // Unknown escape: drop it.
+                    self.state = State::Ground;
+                }
+            },
+            State::Csi { .. } => self.feed_csi(byte, ops),
+        }
+    }
+
+    fn feed_utf8(&mut self, byte: u8, ops: &mut Vec<Op>) {
+        if is_utf8_start(byte) && !self.pending_utf8.is_empty() {
+            // A new character cannot continue the buffered bytes, so those
+            // were invalid: emit them before starting over.
+            self.flush_utf8(ops);
+        }
+        self.pending_utf8.push(byte);
+        self.drain_utf8(ops);
+    }
+
+    fn drain_utf8(&mut self, ops: &mut Vec<Op>) {
+        loop {
+            match std::str::from_utf8(&self.pending_utf8) {
+                Ok(_) => {
+                    self.flush_utf8(ops);
+                    return;
+                }
+                Err(error) => {
+                    let valid = error.valid_up_to();
+                    if valid > 0 {
+                        let text =
+                            String::from_utf8_lossy(&self.pending_utf8[..valid]).into_owned();
+                        self.pending_utf8.drain(..valid);
+                        ops.extend(text.chars().map(Op::Text));
+                        continue;
+                    }
+                    match error.error_len() {
+                        // Incomplete sequence: wait for more bytes.
+                        None if self.pending_utf8.len() < 4 => return,
+                        // Invalid byte: one replacement character.
+                        _ => {
+                            ops.push(Op::Text('\u{FFFD}'));
+                            let drop = error.error_len().unwrap_or(1).max(1);
+                            let drop = drop.min(self.pending_utf8.len());
+                            self.pending_utf8.drain(..drop);
+                            if self.pending_utf8.is_empty() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn flush_utf8(&mut self, ops: &mut Vec<Op>) {
+        // from_utf8_lossy replaces the invalid prefix; the caller only uses
+        // this when no valid split point remains.
+        let text = String::from_utf8_lossy(&self.pending_utf8).into_owned();
+        self.pending_utf8.clear();
+        ops.extend(text.chars().map(Op::Text));
+    }
+
+    fn feed_csi(&mut self, byte: u8, ops: &mut Vec<Op>) {
+        let (params, current, seen) = match &mut self.state {
+            State::Csi {
+                params,
+                current,
+                seen,
+            } => (params, current, seen),
+            _ => unreachable!(),
+        };
+        match byte {
+            b'0'..=b'9' => {
+                *current = current
+                    .saturating_mul(10)
+                    .saturating_add((byte - b'0') as u16);
+                *seen = true;
+            }
+            b';' => {
+                params.push(*current);
+                *current = 0;
+                *seen = false;
+            }
+            b'?' | b'>' | b'!' | b'$' | b'\'' | b'"' | b' ' => {
+                // Private prefixes and intermediates: collect, ignore.
+            }
+            _ => {
+                params.push(*current);
+                // Unknown or unsupported sequences produce nothing.
+                let op = match byte {
+                    b'A' => Some(Op::CursorUp(csi_count(params, *seen))),
+                    b'B' => Some(Op::CursorDown(csi_count(params, *seen))),
+                    b'C' => Some(Op::CursorForward(csi_count(params, *seen))),
+                    b'D' => Some(Op::CursorBack(csi_count(params, *seen))),
+                    b'E' => Some(Op::CursorDown(csi_count(params, *seen))),
+                    b'F' => Some(Op::CursorUp(csi_count(params, *seen))),
+                    b'G' => Some(Op::CursorPosition {
+                        row: 0,
+                        col: params.first().copied().unwrap_or(1).saturating_sub(1),
+                    }),
+                    b'H' | b'f' => {
+                        // Missing parameters default to 1 (top-left), not 0.
+                        let row = params.first().copied().unwrap_or(1).max(1) - 1;
+                        let col = params.get(1).copied().unwrap_or(1).max(1) - 1;
+                        Some(Op::CursorPosition { row, col })
+                    }
+                    b'J' => Some(Op::EraseDisplay(csi_flag(params, *seen) as u8)),
+                    b'K' => Some(Op::EraseLine(csi_flag(params, *seen) as u8)),
+                    b'm' => Some(Op::SetAttributes(sgr_attributes(params))),
+                    _ => None,
+                };
+                *params = Vec::new();
+                self.state = State::Ground;
+                if let Some(op) = op {
+                    ops.push(op);
+                }
+            }
+        }
+    }
+}
+
+fn csi_count(params: &[u16], seen: bool) -> u16 {
+    if seen {
+        params.first().copied().unwrap_or(1).max(1)
+    } else {
+        1
+    }
+}
+
+fn csi_flag(params: &[u16], seen: bool) -> u16 {
+    if seen {
+        params.first().copied().unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+fn sgr_attributes(params: &[u16]) -> Attributes {
+    let mut attrs = Attributes::default();
+    if params.is_empty() {
+        return attrs;
+    }
+    let mut index = 0;
+    while index < params.len() {
+        match params[index] {
+            0 => attrs = Attributes::default(),
+            1 => attrs.bold = true,
+            22 => attrs.bold = false,
+            30..=37 => attrs.fg = Some((params[index] - 30) as u8),
+            90..=97 => attrs.fg = Some((params[index] - 90 + 8) as u8),
+            39 => attrs.fg = None,
+            40..=47 => attrs.bg = Some((params[index] - 40) as u8),
+            100..=107 => attrs.bg = Some((params[index] - 100 + 8) as u8),
+            49 => attrs.bg = None,
+            _ => {}
+        }
+        index += 1;
+    }
+    attrs
+}
+
+fn is_utf8_start(byte: u8) -> bool {
+    // A new leading byte while a sequence is incomplete means the previous
+    // bytes were invalid.
+    byte < 0x80 || (0xC0..0xF8).contains(&byte)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(input: &[u8]) -> Vec<Op> {
+        Parser::new().feed(input)
+    }
+
+    #[test]
+    fn plain_text_is_split_into_characters() {
+        assert_eq!(parse(b"hi"), vec![Op::Text('h'), Op::Text('i')]);
+    }
+
+    #[test]
+    fn c0_controls_become_operations() {
+        assert_eq!(
+            parse(b"a\rb\nc\td"),
+            vec![
+                Op::Text('a'),
+                Op::CarriageReturn,
+                Op::Text('b'),
+                Op::Newline,
+                Op::Text('c'),
+                Op::Tab,
+                Op::Text('d'),
+            ]
+        );
+    }
+
+    #[test]
+    fn multibyte_characters_survive_split_feeds() {
+        let mut parser = Parser::new();
+        let text = "こんにちは";
+        let bytes = text.as_bytes();
+        let mut ops = Vec::new();
+        for chunk in bytes.chunks(2) {
+            ops.extend(parser.feed(chunk));
+        }
+        let rebuilt: String = ops
+            .into_iter()
+            .filter_map(|op| match op {
+                Op::Text(ch) => Some(ch),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rebuilt, text);
+    }
+
+    #[test]
+    fn cursor_movement_defaults_to_one() {
+        assert_eq!(parse(b"\x1b[A"), vec![Op::CursorUp(1)]);
+        assert_eq!(parse(b"\x1b[3C"), vec![Op::CursorForward(3)]);
+        assert_eq!(
+            parse(b"\x1b[2;5H"),
+            vec![Op::CursorPosition { row: 1, col: 4 }]
+        );
+        assert_eq!(
+            parse(b"\x1b[H"),
+            vec![Op::CursorPosition { row: 0, col: 0 }]
+        );
+    }
+
+    #[test]
+    fn erase_modes_are_preserved() {
+        assert_eq!(parse(b"\x1b[2J"), vec![Op::EraseDisplay(2)]);
+        assert_eq!(parse(b"\x1b[K"), vec![Op::EraseLine(0)]);
+        assert_eq!(parse(b"\x1b[1K"), vec![Op::EraseLine(1)]);
+    }
+
+    #[test]
+    fn sgr_colors_and_reset_work() {
+        let ops = parse(b"\x1b[1;31mX\x1b[0mY");
+        assert_eq!(
+            ops,
+            vec![
+                Op::SetAttributes(Attributes {
+                    bold: true,
+                    fg: Some(1),
+                    bg: None
+                }),
+                Op::Text('X'),
+                Op::SetAttributes(Attributes::default()),
+                Op::Text('Y'),
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_sequences_are_dropped_without_losing_text() {
+        assert_eq!(
+            parse(b"a\x1b[?25lBC"),
+            vec![Op::Text('a'), Op::Text('B'), Op::Text('C')]
+        );
+        // DEC private modes, device attributes and the like vanish too.
+        assert_eq!(parse(b"\x1b[>0c\x1b[?1;2cX"), vec![Op::Text('X')]);
+    }
+
+    #[test]
+    fn incomplete_sequences_wait_for_more_bytes() {
+        let mut parser = Parser::new();
+        assert!(parser.feed(b"\x1b[").is_empty());
+        assert_eq!(parser.feed(b"2J"), vec![Op::EraseDisplay(2)]);
+    }
+}
