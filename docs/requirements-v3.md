@@ -586,6 +586,8 @@ Manifest は望ましい環境を定義し、Lockfile は解決済みの環境�
 | CL-13 | 終了コードと機械可読出力 | CI / 自動化向け | P1 |
 | CL-14 | `velink stop` | アプリケーションの停止（SS-06 の CLI 対応） | P1 |
 | CL-15 | `velink status` | 望ましい状態・Lockfile・稼働状態の表示 | P1 |
+| CL-16 | `velink suspend` | アプリケーションの一時停止（SS-04 の CLI 対応） | P2 |
+| CL-17 | `velink resume` | アプリケーションの再開（SS-05 の CLI 対応） | P2 |
 
 ### 4.17 exkes 統合
 

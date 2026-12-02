@@ -178,7 +178,30 @@ impl ContainerRuntime {
     /// Returns the stopped container names. Missing CLI or daemon errors
     /// surface as errors here, unlike the best-effort cleanup in `stop`.
     pub fn remove_by_application(&self, application: &str) -> Result<Vec<String>, RuntimeError> {
-        let mut removed = Vec::new();
+        self.act_on_application(application, "stop", &["rm", "-f"])
+    }
+
+    /// Freeze every running container of the application (`podman pause`,
+    /// cgroup freezer). Processes stop consuming CPU while memory and
+    /// filesystem state stay intact.
+    pub fn suspend_by_application(&self, application: &str) -> Result<Vec<String>, RuntimeError> {
+        self.act_on_application(application, "suspend", &["pause"])
+    }
+
+    /// Thaw containers frozen with [`ContainerRuntime::suspend_by_application`].
+    pub fn resume_by_application(&self, application: &str) -> Result<Vec<String>, RuntimeError> {
+        self.act_on_application(application, "resume", &["unpause"])
+    }
+
+    /// Run `<bin> <args...> <name>` for every running container of the
+    /// application. Returns the affected container names.
+    fn act_on_application(
+        &self,
+        application: &str,
+        verb: &str,
+        args: &[&str],
+    ) -> Result<Vec<String>, RuntimeError> {
+        let mut affected = Vec::new();
         for container in self
             .list()?
             .into_iter()
@@ -186,22 +209,22 @@ impl ContainerRuntime {
         {
             let mut command = std::process::Command::new(&self.config.binary);
             command
-                .args(["rm", "-f", &container.name])
+                .args(args.iter().chain(std::iter::once(&container.name.as_str())))
                 .stdin(Stdio::null())
                 .stderr(Stdio::piped());
             let output = output_with_retry(&mut command).map_err(|error| {
-                RuntimeError::Backend(format!("could not stop {}: {error}", container.name))
+                RuntimeError::Backend(format!("could not {verb} {}: {error}", container.name))
             })?;
             if !output.status.success() {
                 return Err(RuntimeError::Backend(format!(
-                    "could not stop {}: {}",
+                    "could not {verb} {}: {}",
                     container.name,
                     String::from_utf8_lossy(&output.stderr).trim()
                 )));
             }
-            removed.push(container.name);
+            affected.push(container.name);
         }
-        Ok(removed)
+        Ok(affected)
     }
 }
 
@@ -572,5 +595,22 @@ mod tests {
         let runtime = ContainerRuntime::new(ContainerConfig::new(stub.to_string_lossy()));
         assert!(runtime.remove_by_application("editor").unwrap().is_empty());
         assert!(!log.exists());
+    }
+
+    #[test]
+    fn suspend_and_resume_freeze_only_their_own_containers() {
+        let (_directory, stub, log) = stub_ps_rm_bin(
+            "abc123 velink-editor-9 velink.application=editor\n\
+             def456 velink-browser-2 velink.application=browser\n",
+        );
+        let runtime = ContainerRuntime::new(ContainerConfig::new(stub.to_string_lossy()));
+        let suspended = runtime.suspend_by_application("editor").unwrap();
+        assert_eq!(suspended, vec!["velink-editor-9".to_owned()]);
+        let resumed = runtime.resume_by_application("editor").unwrap();
+        assert_eq!(resumed, vec!["velink-editor-9".to_owned()]);
+        let recorded = std::fs::read_to_string(&log).unwrap();
+        assert!(recorded.contains("pause\nvelink-editor-9"), "{recorded}");
+        assert!(recorded.contains("unpause\nvelink-editor-9"), "{recorded}");
+        assert!(!recorded.contains("velink-browser-2"), "{recorded}");
     }
 }

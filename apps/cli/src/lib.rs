@@ -63,6 +63,20 @@ pub enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Freeze running containers for an application (cgroup freezer).
+    Suspend {
+        application: String,
+        /// Suspend containers for every application in the workspace.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Thaw containers frozen with suspend.
+    Resume {
+        application: String,
+        /// Resume containers for every application in the workspace.
+        #[arg(long)]
+        all: bool,
+    },
     /// Create, restore or list environment snapshots.
     Snapshot {
         #[command(subcommand)]
@@ -178,6 +192,8 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
             detach,
         } => run(&cli.dir, &application, detach),
         Command::Stop { application, all } => stop(&cli.dir, &application, all),
+        Command::Suspend { application, all } => suspend(&cli.dir, &application, all),
+        Command::Resume { application, all } => resume(&cli.dir, &application, all),
         Command::Snapshot { command } => snapshot(&cli.dir, command),
         Command::Rollback { to } => rollback(&cli.dir, to),
         Command::Export { file } => export(&cli.dir, &file),
@@ -439,6 +455,48 @@ fn with_wayland(spec: LaunchSpec) -> LaunchSpec {
 }
 
 fn stop(dir: &Path, application: &str, all: bool) -> Result<(), CliError> {
+    control(
+        dir,
+        application,
+        all,
+        "stopped",
+        "no running containers",
+        |runtime, target| runtime.remove_by_application(target),
+    )
+}
+
+fn suspend(dir: &Path, application: &str, all: bool) -> Result<(), CliError> {
+    control(
+        dir,
+        application,
+        all,
+        "suspended",
+        "no running containers",
+        |runtime, target| runtime.suspend_by_application(target),
+    )
+}
+
+fn resume(dir: &Path, application: &str, all: bool) -> Result<(), CliError> {
+    control(
+        dir,
+        application,
+        all,
+        "resumed",
+        "no suspended containers",
+        |runtime, target| runtime.resume_by_application(target),
+    )
+}
+
+/// Run a container control operation (`stop`, `suspend`, `resume`) against
+/// one application or every container application in the workspace.
+fn control(
+    dir: &Path,
+    application: &str,
+    all: bool,
+    past: &str,
+    empty: &str,
+    act: impl Fn(&ContainerRuntime, &str) -> Result<Vec<String>, velink_runtime::RuntimeError>,
+) -> Result<(), CliError> {
     use velink_env::RuntimePlacement;
 
     let environment = Environment::load(dir)?;
@@ -465,19 +523,19 @@ fn stop(dir: &Path, application: &str, all: bool) -> Result<(), CliError> {
         )));
     }
     let runtime = ContainerRuntime::from_env();
-    let mut stopped = 0;
+    let mut affected = 0;
     for target in &targets {
         let resolved = environment.resolve(target)?;
         if !matches!(resolved.runtime, RuntimePlacement::LocalContainer) {
             continue;
         }
-        for name in runtime.remove_by_application(target)? {
-            println!("stopped {name}");
-            stopped += 1;
+        for name in act(&runtime, target)? {
+            println!("{past} {name}");
+            affected += 1;
         }
     }
-    if stopped == 0 {
-        println!("no running containers");
+    if affected == 0 {
+        println!("{empty}");
     }
     Ok(())
 }
@@ -973,6 +1031,30 @@ mod tests {
             }
         }
         assert!(matches!(result, Err(CliError::Message(_))));
+    }
+
+    #[test]
+    fn suspend_and_resume_parse_application_and_all() {
+        let cli = Cli::try_parse_from(["velink", "suspend", "editor"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Suspend {
+                application,
+                all: false
+            } if application == "editor"
+        ));
+        let cli = Cli::try_parse_from(["velink", "resume", "--all", "ignored"]).unwrap();
+        assert!(matches!(cli.command, Command::Resume { all: true, .. }));
+    }
+
+    #[test]
+    fn suspend_rejects_non_container_applications() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("st".to_owned())).unwrap();
+        let result = suspend(workspace.path(), "browser", false);
+        assert!(matches!(result, Err(CliError::Message(_))));
+        let result = resume(workspace.path(), "missing", false);
+        assert!(matches!(result, Err(CliError::Env(_))));
     }
 
     #[test]

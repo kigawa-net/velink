@@ -167,6 +167,15 @@ velink stop --all
 `--all` はワークスペース内のコンテナ実行アプリをすべて対象にします。
 何も稼働していない場合は `no running containers` と表示して終了コード 0 で終わります。
 
+```sh
+velink suspend editor
+velink resume editor
+```
+
+稼働中のコンテナを一時停止（cgroup freezer。CPU を消費せずメモリと
+ファイルシステム状態は保持）・再開します（SS-04 / SS-05 の CLI 対応）。
+`stop` と同じ対象指定（`<app>` / `--all`）が使えます。
+
 ## まだ実装していないコマンド
 
 | コマンド | 理由 |
