@@ -114,6 +114,17 @@ pub enum Command {
         #[arg(long)]
         strays: bool,
     },
+    /// Rebuild a running application from its definition (stop, then start).
+    Recreate {
+        /// Application to rebuild. Omitted with `--all`.
+        application: Option<String>,
+        /// Rebuild every container-backed application in the workspace.
+        #[arg(long)]
+        all: bool,
+        /// Show what would be stopped and started without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Restore a previous velink.lock from history.
     Rollback {
         /// History entry (file stem). Defaults to the newest.
@@ -272,6 +283,11 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
             },
         ),
         Command::Snapshot { command } => snapshot(&cli.dir, command),
+        Command::Recreate {
+            application,
+            all,
+            dry_run,
+        } => recreate(&cli.dir, application.as_deref(), all, dry_run),
         Command::Rollback { to } => rollback(&cli.dir, to),
         Command::Export {
             file,
@@ -844,6 +860,127 @@ fn repair_with(
     }
     if !options.dry_run {
         println!("repair complete");
+    }
+    Ok(())
+}
+
+/// Rebuild containers from the approved definition: stop first, then start
+/// again from the same image and mounts. User data lives outside the
+/// container, so rebuilding does not remove it (SS-07, RC-05).
+fn recreate(
+    dir: &Path,
+    application: Option<&str>,
+    all: bool,
+    dry_run: bool,
+) -> Result<(), CliError> {
+    recreate_with(
+        dir,
+        application,
+        all,
+        dry_run,
+        &mut ContainerRuntime::from_env(),
+    )
+}
+
+fn recreate_with(
+    dir: &Path,
+    application: Option<&str>,
+    all: bool,
+    dry_run: bool,
+    runtime: &mut ContainerRuntime,
+) -> Result<(), CliError> {
+    use velink_env::RuntimePlacement;
+
+    let environment = Environment::load(dir)?;
+    let selected: Vec<String> = if all {
+        environment.application_names().map(str::to_owned).collect()
+    } else if let Some(name) = application {
+        environment.resolve(name)?;
+        vec![name.to_owned()]
+    } else {
+        return Err(CliError::Message(
+            "specify an application, or select every container application with --all".to_owned(),
+        ));
+    };
+
+    // Resolve and validate every target before stopping anything. A
+    // manifest that no longer matches the lockfile could otherwise leave a
+    // running app destroyed and unrecoverable.
+    let committed = environment.read_lock().ok();
+    let differences = committed
+        .as_ref()
+        .map(|lock| environment.verify(lock, false))
+        .transpose()?
+        .unwrap_or_default();
+    let drifted: std::collections::HashSet<&str> = differences
+        .iter()
+        .map(|difference| difference.application.as_str())
+        .collect();
+
+    let mut targets: Vec<String> = Vec::new();
+    for name in &selected {
+        let resolved = environment.resolve(name)?;
+        match resolved.runtime {
+            RuntimePlacement::LocalContainer => {
+                if committed.is_none() {
+                    return Err(CliError::Message(format!(
+                        "{name}: no velink.lock; run velink lock first"
+                    )));
+                }
+                if drifted.contains(name.as_str()) {
+                    return Err(CliError::Message(format!(
+                        "{name}: manifest differs from velink.lock; run velink lock or repair --relock"
+                    )));
+                }
+                targets.push(name.clone());
+            }
+            RuntimePlacement::LocalNative if all => {
+                println!("{name}: local-native (skipped)");
+            }
+            RuntimePlacement::Remote if all => {
+                println!("{name}: remote (skipped; requires exkes)");
+            }
+            RuntimePlacement::LocalNative => {
+                return Err(CliError::Message(format!(
+                    "{name} does not use the container runtime"
+                )));
+            }
+            RuntimePlacement::Remote => {
+                return Err(CliError::Unsupported(format!(
+                    "{name}: remote placement requires exkes, which is not configured"
+                )));
+            }
+        }
+    }
+    if targets.is_empty() {
+        println!("no container applications");
+        return Ok(());
+    }
+
+    if !runtime.cli_available() {
+        return Err(CliError::Message(format!(
+            "{} is not installed; set VELINK_CONTAINER_BIN or install Rootless Podman",
+            runtime.binary_name()
+        )));
+    }
+
+    if dry_run {
+        for name in &targets {
+            println!("would recreate {name}");
+        }
+        return Ok(());
+    }
+
+    // Recreate the layer directories if they went missing while the
+    // container was stopped, then replace each container.
+    environment.apply()?;
+    for name in &targets {
+        for stopped in runtime.remove_by_application(name)? {
+            println!("stopped {stopped}");
+        }
+        let spec = container_spec(&environment, name)?;
+        let process = runtime.create(&spec)?;
+        println!("recreated {name} (pid {})", process.id);
     }
     Ok(())
 }
@@ -2028,6 +2165,114 @@ mod tests {
                 strays: true,
             } if application.as_deref() == Some("editor")
         ));
+    }
+
+    #[test]
+    fn recreate_parses_targets_and_flags() {
+        let cli = Cli::try_parse_from(["velink", "recreate", "editor", "--dry-run"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Recreate {
+                application,
+                all: false,
+                dry_run: true,
+            } if application.as_deref() == Some("editor")
+        ));
+        let cli = Cli::try_parse_from(["velink", "recreate", "--all"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Recreate {
+                application: None,
+                all: true,
+                dry_run: false,
+            }
+        ));
+    }
+
+    #[test]
+    fn recreate_stops_then_starts_from_the_definition() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("recreate".to_owned())).unwrap();
+        pin_editor(workspace.path());
+        lock(workspace.path()).unwrap();
+        apply(workspace.path(), false).unwrap();
+        let keep = workspace.path().join("data/editor/keep.txt");
+        std::fs::write(&keep, "precious").unwrap();
+
+        let (directory, mut runtime, log) = stub_state_runtime();
+        std::fs::write(
+            directory.path().join("ps.txt"),
+            "abc123 velink-editor-1 velink.application=editor\n",
+        )
+        .unwrap();
+        recreate_with(workspace.path(), Some("editor"), false, false, &mut runtime).unwrap();
+        wait_for_exit(&mut runtime);
+
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let removed = calls.find("rm -f velink-editor-1").unwrap();
+        let started = calls.find("run ").unwrap();
+        assert!(removed < started, "{calls}");
+        assert!(calls.contains("--read-only"), "{calls}");
+        assert_eq!(std::fs::read_to_string(&keep).unwrap(), "precious");
+    }
+
+    #[test]
+    fn recreate_does_not_stop_an_app_with_a_stale_lock() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("recreate".to_owned())).unwrap();
+        pin_editor(workspace.path());
+        lock(workspace.path()).unwrap();
+        let editor = workspace.path().join("applications/editor.yaml");
+        let text = std::fs::read_to_string(&editor).unwrap();
+        std::fs::write(&editor, text.replace("[\"/bin/sh\"]", "[\"/bin/bash\"]")).unwrap();
+
+        let (directory, mut runtime, log) = stub_state_runtime();
+        std::fs::write(
+            directory.path().join("ps.txt"),
+            "abc123 velink-editor-1 velink.application=editor\n",
+        )
+        .unwrap();
+        let error = recreate_with(workspace.path(), Some("editor"), false, false, &mut runtime)
+            .unwrap_err();
+        assert!(matches!(error, CliError::Message(_)), "{error:?}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
+    }
+
+    #[test]
+    fn recreate_dry_run_changes_nothing() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("recreate".to_owned())).unwrap();
+        pin_editor(workspace.path());
+        lock(workspace.path()).unwrap();
+
+        let (directory, mut runtime, log) = stub_state_runtime();
+        std::fs::write(
+            directory.path().join("ps.txt"),
+            "abc123 velink-editor-1 velink.application=editor\n",
+        )
+        .unwrap();
+        recreate_with(workspace.path(), Some("editor"), false, true, &mut runtime).unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
+        assert!(!workspace.path().join("data/editor/workspace").exists());
+    }
+
+    #[test]
+    fn recreate_rejects_non_container_applications() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("recreate".to_owned())).unwrap();
+        let (_directory, mut runtime, _log) = stub_state_runtime();
+        let error = recreate_with(
+            workspace.path(),
+            Some("browser"),
+            false,
+            false,
+            &mut runtime,
+        )
+        .unwrap_err();
+        assert!(matches!(error, CliError::Message(_)), "{error:?}");
+
+        let error = recreate_with(workspace.path(), None, false, false, &mut runtime).unwrap_err();
+        assert!(matches!(error, CliError::Message(_)), "{error:?}");
     }
 
     #[test]

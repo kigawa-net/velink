@@ -206,7 +206,25 @@ velink repair --strays
 
 `--dry-run` はディレクトリ作成・コンテナ起動・stray 停止を行わず、変更内容だけを表示します。
 
-### 11. 停止
+### 11. 再構築
+
+```sh
+velink recreate editor
+velink recreate --all
+velink recreate editor --dry-run
+```
+
+定義からアプリケーションを作り直します（SS-07）。稼働中のコンテナを停止してから、
+同じイメージ・マウントで再作成します。ユーザーデータはコンテナ外にあるため削除されません。
+
+- 実行前に Manifest と `velink.lock` を照合し、ずれていれば停止せずにエラーにする
+  （壊れた状態で停止だけが起きるのを防ぐ）
+- `--all` はワークスペース内の `local-container` アプリだけを対象にし、
+  `local-native` / `remote` はスキップする
+- `--dry-run` は停止・起動を行わず、対象だけを表示する
+- イメージ未固定・コンテナ CLI 不在はエラーにする
+
+### 12. 停止
 
 ```sh
 velink stop editor
@@ -238,7 +256,7 @@ velink resume editor
 
 終了コード 2 で、未対応であることを明示します。
 
-### 12. セッションへの接続
+### 13. セッションへの接続
 
 ```sh
 velink attach [--socket PATH] [--watch]
