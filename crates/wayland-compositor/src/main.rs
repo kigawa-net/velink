@@ -146,6 +146,10 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> 
                 }
                 continue;
             }
+            Request::SetVisible { windows } => {
+                shared.set_visible(windows);
+                Response::Ok
+            }
             Request::ListWindows => Response::Windows {
                 windows: shared.list_windows(),
             },

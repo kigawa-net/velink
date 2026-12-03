@@ -179,6 +179,57 @@ fn container_gui_window_is_captured_and_stopped() {
     );
     assert_eq!(full.data.len(), full_pixels * 4);
 
+    // Hidden windows stop producing frames. Showing one captures the
+    // buffer that accumulated while it was hidden.
+    let generation_of = |client: &mut Client| {
+        client
+            .request(&Request::ListWindows)
+            .ok()
+            .and_then(|response| match response {
+                Response::Windows { windows } => windows
+                    .into_iter()
+                    .find(|candidate| candidate.id == window.id),
+                _ => None,
+            })
+            .map(|info| info.generation)
+            .expect("window is listed")
+    };
+    client.set_visible(&[]).expect("hide windows");
+    std::thread::sleep(Duration::from_millis(300));
+    let hidden_generation = generation_of(&mut client);
+    for _ in 0..3 {
+        let _ = client.request(&Request::Key {
+            window: window.id,
+            keycode: 30,
+            pressed: true,
+        });
+        let _ = client.request(&Request::Key {
+            window: window.id,
+            keycode: 30,
+            pressed: false,
+        });
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        generation_of(&mut client),
+        hidden_generation,
+        "a hidden window must not be captured"
+    );
+
+    client.set_visible(&[window.id]).expect("show window");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut shown = None;
+    while Instant::now() < deadline {
+        let generation = generation_of(&mut client);
+        if generation > hidden_generation {
+            shown = client.frame(window.id).expect("frame request");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let shown = shown.expect("showing the window captured its buffer");
+    assert!(shown.data.iter().any(|byte| *byte != 0));
+
     let _ = client.shutdown();
     drop(client);
     compositor.wait_exit();
