@@ -47,6 +47,14 @@ pub struct Screen {
     scroll_offset: usize,
     /// Last window title from OSC 0/2. None until the application sets one.
     title: Option<String>,
+    /// Alternate screen grid (DEC 1047/1049). Swapped with `grid`
+    /// while active so the main screen is preserved underneath.
+    alt_grid: Vec<Vec<Cell>>,
+    alt_cursor: Cursor,
+    /// Whether the alternate screen is currently shown.
+    use_alt: bool,
+    /// Cursor saved by 1048/1049, restored on exit.
+    saved_cursor: Cursor,
 }
 
 impl Screen {
@@ -63,6 +71,10 @@ impl Screen {
             scrollback_limit: 1000,
             scroll_offset: 0,
             title: None,
+            alt_grid: vec![vec![Cell::default(); cols]; rows],
+            alt_cursor: Cursor { row: 0, col: 0 },
+            use_alt: false,
+            saved_cursor: Cursor { row: 0, col: 0 },
         }
     }
 
@@ -184,7 +196,72 @@ impl Screen {
             Op::EraseLine(mode) => self.erase_line(*mode),
             Op::SetAttributes(attrs) => self.attrs = *attrs,
             Op::SetTitle(title) => self.title = Some(title.clone()),
+            Op::DecSet(modes) => self.dec_set(modes),
+            Op::DecReset(modes) => self.dec_reset(modes),
         }
+    }
+
+    fn dec_set(&mut self, modes: &[u16]) {
+        for mode in modes {
+            match mode {
+                // Alternate screen without clearing (1047) or with
+                // clearing (1049); 1048 only saves the cursor. 1049
+                // also saves it. Anything else is accepted and ignored.
+                1047 => self.enter_alt(false),
+                1048 => self.saved_cursor = self.cursor,
+                1049 => {
+                    self.saved_cursor = self.cursor;
+                    self.enter_alt(true);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn dec_reset(&mut self, modes: &[u16]) {
+        for mode in modes {
+            match mode {
+                // 1047 just switches back (the swap already restored the
+                // main cursor); 1049 additionally restores the saved one.
+                1047 => self.exit_alt(false),
+                1049 => self.exit_alt(true),
+                1048 => self.cursor = self.saved_cursor,
+                _ => {}
+            }
+        }
+    }
+
+    /// Show the alternate screen, preserving the main one underneath.
+    /// 1049 clears the fresh screen; 1047 leaves previous alt content.
+    fn enter_alt(&mut self, clear: bool) {
+        if self.use_alt {
+            return;
+        }
+        self.use_alt = true;
+        std::mem::swap(&mut self.grid, &mut self.alt_grid);
+        std::mem::swap(&mut self.cursor, &mut self.alt_cursor);
+        if clear {
+            for row in self.grid.iter_mut() {
+                row.fill(Cell::default());
+            }
+            self.cursor = Cursor { row: 0, col: 0 };
+        }
+        self.scroll_offset = 0;
+    }
+
+    /// Return to the main screen. With `restore` (1049), the cursor saved
+    /// on entry comes back; otherwise the main cursor kept by the swap.
+    fn exit_alt(&mut self, restore: bool) {
+        if !self.use_alt {
+            return;
+        }
+        self.use_alt = false;
+        std::mem::swap(&mut self.grid, &mut self.alt_grid);
+        std::mem::swap(&mut self.cursor, &mut self.alt_cursor);
+        if restore {
+            self.cursor = self.saved_cursor;
+        }
+        self.scroll_offset = 0;
     }
 
     pub fn apply_all<'a>(&mut self, ops: impl IntoIterator<Item = &'a Op>) {
@@ -195,19 +272,24 @@ impl Screen {
 
     /// Resize preserving the visible content top-left; the cursor is clamped.
     /// Lines that no longer fit are dropped (scrollback keeps history).
+    /// Both buffers are resized so switching never sees a stale shape.
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let cols = cols.max(1);
         let rows = rows.max(1);
-        let mut grid = vec![vec![Cell::default(); cols]; rows];
-        for (dest, source) in grid.iter_mut().zip(self.grid.iter()) {
-            let width = dest.len().min(source.len());
-            dest[..width].copy_from_slice(&source[..width]);
+        for grid in [&mut self.grid, &mut self.alt_grid] {
+            let mut resized = vec![vec![Cell::default(); cols]; rows];
+            for (dest, source) in resized.iter_mut().zip(grid.iter()) {
+                let width = dest.len().min(source.len());
+                dest[..width].copy_from_slice(&source[..width]);
+            }
+            *grid = resized;
         }
-        self.grid = grid;
         self.cols = cols;
         self.rows = rows;
         self.cursor.row = self.cursor.row.min(rows - 1);
         self.cursor.col = self.cursor.col.min(cols - 1);
+        self.alt_cursor.row = self.alt_cursor.row.min(rows - 1);
+        self.alt_cursor.col = self.alt_cursor.col.min(cols - 1);
         self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
     }
 
@@ -255,10 +337,13 @@ impl Screen {
 
     fn scroll_up(&mut self) {
         let top = self.grid.remove(0);
-        self.scrollback.push(top);
-        if self.scrollback.len() > self.scrollback_limit {
-            let excess = self.scrollback.len() - self.scrollback_limit;
-            self.scrollback.drain(..excess);
+        // The alternate screen scrolls in place and keeps no history.
+        if !self.use_alt {
+            self.scrollback.push(top);
+            if self.scrollback.len() > self.scrollback_limit {
+                let excess = self.scrollback.len() - self.scrollback_limit;
+                self.scrollback.drain(..excess);
+            }
         }
         self.grid.push(vec![Cell::default(); self.cols]);
         // New output takes the view back to live.
@@ -399,6 +484,51 @@ mod tests {
         assert_eq!(screen.scroll(100), 1);
         assert_eq!(screen.scroll(-100), 0);
         assert!(screen.is_live());
+    }
+
+    #[test]
+    fn alt_screen_preserves_main_and_keeps_no_history() {
+        let mut screen = Screen::new(10, 3);
+        screen.apply_all(&Parser::new().feed(b"main1\nmain2\n"));
+        assert_eq!(screen.visible_text(0), Some("main1".to_owned()));
+        // 1049: switch, clear, and remember the cursor.
+        screen.apply_all(&Parser::new().feed(b"\x1b[?1049h"));
+        assert_eq!(screen.visible_text(0), Some(String::new()));
+        assert_eq!(screen.visible_text(1), Some(String::new()));
+        screen.apply_all(&Parser::new().feed(b"alt1\nalt2\nalt3\nalt4\n"));
+        assert_eq!(screen.scrollback_len(), 0, "alt scrolls in place");
+        assert_eq!(screen.visible_text(0), Some("alt3".to_owned()));
+        // Exit restores the main screen and its cursor position.
+        screen.apply(&Op::DecReset(vec![1049]));
+        assert_eq!(screen.visible_text(0), Some("main1".to_owned()));
+        assert_eq!(screen.visible_text(1), Some("main2".to_owned()));
+        assert_eq!(screen.scrollback_len(), 0);
+    }
+
+    #[test]
+    fn alt_screen_1047_keeps_content_and_cursor() {
+        let mut screen = Screen::new(10, 3);
+        screen.apply_all(&Parser::new().feed(b"\x1b[?1047h"));
+        screen.apply_all(&Parser::new().feed(b"tmp"));
+        screen.apply(&Op::DecReset(vec![1047]));
+        assert_eq!(screen.visible_text(0), Some(String::new()));
+        // Re-entering 1047 shows the previous alt content, not a blank.
+        screen.apply_all(&Parser::new().feed(b"\x1b[?1047h"));
+        assert_eq!(screen.visible_text(0), Some("tmp".to_owned()));
+        screen.apply(&Op::DecReset(vec![1047]));
+    }
+
+    #[test]
+    fn resize_keeps_both_buffers_shaped() {
+        let mut screen = Screen::new(10, 2);
+        screen.apply_all(&Parser::new().feed(b"\x1b[?1049h"));
+        screen.resize(6, 4);
+        assert_eq!(screen.cols(), 6);
+        assert_eq!(screen.rows(), 4);
+        screen.apply(&Op::DecReset(vec![1049]));
+        assert_eq!(screen.cols(), 6);
+        assert_eq!(screen.rows(), 4);
+        assert_eq!(screen.visible_text(3), Some(String::new()));
     }
 
     #[test]
