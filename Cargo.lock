@@ -3840,6 +3840,7 @@ dependencies = [
  "velink-core",
  "velink-env",
  "velink-ipc",
+ "velink-runtime",
  "velink-term",
 ]
 

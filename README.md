@@ -63,7 +63,9 @@ Command Palette の **Associate Environment** でパスを指定すると検証�
 **Clear Environment Association** で解除します。関連付けは Workspace ごとに
 セッションへ保存され、セキュリティ情報にも表示されます。
 関連付けた環境のアプリは **Environment App: 名前** から起動できます。host GUI /
-ブラウザ / コンテナの違いは compositor が Manifest を解決して振り分けます。
+ブラウザ / コンテナの違いは Manifest に従って振り分けます。GUI を持たない
+`local-container` アプリ（`command` だけの CLI）は、同じマウント・環境変数・
+ネットワーク制限のまま `docker`/`podman run -it` のターミナルタブとして開きます。
 起動したタブは環境とアプリ名を保持し、ウィンドウが閉じた後も **Relaunch** で
 同じ定義から再起動できます。
 
