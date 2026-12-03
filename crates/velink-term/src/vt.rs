@@ -9,6 +9,8 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Attributes {
     pub bold: bool,
+    /// Faint text (SGR 2). The shell renders it at reduced opacity.
+    pub dim: bool,
     pub underline: bool,
     pub inverse: bool,
     pub strikethrough: bool,
@@ -27,6 +29,10 @@ pub enum Op {
     CarriageReturn,
     Backspace,
     Tab,
+    /// Save the cursor position (DECSC `ESC 7`, `CSI s`).
+    SaveCursor,
+    /// Restore the cursor position (DECRC `ESC 8`, `CSI u`).
+    RestoreCursor,
     CursorUp(u16),
     CursorDown(u16),
     CursorForward(u16),
@@ -134,6 +140,16 @@ impl Parser {
                 b'M' => {
                     // Reverse index: treat as cursor up.
                     ops.push(Op::CursorUp(1));
+                    self.state = State::Ground;
+                }
+                b'7' => {
+                    // DECSC: save the cursor position.
+                    ops.push(Op::SaveCursor);
+                    self.state = State::Ground;
+                }
+                b'8' => {
+                    // DECRC: restore the cursor position.
+                    ops.push(Op::RestoreCursor);
                     self.state = State::Ground;
                 }
                 _ => {
@@ -302,6 +318,8 @@ impl Parser {
                     }
                     b'J' => Some(Op::EraseDisplay(csi_flag(params, *seen) as u8)),
                     b'K' => Some(Op::EraseLine(csi_flag(params, *seen) as u8)),
+                    b's' => Some(Op::SaveCursor),
+                    b'u' => Some(Op::RestoreCursor),
                     b'm' => Some(Op::SetAttributes(sgr_attributes(params))),
                     b'h' | b'l' if *private == Some(b'?') => {
                         // The outer arm already pushed `current`; a bare
@@ -357,10 +375,15 @@ fn sgr_attributes(params: &[u16]) -> Attributes {
         match params[index] {
             0 => attrs = Attributes::default(),
             1 => attrs.bold = true,
+            // 2 is faint; 22 resets to normal intensity (clears both).
+            2 => attrs.dim = true,
+            22 => {
+                attrs.bold = false;
+                attrs.dim = false;
+            }
             4 => attrs.underline = true,
             7 => attrs.inverse = true,
             9 => attrs.strikethrough = true,
-            22 => attrs.bold = false,
             24 => attrs.underline = false,
             27 => attrs.inverse = false,
             29 => attrs.strikethrough = false,
@@ -550,6 +573,38 @@ mod tests {
     }
 
     #[test]
+    fn cursor_save_and_restore_parse() {
+        // DECSC/DECRC and their CSI equivalents produce the same ops.
+        assert_eq!(parse(b"\x1b7"), vec![Op::SaveCursor]);
+        assert_eq!(parse(b"\x1b8"), vec![Op::RestoreCursor]);
+        assert_eq!(parse(b"\x1b[s"), vec![Op::SaveCursor]);
+        assert_eq!(parse(b"\x1b[u"), vec![Op::RestoreCursor]);
+        // Same bytes, spelled out explicitly.
+        assert_eq!(parse(&[0x1b, b'[', b'u']), vec![Op::RestoreCursor]);
+    }
+
+    #[test]
+    fn sgr_dim_parses_and_clears_with_normal_intensity() {
+        let ops = parse(b"\x1b[2mX");
+        assert_eq!(
+            ops,
+            vec![
+                Op::SetAttributes(Attributes {
+                    dim: true,
+                    ..Attributes::default()
+                }),
+                Op::Text('X'),
+            ]
+        );
+        // 22 clears faint as well as bold (normal intensity).
+        let ops = parse(b"\x1b[1;2;22mX");
+        assert_eq!(
+            ops,
+            vec![Op::SetAttributes(Attributes::default()), Op::Text('X'),]
+        );
+    }
+
+    #[test]
     fn sgr_modifiers_parse_and_clear() {
         // 4 underline, 7 inverse, 9 strikethrough in one sequence.
         let ops = parse(b"\x1b[4;7;9mX");
@@ -612,14 +667,18 @@ mod tests {
                 Op::Text('Z'),
             ]
         );
-        // Truncated sequences leave the color unchanged instead of erroring.
         assert_eq!(
             parse(b"\x1b[38;5m"),
             vec![Op::SetAttributes(Attributes::default())]
         );
+        // A truncated truecolor still degrades to the SGR codes its
+        // numbers carry (`2` is faint); malformed input never errors.
         assert_eq!(
             parse(b"\x1b[38;2;10;20m"),
-            vec![Op::SetAttributes(Attributes::default())]
+            vec![Op::SetAttributes(Attributes {
+                dim: true,
+                ..Attributes::default()
+            })]
         );
         // Foreground 39 and background 49 reset to the default.
         let ops = parse(b"\x1b[38;5;200;48;5;22mX\x1b[39;49mY");

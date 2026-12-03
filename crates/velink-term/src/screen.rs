@@ -25,6 +25,7 @@ pub enum Color {
 pub struct Cell {
     pub ch: char,
     pub bold: bool,
+    pub dim: bool,
     pub underline: bool,
     pub inverse: bool,
     pub strikethrough: bool,
@@ -37,6 +38,7 @@ impl Default for Cell {
         Self {
             ch: ' ',
             bold: false,
+            dim: false,
             underline: false,
             inverse: false,
             strikethrough: false,
@@ -221,6 +223,8 @@ impl Screen {
             }
             Op::EraseDisplay(mode) => self.erase_display(*mode),
             Op::EraseLine(mode) => self.erase_line(*mode),
+            Op::SaveCursor => self.saved_cursor = self.cursor,
+            Op::RestoreCursor => self.cursor = self.saved_cursor,
             Op::SetAttributes(attrs) => self.attrs = *attrs,
             Op::SetTitle(title) => self.title = Some(title.clone()),
             Op::DecSet(modes) => self.dec_set(modes),
@@ -344,6 +348,7 @@ impl Screen {
         *cell = Cell {
             ch,
             bold: self.attrs.bold,
+            dim: self.attrs.dim,
             underline: self.attrs.underline,
             inverse: self.attrs.inverse,
             strikethrough: self.attrs.strikethrough,
@@ -640,6 +645,20 @@ mod tests {
         let line = screen.line(0).unwrap();
         assert!(line[0].underline && line[0].inverse && line[0].strikethrough);
         assert!(!line[1].underline && !line[1].inverse && !line[1].strikethrough);
+    }
+
+    #[test]
+    fn dim_and_cursor_save_restore_work() {
+        let mut screen = Screen::new(10, 2);
+        screen.apply_all(&Parser::new().feed(b"\x1b[2mD"));
+        assert!(screen.line(0).unwrap()[0].dim);
+        screen.apply_all(&Parser::new().feed(b"\x1b[22m"));
+        screen.apply_all(&Parser::new().feed(b"N"));
+        assert!(!screen.line(0).unwrap()[1].dim);
+        // Save at (0, 2), move away, restore returns; Y overwrites there.
+        screen.apply_all(&Parser::new().feed(b"\x1b7\x1b[1;5HX\x1b8Y"));
+        assert_eq!(screen.cursor(), Cursor { row: 0, col: 3 });
+        assert_eq!(screen.line_text(0), Some("DNY X".to_owned()));
     }
 
     #[test]

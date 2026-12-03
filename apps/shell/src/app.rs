@@ -2931,6 +2931,7 @@ impl Shell {
             let mut run_fg = TermColor::Default;
             let mut run_bg = TermColor::Default;
             let mut run_bold = false;
+            let mut run_dim = false;
             let mut run_underline = false;
             let mut run_inverse = false;
             let mut run_strike = false;
@@ -2939,6 +2940,7 @@ impl Shell {
                              fg: TermColor,
                              bg: TermColor,
                              bold: bool,
+                             dim: bool,
                              underline: bool,
                              inverse: bool,
                              strike: bool| {
@@ -2958,7 +2960,7 @@ impl Shell {
                         ansi_color(bg, false),
                     );
                 }
-                let text_color = ansi_color(fg, bold);
+                let text_color = apply_dim(ansi_color(fg, bold), dim);
                 painter.text(
                     at,
                     Align2::LEFT_TOP,
@@ -2995,6 +2997,7 @@ impl Shell {
                 if cell.fg != run_fg
                     || cell.bg != run_bg
                     || cell.bold != run_bold
+                    || cell.dim != run_dim
                     || cell.underline != run_underline
                     || cell.inverse != run_inverse
                     || cell.strikethrough != run_strike
@@ -3005,6 +3008,7 @@ impl Shell {
                         run_fg,
                         run_bg,
                         run_bold,
+                        run_dim,
                         run_underline,
                         run_inverse,
                         run_strike,
@@ -3012,6 +3016,7 @@ impl Shell {
                     run_fg = cell.fg;
                     run_bg = cell.bg;
                     run_bold = cell.bold;
+                    run_dim = cell.dim;
                     run_underline = cell.underline;
                     run_inverse = cell.inverse;
                     run_strike = cell.strikethrough;
@@ -3024,6 +3029,7 @@ impl Shell {
                 run_fg,
                 run_bg,
                 run_bold,
+                run_dim,
                 run_underline,
                 run_inverse,
                 run_strike,
@@ -3613,6 +3619,16 @@ fn evdev_button(button: PointerButton) -> u32 {
 /// set, so selection-like highlighting renders without extra state.
 fn resolve_inverse(fg: TermColor, bg: TermColor, inverse: bool) -> (TermColor, TermColor) {
     if inverse { (bg, fg) } else { (fg, bg) }
+}
+
+/// Reduce the text opacity for faint text (SGR 2), leaving the color
+/// untouched when the flag is off.
+fn apply_dim(color: Color32, dim: bool) -> Color32 {
+    if dim {
+        color.gamma_multiply(0.6)
+    } else {
+        color
+    }
 }
 
 fn ansi_color(color: TermColor, bold: bool) -> Color32 {
@@ -4515,6 +4531,14 @@ mod tests {
         assert!(!ime_composing(&egui::ImeEvent::Disabled, true));
         assert!(ime_composing(&egui::ImeEvent::Enabled, true));
         assert!(!ime_composing(&egui::ImeEvent::Enabled, false));
+    }
+
+    #[test]
+    fn dim_reduces_opacity_only_when_set() {
+        let solid = Color32::from_rgb(200, 200, 200);
+        assert_eq!(apply_dim(solid, false), solid);
+        let dimmed = apply_dim(solid, true);
+        assert!(dimmed.a() < solid.a() || dimmed.r() < solid.r());
     }
 
     #[test]
