@@ -1384,6 +1384,9 @@ fn status(dir: &Path, json: bool) -> Result<(), CliError> {
             Some(digest) => println!("  image: {}", short_digest(digest)),
             None => println!("  image: unpinned"),
         }
+        if !application.env.is_empty() {
+            println!("  env: {}", application.env.join(", "));
+        }
         if application.running_known {
             if application.running.is_empty() {
                 println!("  running: none observed");
@@ -1491,11 +1494,18 @@ fn assemble_report(
                 RuntimePlacement::Remote => "remote",
             }
             .to_owned(),
-            manifest_digest: locked.manifest_digest,
-            image_digest: locked.image_digest,
+            manifest_digest: locked.manifest_digest.clone(),
+            image_digest: locked.image_digest.clone(),
             verified: !drifted.contains(name),
             running: running_names,
             running_known: running.is_some(),
+            // Names and sources only. Values are resolved at `velink run`
+            // time and must never appear in status output (EC-12).
+            env: locked
+                .env
+                .iter()
+                .map(|entry| format!("{}={}", entry.name, entry.source))
+                .collect(),
         });
     }
     applications.sort_by(|left, right| left.name.cmp(&right.name));
@@ -1577,6 +1587,14 @@ fn render_status_json(report: &StatusReport) -> String {
                 .unwrap_or_else(|| "null".to_owned())
         ));
         output.push_str(&format!("      \"verified\": {},\n", application.verified));
+        output.push_str("      \"env\": [");
+        for (env_index, entry) in application.env.iter().enumerate() {
+            if env_index > 0 {
+                output.push_str(", ");
+            }
+            output.push_str(&format!("\"{entry}\""));
+        }
+        output.push_str("],\n");
         output.push_str(&format!(
             "      \"running_known\": {},\n",
             application.running_known
@@ -1613,6 +1631,8 @@ struct StatusApp {
     verified: bool,
     running: Vec<String>,
     running_known: bool,
+    /// Environment declarations as `NAME=source`. Never values (EC-12).
+    env: Vec<String>,
 }
 
 fn short_digest(digest: &str) -> String {
@@ -2833,5 +2853,41 @@ mod tests {
             ]),
             2
         );
+    }
+
+    #[test]
+    fn status_reports_env_declarations_without_values() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("st".to_owned())).unwrap();
+        let editor = workspace.path().join("applications/editor.yaml");
+        let text = fs::read_to_string(&editor).unwrap();
+        fs::write(
+            &editor,
+            text.replace(
+                "# digest: sha256:<64 hex characters>",
+                "digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ) + "  env:\n    - name: LOG_LEVEL\n      value: debug\n    - name: API_TOKEN\n      valueFrom:\n        env: TEST_VELINK_STATUS_TOKEN\n",
+        )
+        .unwrap();
+        lock(workspace.path()).unwrap();
+        let environment = Environment::load(workspace.path()).unwrap();
+        let report = assemble_report(&environment, canned_running(false)).unwrap();
+        let editor = report
+            .applications
+            .iter()
+            .find(|application| application.name == "editor")
+            .unwrap();
+        assert_eq!(
+            editor.env,
+            vec![
+                "LOG_LEVEL=literal".to_owned(),
+                "API_TOKEN=env:TEST_VELINK_STATUS_TOKEN".to_owned(),
+            ]
+        );
+        let rendered = render_status_json(&report);
+        assert!(rendered.contains(
+            "\"env\": [\"LOG_LEVEL=literal\", \"API_TOKEN=env:TEST_VELINK_STATUS_TOKEN\"]"
+        ));
+        assert!(!rendered.contains("tok-"), "{rendered}");
     }
 }

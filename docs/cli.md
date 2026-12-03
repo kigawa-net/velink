@@ -214,6 +214,7 @@ velink status --json
 望ましい状態（Manifest / Lockfile の Digest）、現在の設定・データ、稼働中のコンテナを
 並べて表示します。ワークスペースに無いコンテナは stray として報告します。
 `--json` は CI / 自動化向けの機械可読出力（CL-13）です。
+環境変数の宣言は `NAME=出所` の形で表示します（値は表示しません。EC-12）。
 
 ロックファイルがある場合、末尾にローカルで到達している再現性レベルも表示します
 （`verify --levels` の要約）。`--json` では `reproducibility` に
