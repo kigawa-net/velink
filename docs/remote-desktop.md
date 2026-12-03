@@ -134,7 +134,8 @@ macOS では `/Applications` と `~/Applications` の `.app` バンドル
 GitHub Release の最新版から `velink_*-setup.exe`（NSIS インストーラー）をダウンロードして実行する。
 `v*` タグの push 時に Release へ自動添付される。タグ前でも Actions の `Release` ワークフローの
 成果物 `velink-windows-installer` から取得できる。インストール後はスタートメニューの
-「velink」から接続し、「velink Settings」から設定を開く。
+「velink」を開くとランチャー（リモートデスクトップ / コンテナ / 設定）が出る。
+「velink Settings」から直接設定も開ける。
 
 インストーラーは署名されていないため、初回実行時に Windows SmartScreen の警告が表示される。
 「詳細情報」→「実行」で続行する。
@@ -233,7 +234,8 @@ GitHub Release の最新版から `velink_*.dmg` をダウンロードして開�
 xattr -cr /Applications/velink.app
 ```
 
-外した後に `velink.app` をダブルクリックで起動する。
+外した後に `velink.app` をダブルクリックで起動する。引数なし起動では
+リモートデスクトップ / コンテナ / 設定を選ぶランチャーが開く。
 
 ### 接続先の設定
 

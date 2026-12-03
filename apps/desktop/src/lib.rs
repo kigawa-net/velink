@@ -2,6 +2,7 @@ mod auth;
 mod containers_gui;
 mod containers_ops;
 mod endpoint;
+mod launcher_gui;
 mod platform;
 mod remote_client;
 mod settings_gui;
@@ -25,48 +26,20 @@ pub fn run() -> Result<(), String> {
         }
         return open_containers(dir);
     }
-    if first.is_none() || first.as_deref() == Some("remote") {
+    if first.is_none() {
+        return match launcher_gui::open()? {
+            Some(launcher_gui::LauncherChoice::Remote) => run_remote(None),
+            Some(launcher_gui::LauncherChoice::Containers) => open_containers(None),
+            Some(launcher_gui::LauncherChoice::Settings) => run_settings_then_connect(),
+            None => Ok(()),
+        };
+    }
+    if first.as_deref() == Some("remote") {
         let cli = args.next();
         if args.next().is_some() {
             return Err("unexpected extra arguments".into());
         }
-        let config = endpoint::default_config_path();
-        let url = match endpoint::configured_endpoint(cli, config.as_deref())? {
-            Some(url) => url,
-            None => match settings_gui::open(config.clone()) {
-                Ok(Some(url)) => url,
-                Ok(None) => return Ok(()),
-                Err(error) => {
-                    eprintln!("velink: could not open settings: {error}");
-                    endpoint::prompt(
-                        config.as_deref(),
-                        &mut std::io::stdin().lock(),
-                        &mut std::io::stdout(),
-                    )?
-                }
-            },
-        };
-        // Only TLS endpoints are authenticated; ws:// stays unauthenticated (LAN use).
-        let credentials = if url.starts_with("wss://") {
-            let cfg = auth::AuthConfig::from_environment(config.as_deref());
-            let token_path = auth::token_path_from(config.clone())
-                .ok_or("cannot determine the config directory for token.json")?;
-            let access_token =
-                auth::obtain_access_token(&cfg, &token_path, &mut std::io::stdout())?;
-            Some(remote_client::Credentials {
-                access_token,
-                token_path: Some(token_path),
-            })
-        } else {
-            None
-        };
-        // Direct TCP endpoints may need a VNC password: environment wins,
-        // then the `vnc_password` config key (stored with 0600 permissions).
-        let vnc_password = url
-            .starts_with("vnc://")
-            .then(|| vnc_password_from(config.as_deref()))
-            .flatten();
-        return remote_client::run(&url, credentials, vnc_password);
+        return run_remote(cli);
     }
     let browser = first.unwrap();
     let Some(url) = args.next() else {
@@ -104,6 +77,61 @@ pub fn run() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Connect to a remote endpoint: explicit URL, else the saved endpoint,
+/// else the settings window (which connects on Save).
+fn run_remote(cli: Option<String>) -> Result<(), String> {
+    let config = endpoint::default_config_path();
+    let url = match endpoint::configured_endpoint(cli, config.as_deref())? {
+        Some(url) => url,
+        None => match settings_gui::open(config.clone()) {
+            Ok(Some(url)) => url,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                eprintln!("velink: could not open settings: {error}");
+                endpoint::prompt(
+                    config.as_deref(),
+                    &mut std::io::stdin().lock(),
+                    &mut std::io::stdout(),
+                )?
+            }
+        },
+    };
+    connect_remote(&url, &config)
+}
+
+/// Always show the settings window; connect when it saves an endpoint.
+fn run_settings_then_connect() -> Result<(), String> {
+    let config = endpoint::default_config_path();
+    match settings_gui::open(config.clone())? {
+        Some(url) => connect_remote(&url, &config),
+        None => Ok(()),
+    }
+}
+
+fn connect_remote(url: &str, config: &Option<std::path::PathBuf>) -> Result<(), String> {
+    // Only TLS endpoints are authenticated; ws:// stays unauthenticated (LAN use).
+    let credentials = if url.starts_with("wss://") {
+        let cfg = auth::AuthConfig::from_environment(config.as_deref());
+        let token_path = auth::token_path_from(config.clone())
+            .ok_or("cannot determine the config directory for token.json")?;
+        let access_token =
+            auth::obtain_access_token(&cfg, &token_path, &mut std::io::stdout())?;
+        Some(remote_client::Credentials {
+            access_token,
+            token_path: Some(token_path),
+        })
+    } else {
+        None
+    };
+    // Direct TCP endpoints may need a VNC password: environment wins,
+    // then the `vnc_password` config key (stored with 0600 permissions).
+    let vnc_password = url
+        .starts_with("vnc://")
+        .then(|| vnc_password_from(config.as_deref()))
+        .flatten();
+    remote_client::run(url, credentials, vnc_password)
 }
 
 /// VNC password for direct TCP (`vnc://`) endpoints. The environment wins,
