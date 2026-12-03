@@ -26,7 +26,7 @@ use smithay::input::touch::{
 };
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::wayland_server::Resource;
-use smithay::reexports::wayland_server::protocol::{wl_seat, wl_shm};
+use smithay::reexports::wayland_server::protocol::{wl_output, wl_seat, wl_shm};
 use smithay::utils::{Point, Rectangle, Serial, Size, Transform};
 use smithay::wayland::compositor::CompositorClientState as ClientCompositorState;
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
@@ -49,7 +49,7 @@ use smithay::{
     wayland::{
         buffer::BufferHandler,
         compositor::{
-            CompositorClientState, CompositorHandler, CompositorState, SUBSURFACE_ROLE,
+            CompositorClientState, CompositorHandler, CompositorState, Damage, SUBSURFACE_ROLE,
             SubsurfaceCachedState, with_states,
         },
         output::{OutputHandler, OutputManagerState},
@@ -821,14 +821,15 @@ impl CompositorHandler for State {
 
     fn commit(&mut self, surface: &WlSurface) {
         let window_id = self.surfaces.get(surface).copied();
-        let assignment = with_states(surface, |states| {
-            match states
+        let (assignment, damage, scale, transform) = with_states(surface, |states| {
+            let mut cache = states
                 .cached_state
-                .get::<smithay::wayland::compositor::SurfaceAttributes>()
-                .current()
-                .buffer
-                .as_ref()
-            {
+                .get::<smithay::wayland::compositor::SurfaceAttributes>();
+            let attributes = cache.current();
+            // Damage accumulates across commits; consume it so the next
+            // commit only reports fresh rectangles.
+            let damage = std::mem::take(&mut attributes.damage);
+            let assignment = match attributes.buffer.as_ref() {
                 Some(smithay::wayland::compositor::BufferAssignment::NewBuffer(buffer)) => {
                     BufferState::New(buffer.clone())
                 }
@@ -836,7 +837,13 @@ impl CompositorHandler for State {
                     BufferState::Removed
                 }
                 None => BufferState::Unchanged,
-            }
+            };
+            (
+                assignment,
+                damage,
+                attributes.buffer_scale,
+                attributes.buffer_transform,
+            )
         });
 
         if window_id.is_none() {
@@ -856,13 +863,32 @@ impl CompositorHandler for State {
         if let Some(window_id) = window_id {
             match assignment {
                 BufferState::New(buffer) => {
-                    if let Ok(Some(captured)) = with_buffer_contents(&buffer, copy_shm) {
-                        self.shared.push_frame(
+                    let size = buffer_size(&buffer);
+                    let needs_full = size.is_none_or(|(width, height)| {
+                        transform != wl_output::Transform::Normal
+                            || scale <= 0
+                            || self.shared.needs_full_frame(window_id, width, height)
+                    });
+                    let region = if needs_full {
+                        None
+                    } else {
+                        size.and_then(|(width, height)| {
+                            damage_to_region(&damage, scale, width, height)
+                        })
+                    };
+                    if let Ok(Some(captured)) = with_buffer_contents(&buffer, |ptr, len, data| {
+                        copy_shm_region(ptr, len, data, region)
+                    }) {
+                        self.shared.push_frame_region(
                             window_id,
                             captured.width,
                             captured.height,
                             captured.stride,
                             captured.format,
+                            captured.region_x,
+                            captured.region_y,
+                            captured.region_width,
+                            captured.region_height,
                             captured.pixels,
                         );
                         let location = with_states(surface, |states| {
@@ -921,14 +947,6 @@ impl SeatHandler for State {
     }
 }
 
-struct CapturedFrame {
-    width: u32,
-    height: u32,
-    stride: u32,
-    format: PixelFormat,
-    pixels: Vec<u8>,
-}
-
 enum BufferState {
     New(wl_buffer::WlBuffer),
     Removed,
@@ -938,7 +956,109 @@ enum BufferState {
 /// Display tick used to pace client frame callbacks (~60 Hz).
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
+struct CapturedFrame {
+    /// Full surface size in pixels.
+    width: u32,
+    height: u32,
+    /// Row stride of the client buffer, not of the captured payload.
+    stride: u32,
+    format: PixelFormat,
+    region_x: u32,
+    region_y: u32,
+    region_width: u32,
+    region_height: u32,
+    /// Tightly packed pixels of the region (`region_width * 4` per row).
+    pixels: Vec<u8>,
+}
+
+/// Damaged rectangle in buffer pixels.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DamageRegion {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+/// Buffer size without copying pixels. `None` for non-SHM buffers.
+fn buffer_size(buffer: &wl_buffer::WlBuffer) -> Option<(u32, u32)> {
+    with_buffer_contents(buffer, |_, _, data| {
+        (data.width > 0 && data.height > 0).then_some((data.width as u32, data.height as u32))
+    })
+    .ok()
+    .flatten()
+}
+
+/// Union of the client damage rectangles, clamped to the buffer.
+///
+/// `Damage::Surface` is in surface coordinates, so it is scaled into buffer
+/// pixels. `None` means "no usable damage": the caller must send a full frame.
+fn damage_to_region(
+    damage: &[Damage],
+    scale: i32,
+    width: u32,
+    height: u32,
+) -> Option<DamageRegion> {
+    let scale = i64::from(scale.max(1));
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut max_y = i64::MIN;
+    for rect in damage {
+        let (x, y, w, h) = match rect {
+            Damage::Buffer(rect) => (
+                i64::from(rect.loc.x),
+                i64::from(rect.loc.y),
+                i64::from(rect.size.w),
+                i64::from(rect.size.h),
+            ),
+            Damage::Surface(rect) => (
+                i64::from(rect.loc.x) * scale,
+                i64::from(rect.loc.y) * scale,
+                i64::from(rect.size.w) * scale,
+                i64::from(rect.size.h) * scale,
+            ),
+        };
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x.saturating_add(w));
+        max_y = max_y.max(y.saturating_add(h));
+    }
+    if min_x == i64::MAX {
+        return None;
+    }
+    let x = min_x.max(0);
+    let y = min_y.max(0);
+    let max_x = max_x.min(i64::from(width));
+    let max_y = max_y.min(i64::from(height));
+    if max_x <= x || max_y <= y {
+        return None;
+    }
+    Some(DamageRegion {
+        x: x as u32,
+        y: y as u32,
+        width: (max_x - x) as u32,
+        height: (max_y - y) as u32,
+    })
+}
+
 fn copy_shm(ptr: *const u8, len: usize, data: BufferData) -> Option<CapturedFrame> {
+    copy_shm_region(ptr, len, data, None)
+}
+
+/// Copy one region of a client buffer, tightly packed.
+///
+/// `region` is in buffer pixels; `None` copies the whole surface. Only the
+/// damaged rows are read, so an idle window does not memcpy its full frame.
+fn copy_shm_region(
+    ptr: *const u8,
+    len: usize,
+    data: BufferData,
+    region: Option<DamageRegion>,
+) -> Option<CapturedFrame> {
     if data.width <= 0 || data.height <= 0 || data.stride <= 0 {
         return None;
     }
@@ -947,23 +1067,62 @@ fn copy_shm(ptr: *const u8, len: usize, data: BufferData) -> Option<CapturedFram
         wl_shm::Format::Xrgb8888 => PixelFormat::Xrgb8888,
         _ => return None,
     };
+    let width = data.width as u32;
+    let height = data.height as u32;
+    let stride = data.stride as usize;
+    if stride < width as usize * 4 {
+        return None;
+    }
     let offset = usize::try_from(data.offset).ok()?;
-    let size = (data.stride as usize).checked_mul(data.height as usize)?;
+    let size = stride.checked_mul(data.height as usize)?;
     // The callback hands out the whole pool, not this buffer's slice. A
     // client with several buffers in one pool (foot does this) stores pixels
     // after this offset; ignoring it captures the unused prefix.
     if offset.checked_add(size)? > len || size > 256 * 1024 * 1024 {
         return None;
     }
+    let region = match region {
+        Some(region)
+            if region.width > 0
+                && region.height > 0
+                && region.x.checked_add(region.width)? <= width
+                && region.y.checked_add(region.height)? <= height =>
+        {
+            region
+        }
+        Some(_) => return None,
+        None => DamageRegion {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        },
+    };
+    let row_bytes = (region.width as usize).checked_mul(4)?;
+    let mut pixels = Vec::with_capacity(row_bytes.checked_mul(region.height as usize)?);
     // Smithay exposes the mapped SHM pointer only for the duration of this
     // callback. Copy immediately; never retain or dereference it afterwards.
-    let ptr = unsafe { ptr.add(offset) };
-    let pixels = unsafe { std::slice::from_raw_parts(ptr, size) }.to_vec();
+    for row in 0..region.height as usize {
+        let start = offset
+            .checked_add((region.y as usize + row).checked_mul(stride)?)?
+            .checked_add((region.x as usize).checked_mul(4)?)?;
+        let end = start.checked_add(row_bytes)?;
+        if end > len {
+            return None;
+        }
+        // SAFETY: `start..end` was checked against the pool length above.
+        let row = unsafe { std::slice::from_raw_parts(ptr.add(start), row_bytes) };
+        pixels.extend_from_slice(row);
+    }
     Some(CapturedFrame {
-        width: data.width as u32,
-        height: data.height as u32,
+        width,
+        height,
         stride: data.stride as u32,
         format,
+        region_x: region.x,
+        region_y: region.y,
+        region_width: region.width,
+        region_height: region.height,
         pixels,
     })
 }
@@ -1317,6 +1476,60 @@ mod tests {
     }
 
     #[test]
+    fn copy_shm_region_packs_only_the_damaged_rows() {
+        let mut pool = [0u8; 64];
+        for (index, byte) in pool.iter_mut().enumerate() {
+            *byte = index as u8;
+        }
+        let data = BufferData {
+            offset: 0,
+            width: 4,
+            height: 2,
+            stride: 16,
+            format: wl_shm::Format::Xrgb8888,
+        };
+        let captured = copy_shm_region(
+            pool.as_ptr(),
+            pool.len(),
+            data,
+            Some(DamageRegion {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 1,
+            }),
+        )
+        .expect("captured");
+        assert_eq!(captured.pixels, vec![20, 21, 22, 23, 24, 25, 26, 27]);
+        assert_eq!((captured.width, captured.height), (4, 2));
+        assert_eq!(captured.region_width, 2);
+        assert_eq!(captured.region_height, 1);
+    }
+
+    #[test]
+    fn damage_region_unions_and_scales_surface_rectangles() {
+        let damage = vec![
+            Damage::Buffer(Rectangle::new(Point::from((2, 3)), Size::from((2, 2)))),
+            Damage::Surface(Rectangle::new(Point::from((1, 1)), Size::from((1, 1)))),
+        ];
+        assert_eq!(
+            damage_to_region(&damage, 2, 10, 10),
+            Some(DamageRegion {
+                x: 2,
+                y: 2,
+                width: 2,
+                height: 3,
+            })
+        );
+        assert_eq!(damage_to_region(&[], 1, 10, 10), None);
+        let outside = vec![Damage::Buffer(Rectangle::new(
+            Point::from((20, 20)),
+            Size::from((2, 2)),
+        ))];
+        assert_eq!(damage_to_region(&outside, 1, 10, 10), None);
+    }
+
+    #[test]
     fn copy_shm_rejects_a_buffer_past_the_pool() {
         let pool = [0u8; 16];
         let data = BufferData {
@@ -1393,7 +1606,7 @@ mod tests {
         loop {
             let windows = shared.list_windows();
             if let Some(window) = windows.iter().find(|window| window.generation > 0) {
-                let frame = shared.frame(window.id).expect("frame is stored");
+                let frame = shared.frame(window.id, false).expect("frame is stored");
                 assert_eq!(frame.header.window, window.id);
                 assert!(frame.header.width > 0 && frame.header.height > 0);
                 assert_eq!(
@@ -1439,7 +1652,9 @@ mod tests {
                     if let Some(popup) = windows.iter().find(|popup| {
                         popup.popup && popup.parent == Some(window.id) && popup.generation > 0
                     }) {
-                        let frame = shared.frame(popup.id).expect("popup frame is stored");
+                        let frame = shared
+                            .frame(popup.id, false)
+                            .expect("popup frame is stored");
                         assert!(frame.header.width > 0 && frame.header.height > 0);
                         break;
                     }
@@ -2134,7 +2349,7 @@ mod tests {
                     window.popup && window.parent == Some(parent.id) && window.generation > 0
                 }) {
                     assert_eq!((child.x, child.y), (10, 20));
-                    assert!(shared.frame(child.id).is_some());
+                    assert!(shared.frame(child.id, false).is_some());
                     return;
                 }
             }

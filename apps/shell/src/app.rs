@@ -1847,20 +1847,38 @@ impl Shell {
     }
 
     fn upload_frame(&mut self, ctx: &egui::Context, window: u64, frame: velink_ipc::Frame) {
-        let Some(rgba) = frame.to_rgba_opaque() else {
-            return;
-        };
         let width = frame.header.width as usize;
         let height = frame.header.height as usize;
         if width == 0 || height == 0 {
             return;
         }
-        let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+        let (region_x, region_y, region_width, region_height) = frame.header.region();
+        if region_width == 0 || region_height == 0 {
+            return;
+        }
+        let Some(rgba) = frame.to_rgba_opaque() else {
+            return;
+        };
+        let full =
+            region_x == 0 && region_y == 0 && region_width == width && region_height == height;
+        let image = egui::ColorImage::from_rgba_unmultiplied([region_width, region_height], &rgba);
         if let Some(entry) = self.textures.get_mut(&window) {
-            entry.texture.set(image, egui::TextureOptions::LINEAR);
+            if full {
+                entry.texture.set(image, egui::TextureOptions::LINEAR);
+                entry.size = (width as u32, height as u32);
+            } else if entry.size == (width as u32, height as u32) {
+                entry.texture.set_partial(
+                    [region_x, region_y],
+                    image,
+                    egui::TextureOptions::LINEAR,
+                );
+            } else {
+                // No texture of this size: leave the generation alone so the
+                // next poll asks for a full frame.
+                return;
+            }
             entry.generation = frame.header.generation;
-            entry.size = (width as u32, height as u32);
-        } else {
+        } else if full {
             let texture = ctx.load_texture(
                 format!("velink-frame-{window}"),
                 image,
@@ -1874,6 +1892,24 @@ impl Shell {
                     texture,
                 },
             );
+        }
+    }
+
+    /// Fetch a frame, asking for the whole surface when no texture of the
+    /// right size exists yet. Partial frames only make sense on top of one.
+    fn fetch_window_frame(
+        &mut self,
+        session: &mut BrowserSession,
+        window: &velink_ipc::WindowInfo,
+    ) -> std::io::Result<Option<velink_ipc::Frame>> {
+        let needs_full = self
+            .textures
+            .get(&window.id)
+            .is_none_or(|entry| entry.size != (window.width, window.height));
+        if needs_full {
+            session.client().frame_full(window.id)
+        } else {
+            session.client().frame(window.id)
         }
     }
 
@@ -1973,7 +2009,7 @@ impl Shell {
             if current == Some(window.generation) {
                 continue;
             }
-            match session.client().frame(window.id) {
+            match self.fetch_window_frame(&mut session, window) {
                 Ok(Some(frame)) => self.upload_frame(ctx, window.id, frame),
                 Ok(None) => {}
                 Err(error) => {
@@ -2079,7 +2115,7 @@ impl Shell {
             if current == Some(window.generation) {
                 continue;
             }
-            if let Ok(Some(frame)) = session.client().frame(window.id) {
+            if let Ok(Some(frame)) = self.fetch_window_frame(&mut session, window) {
                 self.upload_frame(ctx, window.id, frame);
             }
         }
@@ -2139,7 +2175,7 @@ impl Shell {
             if current == Some(window.generation) {
                 continue;
             }
-            if let Ok(Some(frame)) = session.client().frame(window.id) {
+            if let Ok(Some(frame)) = self.fetch_window_frame(&mut session, window) {
                 self.upload_frame(ctx, window.id, frame);
             }
         }

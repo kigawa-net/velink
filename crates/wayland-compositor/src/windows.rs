@@ -81,6 +81,9 @@ struct WindowEntry {
     mapped: bool,
     generation: u64,
     latest: Option<Arc<Frame>>,
+    /// Last frame that covered the whole surface. Kept so a shell that
+    /// (re)starts can seed its texture from a complete image.
+    full: Option<Arc<Frame>>,
     parent: Option<u64>,
     x: i32,
     y: i32,
@@ -123,6 +126,7 @@ impl WindowTable {
                 mapped: false,
                 generation: 0,
                 latest: None,
+                full: None,
                 parent: None,
                 x: 0,
                 y: 0,
@@ -152,6 +156,7 @@ impl WindowTable {
                 mapped: false,
                 generation: 0,
                 latest: None,
+                full: None,
                 parent: Some(parent),
                 x,
                 y,
@@ -240,7 +245,7 @@ impl WindowTable {
         }
     }
 
-    /// Store a committed frame and return its generation.
+    /// Store a full committed frame and return its generation.
     pub fn push_frame(
         &mut self,
         id: u64,
@@ -250,8 +255,41 @@ impl WindowTable {
         format: PixelFormat,
         data: Vec<u8>,
     ) -> Option<u64> {
-        let expected = (stride as usize).checked_mul(height as usize)?;
-        if width == 0 || height == 0 || data.len() != expected {
+        self.push_frame_region(id, width, height, stride, format, 0, 0, width, height, data)
+    }
+
+    /// Store one damaged region of a committed frame.
+    ///
+    /// `data` is tightly packed: `region_width * 4` bytes per row, in RGBA
+    /// byte order matching the client format. `width`/`height` stay the full
+    /// surface size so the shell can update a sub-rectangle of its texture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_frame_region(
+        &mut self,
+        id: u64,
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: PixelFormat,
+        region_x: u32,
+        region_y: u32,
+        region_width: u32,
+        region_height: u32,
+        data: Vec<u8>,
+    ) -> Option<u64> {
+        if width == 0
+            || height == 0
+            || region_width == 0
+            || region_height == 0
+            || region_x.checked_add(region_width)? > width
+            || region_y.checked_add(region_height)? > height
+        {
+            return None;
+        }
+        let expected = (region_width as usize)
+            .checked_mul(region_height as usize)?
+            .checked_mul(4)?;
+        if data.len() != expected {
             return None;
         }
         let window = self.windows.get_mut(&id)?;
@@ -266,13 +304,35 @@ impl WindowTable {
             height,
             stride,
             format,
+            region_x,
+            region_y,
+            region_width,
+            region_height,
         };
-        window.latest = Some(Arc::new(Frame { header, data }));
+        let frame = Arc::new(Frame { header, data });
+        if region_x == 0 && region_y == 0 && region_width == width && region_height == height {
+            window.full = Some(Arc::clone(&frame));
+        }
+        window.latest = Some(frame);
         Some(window.generation)
     }
 
-    pub fn frame(&self, id: u64) -> Option<Arc<Frame>> {
-        self.windows.get(&id)?.latest.clone()
+    /// Whether a frame for `id` needs to cover the whole surface: no frame
+    /// yet, no full image kept, or the surface was resized.
+    pub fn needs_full_frame(&self, id: u64, width: u32, height: u32) -> bool {
+        self.windows.get(&id).is_none_or(|window| {
+            window.full.is_none() || window.width != width || window.height != height
+        })
+    }
+
+    /// Latest committed frame, or the last full one when `full` is set.
+    pub fn frame(&self, id: u64, full: bool) -> Option<Arc<Frame>> {
+        let window = self.windows.get(&id)?;
+        if full {
+            window.full.clone().or_else(|| window.latest.clone())
+        } else {
+            window.latest.clone()
+        }
     }
 
     pub fn generation(&self, id: u64) -> Option<u64> {
@@ -523,8 +583,15 @@ impl Shared {
         self.table.lock().expect("window table").list()
     }
 
-    pub fn frame(&self, id: u64) -> Option<Arc<Frame>> {
-        self.table.lock().expect("window table").frame(id)
+    pub fn frame(&self, id: u64, full: bool) -> Option<Arc<Frame>> {
+        self.table.lock().expect("window table").frame(id, full)
+    }
+
+    pub fn needs_full_frame(&self, id: u64, width: u32, height: u32) -> bool {
+        self.table
+            .lock()
+            .expect("window table")
+            .needs_full_frame(id, width, height)
     }
 
     /// Stop every application owned by either runtime. Used on shutdown so
@@ -835,6 +902,35 @@ impl Shared {
             .lock()
             .expect("window table")
             .push_frame(id, width, height, stride, format, data);
+    }
+
+    /// Store one damaged region of a committed frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_frame_region(
+        &self,
+        id: u64,
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: PixelFormat,
+        region_x: u32,
+        region_y: u32,
+        region_width: u32,
+        region_height: u32,
+        data: Vec<u8>,
+    ) {
+        self.table.lock().expect("window table").push_frame_region(
+            id,
+            width,
+            height,
+            stride,
+            format,
+            region_x,
+            region_y,
+            region_width,
+            region_height,
+            data,
+        );
     }
 
     pub fn remove_window(&self, id: u64) -> Vec<u64> {
@@ -1227,7 +1323,29 @@ mod tests {
         assert_eq!(info.generation, 2);
         assert_eq!((info.width, info.height), (4, 2));
         assert!(info.mapped);
-        assert_eq!(table.frame(id).unwrap().header.generation, 2);
+        assert_eq!(table.frame(id, false).unwrap().header.generation, 2);
+    }
+
+    #[test]
+    fn partial_frames_keep_a_full_image_for_new_shells() {
+        let mut table = WindowTable::default();
+        let id = table.open_window();
+        assert!(table.needs_full_frame(id, 4, 2));
+        table
+            .push_frame(id, 4, 2, 16, PixelFormat::Xrgb8888, vec![0; 32])
+            .unwrap();
+        assert!(!table.needs_full_frame(id, 4, 2));
+
+        table
+            .push_frame_region(id, 4, 2, 16, PixelFormat::Xrgb8888, 1, 0, 2, 2, vec![9; 16])
+            .unwrap();
+        assert_eq!(
+            table.frame(id, false).unwrap().header.region(),
+            (1, 0, 2, 2)
+        );
+        assert_eq!(table.frame(id, true).unwrap().header.region(), (0, 0, 4, 2));
+        // A resize needs a fresh full frame before partials are meaningful.
+        assert!(table.needs_full_frame(id, 8, 2));
     }
 
     #[test]
@@ -1250,7 +1368,7 @@ mod tests {
             .push_frame(id, 1, 1, 4, PixelFormat::Argb8888, vec![0; 4])
             .unwrap();
         assert!(table.remove(id));
-        assert!(table.frame(id).is_none());
+        assert!(table.frame(id, false).is_none());
     }
 
     #[test]
@@ -1283,6 +1401,6 @@ mod tests {
         let removed = table.remove_tree(parent);
         assert_eq!(removed.len(), 3);
         assert!(table.list().is_empty());
-        assert!(table.frame(grandchild).is_none());
+        assert!(table.frame(grandchild, false).is_none());
     }
 }

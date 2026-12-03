@@ -77,10 +77,22 @@ pub struct WindowInfo {
 pub struct FrameHeader {
     pub window: u64,
     pub generation: u64,
+    /// Full surface size.
     pub width: u32,
     pub height: u32,
+    /// Row stride of the client buffer (not of the payload).
     pub stride: u32,
     pub format: PixelFormat,
+    /// Damaged region inside the surface. The payload holds only this
+    /// tightly packed region (`region_width * 4` bytes per row).
+    #[serde(default)]
+    pub region_x: u32,
+    #[serde(default)]
+    pub region_y: u32,
+    #[serde(default)]
+    pub region_width: u32,
+    #[serde(default)]
+    pub region_height: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -94,22 +106,31 @@ impl Frame {
     ///
     /// Browser toplevels are opaque, so alpha is forced to 255. Converting
     /// instead of uploading ARGB avoids premultiplication artifacts in egui.
+    /// The returned image covers `region_width × region_height` pixels; an
+    /// all-zero region means a full frame (older peers).
     pub fn to_rgba_opaque(&self) -> Option<Vec<u8>> {
+        let (region_x, region_y, region_width, region_height) = self.header.region();
         let width = self.header.width as usize;
         let height = self.header.height as usize;
-        let stride = self.header.stride as usize;
-        if width == 0 || height == 0 || stride < width * 4 {
+        if width == 0
+            || height == 0
+            || region_x + region_width > width
+            || region_y + region_height > height
+            || region_width == 0
+            || region_height == 0
+        {
             return None;
         }
-        if self.data.len() < stride.checked_mul(height)? {
+        let row_bytes = region_width * 4;
+        if self.data.len() < row_bytes.checked_mul(region_height)? {
             return None;
         }
-        let mut rgba = vec![255_u8; width * height * 4];
-        for y in 0..height {
-            let row = &self.data[y * stride..y * stride + width * 4];
-            for x in 0..width {
+        let mut rgba = vec![255_u8; region_width * region_height * 4];
+        for y in 0..region_height {
+            let row = &self.data[y * row_bytes..y * row_bytes + row_bytes];
+            for x in 0..region_width {
                 let pixel = &row[x * 4..x * 4 + 4];
-                let out = &mut rgba[(y * width + x) * 4..(y * width + x) * 4 + 4];
+                let out = &mut rgba[(y * region_width + x) * 4..(y * region_width + x) * 4 + 4];
                 out[0] = pixel[2];
                 out[1] = pixel[1];
                 out[2] = pixel[0];
@@ -117,6 +138,22 @@ impl Frame {
             }
         }
         Some(rgba)
+    }
+}
+
+impl FrameHeader {
+    /// Damage region, falling back to the whole surface for legacy frames.
+    pub fn region(&self) -> (usize, usize, usize, usize) {
+        if self.region_width == 0 || self.region_height == 0 {
+            (0, 0, self.width as usize, self.height as usize)
+        } else {
+            (
+                self.region_x as usize,
+                self.region_y as usize,
+                self.region_width as usize,
+                self.region_height as usize,
+            )
+        }
     }
 }
 
@@ -173,6 +210,10 @@ pub enum Request {
     },
     GetFrame {
         window: u64,
+        /// Ask for the last full-surface frame instead of the latest
+        /// damaged region. Shells use this when they have no texture yet.
+        #[serde(default)]
+        full: bool,
     },
     Resize {
         window: u64,
@@ -416,12 +457,27 @@ impl Client {
     }
 
     /// Fetch the latest committed frame, or `None` if the window is gone.
+    ///
+    /// The frame usually carries only the region the client damaged; see
+    /// [`Self::frame_full`] for a whole surface.
     pub fn frame(&mut self, window: u64) -> io::Result<Option<Frame>> {
-        let (response, payload) = self.request_with_payload(&Request::GetFrame { window })?;
+        self.fetch_frame(window, false)
+    }
+
+    /// Fetch the last full-surface frame. Use this when there is no existing
+    /// texture to apply a partial frame onto.
+    pub fn frame_full(&mut self, window: u64) -> io::Result<Option<Frame>> {
+        self.fetch_frame(window, true)
+    }
+
+    fn fetch_frame(&mut self, window: u64, full: bool) -> io::Result<Option<Frame>> {
+        let (response, payload) = self.request_with_payload(&Request::GetFrame { window, full })?;
         match response {
             Response::Frame { frame } => {
-                let expected = (frame.stride as usize)
-                    .checked_mul(frame.height as usize)
+                let (_, _, region_width, region_height) = frame.region();
+                let expected = region_width
+                    .checked_mul(region_height)
+                    .and_then(|pixels| pixels.checked_mul(4))
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame too large"))?;
                 if payload.len() != expected {
                     return Err(io::Error::new(
@@ -635,6 +691,10 @@ mod tests {
             height: 1,
             stride: 8,
             format: PixelFormat::Xrgb8888,
+            region_x: 0,
+            region_y: 0,
+            region_width: 2,
+            region_height: 1,
         };
         let payload = vec![1, 2, 3, 255, 4, 5, 6, 255];
         let mut bytes = Vec::new();
@@ -663,10 +723,37 @@ mod tests {
                 height: 1,
                 stride: 8,
                 format: PixelFormat::Argb8888,
+                region_x: 0,
+                region_y: 0,
+                region_width: 2,
+                region_height: 1,
             },
             // B, G, R, A
             data: vec![10, 20, 30, 255, 40, 50, 60, 128],
         };
+        let rgba = frame.to_rgba_opaque().unwrap();
+        assert_eq!(rgba, vec![30, 20, 10, 255, 60, 50, 40, 255]);
+    }
+
+    #[test]
+    fn partial_frames_convert_only_the_region() {
+        let frame = Frame {
+            header: FrameHeader {
+                window: 1,
+                generation: 2,
+                width: 4,
+                height: 3,
+                stride: 16,
+                format: PixelFormat::Xrgb8888,
+                region_x: 1,
+                region_y: 1,
+                region_width: 2,
+                region_height: 1,
+            },
+            // Two pixels of the damaged row: B, G, R, A
+            data: vec![10, 20, 30, 0, 40, 50, 60, 0],
+        };
+        assert_eq!(frame.header.region(), (1, 1, 2, 1));
         let rgba = frame.to_rgba_opaque().unwrap();
         assert_eq!(rgba, vec![30, 20, 10, 255, 60, 50, 40, 255]);
     }
@@ -681,6 +768,10 @@ mod tests {
                 height: 4,
                 stride: 16,
                 format: PixelFormat::Xrgb8888,
+                region_x: 0,
+                region_y: 0,
+                region_width: 4,
+                region_height: 4,
             },
             data: vec![0; 8],
         };
@@ -737,7 +828,13 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let (request, _): (Request, Vec<u8>) = read_message(&mut stream).unwrap();
-            assert!(matches!(request, Request::GetFrame { window: 4 }));
+            assert!(matches!(
+                request,
+                Request::GetFrame {
+                    window: 4,
+                    full: false
+                }
+            ));
             let header = FrameHeader {
                 window: 4,
                 generation: 2,
@@ -745,6 +842,10 @@ mod tests {
                 height: 1,
                 stride: 4,
                 format: PixelFormat::Xrgb8888,
+                region_x: 0,
+                region_y: 0,
+                region_width: 1,
+                region_height: 1,
             };
             write_message(
                 &mut stream,
