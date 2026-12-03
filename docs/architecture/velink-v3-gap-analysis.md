@@ -387,6 +387,8 @@ v2.1 は履歴として保持し、新規の設計・実装では v3 を参照�
   Level 1 はイメージ固定と Manifest 一致、Level 2 は設定 Digest とコンテナ権限、
   Level 3 はデータ Digest（`--data`）、Level 4 は別ノード再構築が必要なため
   ローカルでは `UNVERIFIED`、Level 5 は `UNSUPPORTED`。Level 1〜2 の失敗は終了コード 1。
+- `velink status` にも到達レベルを表示し、`--json` に `reproducibility`
+  （`achieved` と各レベルの状態・理由）を含めた（RP-12 / CL-13）。
 - データ層のスナップショット / 復元（M1 で実装）。
 - 構成ドリフト検出: `velink status`（`--json` 付き）を追加。
   Lockfile の Digest と現在の Manifest / 設定 / データを並べ、

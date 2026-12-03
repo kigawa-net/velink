@@ -1399,6 +1399,21 @@ fn status(dir: &Path, json: bool) -> Result<(), CliError> {
     for name in &report.stray {
         println!("stray container (not in workspace): {name}");
     }
+    match &report.levels {
+        Some(levels) => {
+            let achieved = achieved_level(levels);
+            println!("reproducibility: Level {achieved} locally verified");
+            for level in levels
+                .iter()
+                .filter(|level| level.state == LevelState::Fail)
+            {
+                for detail in &level.details {
+                    println!("  Level {}: {detail}", level.level);
+                }
+            }
+        }
+        None => println!("reproducibility: unavailable (no velink.lock)"),
+    }
     Ok(())
 }
 
@@ -1407,6 +1422,7 @@ struct StatusReport {
     locked: bool,
     applications: Vec<StatusApp>,
     stray: Vec<String>,
+    levels: Option<Vec<ReproducibilityLevel>>,
 }
 
 fn collect_status(dir: &Path) -> Result<StatusReport, CliError> {
@@ -1433,6 +1449,10 @@ fn assemble_report(
     let differences = committed
         .as_ref()
         .map(|lock| environment.verify(lock, false))
+        .transpose()?;
+    let levels = committed
+        .as_ref()
+        .map(|lock| environment.reproducibility(lock, false))
         .transpose()?;
     let drifted: std::collections::HashSet<&str> = differences
         .as_ref()
@@ -1498,6 +1518,7 @@ fn assemble_report(
         locked: committed.is_some(),
         applications,
         stray,
+        levels,
     })
 }
 
@@ -1505,6 +1526,36 @@ fn render_status_json(report: &StatusReport) -> String {
     let mut output = String::from("{\n");
     output.push_str(&format!("  \"workspace\": \"{}\",\n", report.workspace));
     output.push_str(&format!("  \"locked\": {},\n", report.locked));
+    match &report.levels {
+        Some(levels) => {
+            output.push_str("  \"reproducibility\": {\n");
+            output.push_str(&format!("    \"achieved\": {},\n", achieved_level(levels)));
+            output.push_str("    \"levels\": [\n");
+            for (index, level) in levels.iter().enumerate() {
+                output.push_str("      {\n");
+                output.push_str(&format!("        \"level\": {},\n", level.level));
+                output.push_str(&format!("        \"name\": \"{}\",\n", level.name));
+                output.push_str(&format!(
+                    "        \"state\": \"{}\",\n",
+                    level.state.as_str()
+                ));
+                output.push_str("        \"details\": [");
+                for (detail_index, detail) in level.details.iter().enumerate() {
+                    if detail_index > 0 {
+                        output.push_str(", ");
+                    }
+                    output.push_str(&format!("\"{}\"", escape_json(detail)));
+                }
+                output.push_str("]\n      }");
+                if index + 1 < levels.len() {
+                    output.push(',');
+                }
+                output.push('\n');
+            }
+            output.push_str("    ]\n  },\n");
+        }
+        None => output.push_str("  \"reproducibility\": null,\n"),
+    }
     output.push_str("  \"applications\": [\n");
     for (index, application) in report.applications.iter().enumerate() {
         output.push_str("    {\n");
@@ -1569,6 +1620,32 @@ fn short_digest(digest: &str) -> String {
         .strip_prefix("sha256:")
         .map(|hex| hex.chars().take(12).collect())
         .unwrap_or_else(|| digest.to_owned())
+}
+
+/// Highest contiguous level that passed every check.
+fn achieved_level(levels: &[ReproducibilityLevel]) -> usize {
+    levels
+        .iter()
+        .take_while(|level| level.state == LevelState::Pass)
+        .count()
+}
+
+fn escape_json(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            character if character.is_control() => {
+                escaped.push_str(&format!("\\u{:04x}", character as u32));
+            }
+            character => escaped.push(character),
+        }
+    }
+    escaped
 }
 
 fn now_millis() -> u64 {
@@ -2722,5 +2799,39 @@ mod tests {
         assert!(rendered.contains("\"locked\": true"));
         assert!(rendered.contains("\"name\": \"editor\""));
         assert!(rendered.contains("\"verified\": true"));
+        assert!(rendered.contains("\"reproducibility\""));
+        assert!(rendered.contains("\"achieved\": 0"));
+        assert!(rendered.contains("\"state\": \"FAIL\""));
+        assert!(rendered.contains("\"UNSUPPORTED\""));
+    }
+
+    #[test]
+    fn status_json_without_a_lock_has_no_reproducibility() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("st".to_owned())).unwrap();
+        let environment = Environment::load(workspace.path()).unwrap();
+        let report = assemble_report(&environment, None).unwrap();
+        assert!(report.levels.is_none());
+        assert!(render_status_json(&report).contains("\"reproducibility\": null"));
+    }
+
+    #[test]
+    fn achieved_level_stops_at_the_first_gap() {
+        use velink_env::{LevelState, ReproducibilityLevel};
+        let level = |level, state| ReproducibilityLevel {
+            level,
+            name: "test",
+            state,
+            details: Vec::new(),
+        };
+        assert_eq!(
+            achieved_level(&[
+                level(1, LevelState::Pass),
+                level(2, LevelState::Pass),
+                level(3, LevelState::Fail),
+                level(4, LevelState::Pass),
+            ]),
+            2
+        );
     }
 }

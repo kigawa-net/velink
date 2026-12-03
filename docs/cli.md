@@ -215,6 +215,11 @@ velink status --json
 並べて表示します。ワークスペースに無いコンテナは stray として報告します。
 `--json` は CI / 自動化向けの機械可読出力（CL-13）です。
 
+ロックファイルがある場合、末尾にローカルで到達している再現性レベルも表示します
+（`verify --levels` の要約）。`--json` では `reproducibility` に
+`achieved` と各レベルの `state` / `details` を含めます。ロックファイルが無い場合は
+`null` です。
+
 ### 10. ドリフトの修復
 
 ```sh
