@@ -92,9 +92,18 @@ impl ContainerConfig {
 
     /// Host user id to map into the container, if the CLI needs one.
     fn host_user(&self) -> String {
-        // SAFETY: getuid/getgid cannot fail.
-        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-        format!("{uid}:{gid}")
+        #[cfg(unix)]
+        {
+            // SAFETY: getuid/getgid cannot fail.
+            let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+            format!("{uid}:{gid}")
+        }
+        #[cfg(not(unix))]
+        {
+            // No POSIX user ids here; run as root inside the container.
+            // The capability drop and no-new-privileges flags still apply.
+            String::from("0:0")
+        }
     }
 }
 
