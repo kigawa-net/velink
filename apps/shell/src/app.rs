@@ -2659,6 +2659,7 @@ impl Shell {
     /// Returns true while at least one terminal is still running.
     fn pump_terminals(&mut self) -> bool {
         let ids: Vec<TabId> = self.terminals.keys().copied().collect();
+        let mut titles: Vec<(TabId, String)> = Vec::new();
         for id in ids {
             let exited = {
                 let Some(state) = self.terminals.get_mut(&id) else {
@@ -2667,11 +2668,39 @@ impl Shell {
                 let bytes = state.pty.read().unwrap_or_default();
                 let ops = state.parser.feed(&bytes);
                 state.screen.apply_all(&ops);
+                if let Some(title) = state.screen.title() {
+                    titles.push((id, title.to_owned()));
+                }
                 matches!(state.pty.try_wait(), Ok(Some(_)))
             };
             if exited {
                 self.terminals.remove(&id);
                 self.closed_tabs.insert(id);
+            }
+        }
+        // OSC 0/2 titles from the application rename the tab. Empty
+        // titles fall back to the default label.
+        for (id, title) in titles {
+            let display = if title.is_empty() {
+                "Terminal".to_owned()
+            } else {
+                format!("Terminal: {title}")
+            };
+            let workspace_ids: Vec<WorkspaceId> = self
+                .workspaces
+                .iter()
+                .map(|workspace| workspace.id)
+                .collect();
+            for workspace_id in workspace_ids {
+                if let Some(workspace) = self.workspaces.get_mut(workspace_id) {
+                    if let Some(tab) = workspace.browser.tab_mut(id) {
+                        if matches!(tab.target, ContentTarget::Terminal { .. })
+                            && tab.title != display
+                        {
+                            tab.title = display.clone();
+                        }
+                    }
+                }
             }
         }
         !self.terminals.is_empty()

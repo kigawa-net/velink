@@ -39,6 +39,9 @@ pub enum Op {
     /// Erase in line. `0` = right, `1` = left, `2` = whole line.
     EraseLine(u8),
     SetAttributes(Attributes),
+    /// Window title from OSC 0/2 (`ESC ] 0 ; text BEL`). The shell shows
+    /// it on the terminal tab; empty titles mean "no title".
+    SetTitle(String),
 }
 
 #[derive(Debug, Default)]
@@ -50,6 +53,16 @@ enum State {
         params: Vec<u16>,
         current: u16,
         seen: bool,
+    },
+    /// Operating system command (`ESC ] ... BEL` or `ESC ] ... ESC \`).
+    /// Accumulates raw bytes; invalid UTF-8 becomes U+FFFD on termination.
+    Osc {
+        buf: Vec<u8>,
+    },
+    /// Saw `ESC` inside OSC: either the `ST` terminator follows or the
+    /// sequence is aborted and the byte is reinterpreted from Ground.
+    OscEnd {
+        buf: Vec<u8>,
     },
 }
 
@@ -100,6 +113,9 @@ impl Parser {
                         seen: false,
                     };
                 }
+                b']' => {
+                    self.state = State::Osc { buf: Vec::new() };
+                }
                 b'(' | b')' => {
                     // Charset selection: consume one more byte, ignore both.
                     self.state = State::Ground;
@@ -116,7 +132,60 @@ impl Parser {
                 }
             },
             State::Csi { .. } => self.feed_csi(byte, ops),
+            State::Osc { .. } => self.feed_osc(byte, ops),
+            State::OscEnd { .. } => self.feed_osc_end(byte, ops),
         }
+    }
+
+    fn feed_osc(&mut self, byte: u8, ops: &mut Vec<Op>) {
+        match byte {
+            0x07 => {
+                let State::Osc { buf } = std::mem::take(&mut self.state) else {
+                    unreachable!("feed_osc runs in Osc state");
+                };
+                self.state = State::Ground;
+                Self::emit_osc(buf, ops);
+            }
+            0x1b => {
+                let State::Osc { buf } = std::mem::take(&mut self.state) else {
+                    unreachable!("feed_osc runs in Osc state");
+                };
+                self.state = State::OscEnd { buf };
+            }
+            _ => {
+                if let State::Osc { buf } = &mut self.state {
+                    buf.push(byte);
+                }
+            }
+        }
+    }
+
+    fn feed_osc_end(&mut self, byte: u8, ops: &mut Vec<Op>) {
+        let State::OscEnd { buf } = std::mem::take(&mut self.state) else {
+            unreachable!("feed_osc_end runs in OscEnd state");
+        };
+        if byte == b'\\' {
+            self.state = State::Ground;
+            Self::emit_osc(buf, ops);
+        } else {
+            // Not `ST`: abandon the sequence and reinterpret the byte.
+            self.state = State::Ground;
+            self.feed_byte(byte, ops);
+        }
+    }
+
+    /// Turn a terminated OSC payload into an op. Only 0 (icon and title)
+    /// and 2 (title) are understood; everything else is ignored.
+    fn emit_osc(buf: Vec<u8>, ops: &mut Vec<Op>) {
+        let Some(semi) = buf.iter().position(|byte| *byte == b';') else {
+            return;
+        };
+        if buf[..semi] != *b"0" && buf[..semi] != *b"2" {
+            return;
+        }
+        ops.push(Op::SetTitle(
+            String::from_utf8_lossy(&buf[semi + 1..]).into_owned(),
+        ));
     }
 
     fn feed_utf8(&mut self, byte: u8, ops: &mut Vec<Op>) {
@@ -344,6 +413,43 @@ mod tests {
         assert_eq!(parse(b"\x1b[2J"), vec![Op::EraseDisplay(2)]);
         assert_eq!(parse(b"\x1b[K"), vec![Op::EraseLine(0)]);
         assert_eq!(parse(b"\x1b[1K"), vec![Op::EraseLine(1)]);
+    }
+
+    #[test]
+    fn osc_titles_become_set_title_ops() {
+        // BEL terminator, both 0 and 2.
+        assert_eq!(
+            parse(b"\x1b]0;icon and title\x07"),
+            vec![Op::SetTitle("icon and title".into())]
+        );
+        assert_eq!(
+            parse("\x1b]2;こんにちは\x07".as_bytes()),
+            vec![Op::SetTitle("こんにちは".into())]
+        );
+        // ST terminator.
+        assert_eq!(
+            parse(b"\x1b]2;st title\x1b\\"),
+            vec![Op::SetTitle("st title".into())]
+        );
+        // Other OSC numbers are ignored, as are payloads without ';'.
+        assert!(parse(b"\x1b]8;;https://example.com\x07").is_empty());
+        assert!(parse(b"\x1b]2-no-semicolon\x07").is_empty());
+        // Split feeds keep the payload.
+        let mut parser = Parser::new();
+        let mut ops = parser.feed(b"\x1b]2;split");
+        ops.extend(parser.feed(b" title\x07rest"));
+        assert_eq!(
+            ops,
+            vec![
+                Op::SetTitle("split title".into()),
+                Op::Text('r'),
+                Op::Text('e'),
+                Op::Text('s'),
+                Op::Text('t'),
+            ]
+        );
+        // A non-ST byte after ESC aborts the sequence and is reinterpreted.
+        assert_eq!(parse(b"\x1b]2;ab\x1bX"), vec![Op::Text('X')]);
     }
 
     #[test]

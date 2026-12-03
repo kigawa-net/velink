@@ -45,6 +45,8 @@ pub struct Screen {
     scrollback_limit: usize,
     /// Lines scrolled up from the live view. 0 means following the bottom.
     scroll_offset: usize,
+    /// Last window title from OSC 0/2. None until the application sets one.
+    title: Option<String>,
 }
 
 impl Screen {
@@ -60,7 +62,13 @@ impl Screen {
             scrollback: Vec::new(),
             scrollback_limit: 1000,
             scroll_offset: 0,
+            title: None,
         }
+    }
+
+    /// Last window title from OSC 0/2. None until the application sets one.
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
     }
 
     /// Lines currently scrolled up from the live view. 0 follows output.
@@ -175,6 +183,7 @@ impl Screen {
             Op::EraseDisplay(mode) => self.erase_display(*mode),
             Op::EraseLine(mode) => self.erase_line(*mode),
             Op::SetAttributes(attrs) => self.attrs = *attrs,
+            Op::SetTitle(title) => self.title = Some(title.clone()),
         }
     }
 
@@ -390,6 +399,15 @@ mod tests {
         assert_eq!(screen.scroll(100), 1);
         assert_eq!(screen.scroll(-100), 0);
         assert!(screen.is_live());
+    }
+
+    #[test]
+    fn osc_title_is_remembered_on_the_screen() {
+        assert_eq!(Screen::new(10, 2).title(), None);
+        let screen = run("\x1b]2;top - 80x24\x07", 10, 2);
+        assert_eq!(screen.title(), Some("top - 80x24"));
+        // Grid content is unaffected by the title sequence.
+        assert_eq!(screen.visible_text(0), Some(String::new()));
     }
 
     #[test]
