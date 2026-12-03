@@ -11,7 +11,7 @@ use std::time::Duration;
 use eframe::egui::{
     self, Align2, Button, Color32, CornerRadius, Event, Frame, Id, Key, Label, Margin, Modifiers,
     MouseWheelUnit, Order, PointerButton, Rect, RichText, Sense, Stroke, TextEdit, Ui, UiBuilder,
-    ViewportCommand, pos2, vec2,
+    ViewportCommand, WidgetInfo, WidgetType, pos2, vec2,
 };
 use velink_core::{
     BrowserKind, ContentId, ContentTarget, EnvironmentRef, LaunchRequestId, ManagedWindowId,
@@ -2639,6 +2639,9 @@ impl Shell {
                             Id::new(("velink-pane", pane.tab_id.0)),
                             Sense::click(),
                         );
+                        let label = pane_accessible_label(&pane.title, &pane.content);
+                        response
+                            .widget_info(|| WidgetInfo::labeled(WidgetType::Other, true, &label));
                         if response.clicked() && !is_focused {
                             pending = Some(Action::ActivateTab(pane.tab_id));
                         }
@@ -2888,6 +2891,9 @@ impl Shell {
                                                     if response.clicked() {
                                                         pending = Some(Action::ActivateTab(*id));
                                                     }
+                                                    response.widget_info(|| {
+                                                        tab_accessible_info(title, *selected)
+                                                    });
                                                     if response.drag_started() {
                                                         drag_started = Some(*id);
                                                     }
@@ -2923,15 +2929,18 @@ impl Shell {
                                                             ));
                                                         }
                                                     }
-                                                    if ui
-                                                        .add(
-                                                            Button::new(
-                                                                RichText::new("x").size(9.0),
-                                                            )
+                                                    let close = ui.add(
+                                                        Button::new(RichText::new("x").size(9.0))
                                                             .frame(false),
+                                                    );
+                                                    close.widget_info(|| {
+                                                        WidgetInfo::labeled(
+                                                            WidgetType::Button,
+                                                            true,
+                                                            format!("Close {title}"),
                                                         )
-                                                        .clicked()
-                                                    {
+                                                    });
+                                                    if close.clicked() {
                                                         pending = Some(Action::CloseTab(*id));
                                                     }
                                                 });
@@ -3509,6 +3518,31 @@ fn navigation_requests(window: u64, url: &str) -> Option<Vec<velink_ipc::Request
     Some(requests)
 }
 
+/// Screen-reader label for a pane drawn as one custom surface.
+fn pane_accessible_label(title: &str, content: &PaneContent) -> String {
+    match content {
+        PaneContent::Terminal { .. } => format!("Terminal: {title}"),
+        PaneContent::Internal { .. } => format!("Page: {title}"),
+        PaneContent::External { .. } => format!("Application: {title}"),
+    }
+}
+
+/// Screen-reader info for a tab: a selected button carrying the tab title.
+fn tab_accessible_info(title: &str, selected: bool) -> WidgetInfo {
+    WidgetInfo::selected(WidgetType::Button, true, selected, title)
+}
+
+/// Label for the palette text field, which egui otherwise exposes unnamed.
+fn palette_input_label(mode: PaletteMode) -> &'static str {
+    match mode {
+        PaletteMode::Command => "Command",
+        PaletteMode::Url => "URL",
+        PaletteMode::WorkspaceName => "Workspace name",
+        PaletteMode::HostApp => "Host program",
+        PaletteMode::EnvironmentPath => "Environment directory",
+    }
+}
+
 fn draw_page(
     ui: &mut Ui,
     tab_id: TabId,
@@ -3911,6 +3945,13 @@ fn draw_palette(
                         response.request_focus();
                         palette.focus_pending = false;
                     }
+                    let input_label = palette_input_label(palette.mode);
+                    let query = palette.query.clone();
+                    response.widget_info(|| {
+                        let mut info = WidgetInfo::text_edit(true, query.clone(), query.clone());
+                        info.label = Some(input_label.to_owned());
+                        info
+                    });
 
                     match palette.mode {
                         PaletteMode::Command => {
@@ -4038,6 +4079,24 @@ fn draw_palette(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accessibility_labels_name_panes_tabs_and_palette() {
+        let page = PaneContent::Internal {
+            url: START_URL.to_owned(),
+        };
+        assert_eq!(pane_accessible_label("Docs", &page), "Page: Docs");
+        assert_eq!(
+            pane_accessible_label("Shell", &PaneContent::Terminal { closed: false }),
+            "Terminal: Shell"
+        );
+        let info = tab_accessible_info("Docs", true);
+        assert_eq!(info.typ, WidgetType::Button);
+        assert_eq!(info.label.as_deref(), Some("Docs"));
+        assert_eq!(info.selected, Some(true));
+        assert_eq!(palette_input_label(PaletteMode::Command), "Command");
+        assert_eq!(palette_input_label(PaletteMode::Url), "URL");
+    }
 
     #[test]
     fn terminal_keys_map_to_bytes() {

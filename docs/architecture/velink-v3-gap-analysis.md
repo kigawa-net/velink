@@ -32,6 +32,9 @@
 >   `--userns=keep-id` と Docker の `--user <uid>:<gid>` を切り替える。
 >   この環境の Docker で `init → lock → apply → verify → run → logs →
 >   status → stop` を実機確認した（Podman 実機は引き続き未確認）。
+> - 追記（2026-12-03）: アクセシビリティ（UI-11）。Shell で accesskit を
+>   有効にし、タブ・ペイン・パレットの入力欄に名前を付けた。スクリーン
+>   リーダー（AT-SPI）での実機確認は残る。
 > - 未着色のまま残る本文の表（§1 の Runtime・CLI 行、§2.4、§2.5、§2.12、
 >   §2.16 の P0 行など）は、スナップショット時点の記述として読むこと。
 
@@ -114,7 +117,7 @@ Snap 版ブラウザは仮想ソケットに到達できないため明示的に
 | キーボード・マウス | ✅ | evdev キーコード、修飾キー、ポインタ、ホイール |
 | タッチ | 🟡 | IPC `Touch` → compositor の `wl_touch` 転送を実装。実機確認は残る |
 | IME | ✅ | egui の IME イベントを text-input プロトコルで転送（実ブラウザ確認は残る） |
-| アクセシビリティ | ⬜ | 未対応 |
+| アクセシビリティ | 🟡 | eframe/egui の accesskit を有効化。タブ・ペイン・パレットに名前を付与。AT-SPI 実機確認は残る |
 | 最小限の操作 UI | ✅ | Content First / Chrome on Demand |
 
 UI の骨格は v3 構想とほぼ一致している。不足は **AI / タッチ / 汎用ネイティブアプリ起動の実機確認**。

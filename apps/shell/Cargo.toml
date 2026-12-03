@@ -7,7 +7,7 @@ rust-version.workspace = true
 default-run = "velink-shell"
 
 [dependencies]
-eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "=0.31.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 velink-core.workspace = true
 velink-env.workspace = true
 velink-ipc.workspace = true
