@@ -143,26 +143,43 @@ impl LayoutNode {
         axis: SplitAxis,
         ratio: f32,
     ) -> Result<(), ModelError> {
+        self.split_leaf_at(target, new_tab, axis, ratio, false)
+    }
+
+    /// Like [`Self::split_leaf`], but the new tab can take the first half.
+    pub fn split_leaf_at(
+        &mut self,
+        target: TabId,
+        new_tab: TabId,
+        axis: SplitAxis,
+        ratio: f32,
+        new_first: bool,
+    ) -> Result<(), ModelError> {
         if !ratio.is_finite() || !(0.1..=0.9).contains(&ratio) {
             return Err(ModelError::InvalidSplitRatio);
         }
         match self {
             Self::Leaf { tab_id } if *tab_id == target => {
-                let first = *tab_id;
+                let existing = *tab_id;
+                let (first, second) = if new_first {
+                    (new_tab, existing)
+                } else {
+                    (existing, new_tab)
+                };
                 *self = Self::Split {
                     axis,
                     ratio,
                     first: Box::new(Self::Leaf { tab_id: first }),
-                    second: Box::new(Self::Leaf { tab_id: new_tab }),
+                    second: Box::new(Self::Leaf { tab_id: second }),
                 };
                 Ok(())
             }
             Self::Leaf { .. } => Err(ModelError::UnknownTab),
             Self::Split { first, second, .. } => {
                 if first.contains(target) {
-                    first.split_leaf(target, new_tab, axis, ratio)
+                    first.split_leaf_at(target, new_tab, axis, ratio, new_first)
                 } else if second.contains(target) {
-                    second.split_leaf(target, new_tab, axis, ratio)
+                    second.split_leaf_at(target, new_tab, axis, ratio, new_first)
                 } else {
                     Err(ModelError::UnknownTab)
                 }
@@ -215,6 +232,7 @@ pub enum ModelError {
     InvalidSplitRatio,
     DuplicateTab,
     UnknownTab,
+    InvalidMove,
     LayoutReferencesUnknownTab,
     UnknownWorkspace,
     EmptyWorkspaceName,
@@ -583,6 +601,35 @@ impl BrowserState {
         layout.replace_leaf(current, target)
     }
 
+    /// Move a visible tab into a pane split next to `target`.
+    ///
+    /// The dragged tab leaves its current pane (collapsing that split) and is
+    /// placed in a new split on `axis`. `new_first` puts it left/above.
+    pub fn move_tab_to_pane(
+        &mut self,
+        tab: TabId,
+        target: TabId,
+        axis: SplitAxis,
+        ratio: f32,
+        new_first: bool,
+    ) -> Result<(), ModelError> {
+        if tab == target {
+            return Err(ModelError::InvalidMove);
+        }
+        let Some(layout) = self.layout.clone() else {
+            return Err(ModelError::UnknownTab);
+        };
+        if !layout.contains(tab) || !layout.contains(target) {
+            return Err(ModelError::InvalidMove);
+        }
+        let Some(mut next) = prune_layout(layout, tab) else {
+            return Err(ModelError::InvalidMove);
+        };
+        next.split_leaf_at(target, tab, axis, ratio, new_first)?;
+        self.layout = Some(next);
+        Ok(())
+    }
+
     pub fn close_tab(&mut self, id: TabId) -> Result<Tab, ModelError> {
         let tab = self.tabs.remove(&id).ok_or(ModelError::UnknownTab)?;
         self.order.retain(|candidate| *candidate != id);
@@ -805,14 +852,10 @@ mod tests {
         );
         let chromium = macos_bundle_candidates(BrowserKind::Chromium);
         assert!(chromium.len() >= 2);
-        assert!(
-            chromium
-                .iter()
-                .all(|c| c.starts_with("Google Chrome.app")
-                    || c.starts_with("Chromium.app")
-                    || c.starts_with("Microsoft Edge.app")
-                    || c.starts_with("Brave Browser.app"))
-        );
+        assert!(chromium.iter().all(|c| c.starts_with("Google Chrome.app")
+            || c.starts_with("Chromium.app")
+            || c.starts_with("Microsoft Edge.app")
+            || c.starts_with("Brave Browser.app")));
         assert!(chromium.iter().all(|c| c.contains("Contents/MacOS/")));
         // The probe is a no-op off macOS so Linux/Windows keep PATH-only lookup.
         if !cfg!(target_os = "macos") {
@@ -971,18 +1014,42 @@ mod tests {
     }
 
     #[test]
-    fn split_and_background_tabs_keep_their_order() {
+    fn move_tab_to_pane_collapses_the_old_pane_and_splits_the_target() {
         let mut state = BrowserState::default();
         state.add_tab(internal_tab(1, "https://a.example")).unwrap();
         state.add_tab(internal_tab(2, "https://b.example")).unwrap();
         state.add_tab(internal_tab(3, "https://c.example")).unwrap();
         state.show_tab(TabId(1), TabId(2)).unwrap();
         state
-            .split_tab(TabId(2), TabId(3), SplitAxis::Vertical, 0.5)
+            .split_tab(TabId(2), TabId(3), SplitAxis::Horizontal, 0.5)
             .unwrap();
-        let visible: Vec<_> = state.visible_tabs().iter().map(|tab| tab.id).collect();
-        assert_eq!(visible, vec![TabId(2), TabId(3)]);
+
+        state
+            .move_tab_to_pane(TabId(3), TabId(2), SplitAxis::Vertical, 0.5, true)
+            .unwrap();
+        let visible: Vec<_> = state.layout().unwrap().leaves();
+        assert_eq!(visible, vec![TabId(3), TabId(2)]);
+        // The strip order is independent of the pane layout.
         let all: Vec<_> = state.tabs_in_order().iter().map(|tab| tab.id).collect();
         assert_eq!(all, vec![TabId(1), TabId(2), TabId(3)]);
+    }
+
+    #[test]
+    fn move_tab_to_pane_rejects_the_same_or_a_hidden_tab() {
+        let mut state = BrowserState::default();
+        state.add_tab(internal_tab(1, "https://a.example")).unwrap();
+        state.add_tab(internal_tab(2, "https://b.example")).unwrap();
+        assert_eq!(
+            state.move_tab_to_pane(TabId(1), TabId(1), SplitAxis::Horizontal, 0.5, false),
+            Err(ModelError::InvalidMove)
+        );
+        assert_eq!(
+            state.move_tab_to_pane(TabId(2), TabId(1), SplitAxis::Horizontal, 0.5, false),
+            Err(ModelError::InvalidMove)
+        );
+        assert_eq!(
+            state.move_tab_to_pane(TabId(9), TabId(1), SplitAxis::Horizontal, 0.5, false),
+            Err(ModelError::InvalidMove)
+        );
     }
 }

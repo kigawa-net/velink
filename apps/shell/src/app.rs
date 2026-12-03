@@ -1378,6 +1378,23 @@ impl Shell {
         self.toast(format!("Tab moved to {}", index + 1));
     }
 
+    fn move_tab_to_pane(&mut self, tab: TabId, target: TabId, axis: SplitAxis, new_first: bool) {
+        let browser = &mut self
+            .workspaces
+            .active_mut()
+            .expect("the shell always has an active workspace")
+            .browser;
+        if browser
+            .move_tab_to_pane(tab, target, axis, 0.5, new_first)
+            .is_err()
+        {
+            self.toast("Could not move this tab".to_owned());
+            return;
+        }
+        self.focused = Some(tab);
+        self.chrome_hold_until = self.now + 1.2;
+    }
+
     fn split(&mut self, axis: SplitAxis) {
         let Some(current) = self.focused else {
             return;
@@ -1623,6 +1640,12 @@ impl Shell {
             Action::MoveTabLeft => self.move_tab(-1),
             Action::MoveTabRight => self.move_tab(1),
             Action::ReorderTab { tab, index } => self.move_tab_to(tab, index),
+            Action::MoveTabToPane {
+                tab,
+                target,
+                axis,
+                new_first,
+            } => self.move_tab_to_pane(tab, target, axis, new_first),
             Action::FocusUrl => self.open_palette(PaletteMode::Url),
             Action::Navigate(input) => self.navigate(&input),
             Action::Split(axis) => self.split(axis),
@@ -3103,6 +3126,29 @@ impl Shell {
         let dragging = self.dragging_tab;
         let mut drag_started: Option<TabId> = None;
         let mut reorder: Option<(TabId, usize)> = None;
+        // While dragging a tab, the pane under the pointer is a drop target.
+        let pointer = ctx.input(|input| input.pointer.hover_pos());
+        let released = ctx.input(|input| input.pointer.any_released());
+        let drop = match (dragging, pointer) {
+            (Some(tab), Some(position)) if position.y > area.top() + 42.0 => {
+                self.active_browser().layout().and_then(|layout| {
+                    layout::panes(layout, area)
+                        .into_iter()
+                        .find(|pane| pane.tab_id != tab && pane.rect.contains(position))
+                        .map(|pane| {
+                            let (axis, new_first) = drop_zone(pane.rect, position);
+                            (
+                                tab,
+                                pane.tab_id,
+                                axis,
+                                new_first,
+                                drop_rect(pane.rect, axis, new_first),
+                            )
+                        })
+                })
+            }
+            _ => None,
+        };
 
         egui::Area::new(Id::new("velink-chrome"))
             .order(Order::Foreground)
@@ -3240,13 +3286,38 @@ impl Shell {
                     });
             });
 
+        if let Some((_, _, _, _, highlight)) = drop {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                Order::Foreground,
+                Id::new("velink-drop-hint"),
+            ));
+            painter.rect_filled(
+                highlight,
+                CornerRadius::same(4),
+                theme::accent().gamma_multiply(0.18),
+            );
+            painter.rect_stroke(
+                highlight.shrink(1.0),
+                CornerRadius::same(4),
+                Stroke::new(2.0_f32, theme::accent()),
+                egui::StrokeKind::Inside,
+            );
+        }
         if let Some(id) = drag_started {
             self.dragging_tab = Some(id);
         }
         if let Some((tab, index)) = reorder {
             pending = Some(Action::ReorderTab { tab, index });
         }
-        if ctx.input(|input| input.pointer.any_released()) {
+        if released {
+            if let Some((tab, target, axis, new_first, _)) = drop {
+                pending = Some(Action::MoveTabToPane {
+                    tab,
+                    target,
+                    axis,
+                    new_first,
+                });
+            }
             self.dragging_tab = None;
         }
         if let Some(action) = pending {
@@ -3849,6 +3920,42 @@ fn palette_input_label(mode: PaletteMode) -> &'static str {
     }
 }
 
+/// Pick the pane edge nearest to the pointer for a tab drop.
+fn drop_zone(rect: Rect, position: egui::Pos2) -> (SplitAxis, bool) {
+    let left = position.x - rect.left();
+    let right = rect.right() - position.x;
+    let top = position.y - rect.top();
+    let bottom = rect.bottom() - position.y;
+    let nearest = left.min(right).min(top).min(bottom);
+    if nearest == left {
+        (SplitAxis::Horizontal, true)
+    } else if nearest == right {
+        (SplitAxis::Horizontal, false)
+    } else if nearest == top {
+        (SplitAxis::Vertical, true)
+    } else {
+        (SplitAxis::Vertical, false)
+    }
+}
+
+/// The half of a pane highlighted for a drop on `axis`.
+fn drop_rect(rect: Rect, axis: SplitAxis, first: bool) -> Rect {
+    match (axis, first) {
+        (SplitAxis::Horizontal, true) => {
+            Rect::from_min_max(rect.min, pos2(rect.center().x, rect.bottom()))
+        }
+        (SplitAxis::Horizontal, false) => {
+            Rect::from_min_max(pos2(rect.center().x, rect.top()), rect.max)
+        }
+        (SplitAxis::Vertical, true) => {
+            Rect::from_min_max(rect.min, pos2(rect.right(), rect.center().y))
+        }
+        (SplitAxis::Vertical, false) => {
+            Rect::from_min_max(pos2(rect.left(), rect.center().y), rect.max)
+        }
+    }
+}
+
 fn draw_page(
     ui: &mut Ui,
     tab_id: TabId,
@@ -4413,6 +4520,31 @@ fn draw_palette(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_drop_zones_follow_the_nearest_pane_edge() {
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
+        assert_eq!(
+            drop_zone(rect, pos2(5.0, 50.0)),
+            (SplitAxis::Horizontal, true)
+        );
+        assert_eq!(
+            drop_zone(rect, pos2(95.0, 50.0)),
+            (SplitAxis::Horizontal, false)
+        );
+        assert_eq!(
+            drop_zone(rect, pos2(50.0, 5.0)),
+            (SplitAxis::Vertical, true)
+        );
+        assert_eq!(
+            drop_zone(rect, pos2(50.0, 95.0)),
+            (SplitAxis::Vertical, false)
+        );
+        let left = drop_rect(rect, SplitAxis::Horizontal, true);
+        assert_eq!(left.max.x, 50.0);
+        let bottom = drop_rect(rect, SplitAxis::Vertical, false);
+        assert_eq!(bottom.min.y, 50.0);
+    }
 
     #[test]
     fn accessibility_labels_name_panes_tabs_and_palette() {

@@ -66,7 +66,10 @@ impl RemoteSession {
 /// Split `vnc://` authority into host and port (default 5900).
 fn parse_vnc_authority(authority: &str) -> Result<(String, u16), String> {
     if authority.is_empty() || authority.contains(['/', '?', '#']) {
-        return Err("remote endpoint must be ws://host:port/vnc, wss://host/vnc or vnc://host[:port]".into());
+        return Err(
+            "remote endpoint must be ws://host:port/vnc, wss://host/vnc or vnc://host[:port]"
+                .into(),
+        );
     }
     let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
         let (host, rest) = rest
@@ -205,7 +208,12 @@ mod tests {
         assert_eq!(ipv6.vnc_socket().unwrap(), "[::1]:5900");
         let ipv6_port = RemoteSession::new("vnc://[::1]:5901").unwrap();
         assert_eq!(ipv6_port.vnc_socket().unwrap(), "[::1]:5901");
-        assert!(RemoteSession::new("ws://localhost:8080/vnc").unwrap().vnc_socket().is_err());
+        assert!(
+            RemoteSession::new("ws://localhost:8080/vnc")
+                .unwrap()
+                .vnc_socket()
+                .is_err()
+        );
         for endpoint in [
             "vnc://",
             "vnc:///",

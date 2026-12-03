@@ -34,6 +34,12 @@ pub enum Action {
         tab: TabId,
         index: usize,
     },
+    MoveTabToPane {
+        tab: TabId,
+        target: TabId,
+        axis: SplitAxis,
+        new_first: bool,
+    },
     RestoreClosedTab,
     FocusUrl,
     Navigate(String),
