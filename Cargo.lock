@@ -3346,6 +3346,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "velink-core",
+ "velink-env",
  "velink-ipc",
  "velink-term",
 ]

@@ -5,7 +5,7 @@
 //! and input rules are the parts that later phases plug into.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use eframe::egui::{
@@ -14,8 +14,8 @@ use eframe::egui::{
     ViewportCommand, pos2, vec2,
 };
 use velink_core::{
-    BrowserKind, ContentId, ContentTarget, LaunchRequestId, ManagedWindowId, RuntimeInstanceId,
-    SplitAxis, SurfaceId, Tab, TabId, Workspace, WorkspaceId, WorkspaceSet,
+    BrowserKind, ContentId, ContentTarget, EnvironmentRef, LaunchRequestId, ManagedWindowId,
+    RuntimeInstanceId, SplitAxis, SurfaceId, Tab, TabId, Workspace, WorkspaceId, WorkspaceSet,
 };
 use velink_term::{Parser as VtParser, PtySession, PtySize, Screen as TermScreen};
 
@@ -980,6 +980,56 @@ impl Shell {
         self.chrome_hold_until = self.now + 1.5;
     }
 
+    /// Validate and attach a `workspace.yaml` directory to this UI workspace
+    /// (WS-07). The path is stored with the environment name so the session
+    /// file can show it without re-reading the manifest.
+    fn associate_environment(&mut self, input: &str) {
+        let input = input.trim();
+        if input.is_empty() {
+            self.toast("Environment path is empty".to_owned());
+            return;
+        }
+        let expanded = if let Some(rest) = input.strip_prefix("~/") {
+            match std::env::var_os("HOME") {
+                Some(home) => PathBuf::from(home).join(rest),
+                None => PathBuf::from(input),
+            }
+        } else {
+            PathBuf::from(input)
+        };
+        let path = match expanded.canonicalize() {
+            Ok(path) => path,
+            Err(error) => {
+                self.toast(format!("Cannot open {}: {error}", expanded.display()));
+                return;
+            }
+        };
+        match velink_env::Environment::load(&path) {
+            Ok(environment) => {
+                let name = environment.workspace().metadata.name.clone();
+                let reference = EnvironmentRef {
+                    path: path.to_string_lossy().into_owned(),
+                    name: name.clone(),
+                };
+                if let Some(workspace) = self.workspaces.active_mut() {
+                    workspace.environment = Some(reference);
+                }
+                self.audit
+                    .log("environment_associate", &path.to_string_lossy());
+                self.toast(format!("Environment: {name}"));
+            }
+            Err(error) => self.toast(format!("Not an environment: {error}")),
+        }
+    }
+
+    fn clear_environment(&mut self) {
+        if let Some(workspace) = self.workspaces.active_mut() {
+            workspace.environment = None;
+        }
+        self.audit.log("environment_clear", "");
+        self.toast("Environment association cleared".to_owned());
+    }
+
     /// Show `target` in the focused pane, replacing a background tab if needed.
     fn activate_tab(&mut self, target: TabId) {
         let current = self.focused;
@@ -1355,6 +1405,13 @@ impl Shell {
                     .unwrap_or_default(),
             ),
             PaletteMode::HostApp => Palette::host_app(),
+            PaletteMode::EnvironmentPath => Palette::environment_path(
+                self.workspaces
+                    .active()
+                    .and_then(|workspace| workspace.environment.as_ref())
+                    .map(|environment| environment.path.clone())
+                    .unwrap_or_default(),
+            ),
         });
         self.chrome_open = true;
     }
@@ -1464,6 +1521,11 @@ impl Shell {
                 self.settings_search = self.settings.search_engine;
                 self.settings_open = true;
             }
+            Action::AssociateEnvironmentPrompt => {
+                self.open_palette(PaletteMode::EnvironmentPath);
+            }
+            Action::AssociateEnvironment(path) => self.associate_environment(&path),
+            Action::ClearEnvironment => self.clear_environment(),
             Action::ToggleFullscreen => self.toggle_fullscreen(ctx),
             Action::ClearHistory => {
                 self.history.clear();
@@ -2750,6 +2812,10 @@ impl Shell {
             return;
         };
         let (label, host) = navigation::security_label(&url);
+        let environment = self
+            .workspaces
+            .active()
+            .and_then(|workspace| workspace.environment.clone());
         let expanded = self.show_security;
         let color = match label {
             "VELINK" => theme::accent(),
@@ -2794,6 +2860,18 @@ impl Shell {
                                     RichText::new("Velink Engine: phase 05 (not connected)")
                                         .size(10.0)
                                         .color(theme::faint()),
+                                );
+                                let environment = environment
+                                    .as_ref()
+                                    .map(|environment| {
+                                        format!(
+                                            "Environment: {} ({})",
+                                            environment.name, environment.path
+                                        )
+                                    })
+                                    .unwrap_or_else(|| "Environment: not associated".to_owned());
+                                ui.label(
+                                    RichText::new(environment).size(10.0).color(theme::faint()),
                                 );
                             }
                         });
@@ -2897,6 +2975,16 @@ impl Shell {
             self.bookmarks
                 .recent(20)
                 .map(|entry| (entry.title.clone(), entry.url.clone())),
+        ));
+        let environment = self
+            .workspaces
+            .active()
+            .and_then(|workspace| workspace.environment.as_ref())
+            .map(|environment| (environment.name.clone(), environment.path.clone()));
+        items.extend(commands::environment_items(
+            environment
+                .as_ref()
+                .map(|(name, path)| (name.as_str(), path.as_str())),
         ));
         let Some(palette) = &mut self.palette else {
             return;
@@ -3620,6 +3708,7 @@ fn draw_palette(
                         PaletteMode::Url => "Enter a URL or hostname...",
                         PaletteMode::WorkspaceName => "Workspace name...",
                         PaletteMode::HostApp => "Host program and arguments...",
+                        PaletteMode::EnvironmentPath => "Environment directory (workspace.yaml)...",
                     };
                     let response = ui.add(
                         TextEdit::singleline(&mut palette.query)
@@ -3708,6 +3797,26 @@ fn draw_palette(
                                 ui.label(RichText::new(detail).size(10.0).color(theme::dim()));
                             }
                         }
+                        PaletteMode::EnvironmentPath => {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Enter  associate     Esc  cancel")
+                                    .size(10.0)
+                                    .color(theme::faint()),
+                            );
+                            if !palette.query.trim().is_empty() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Manifest: {}",
+                                        Path::new(palette.query.trim())
+                                            .join("workspace.yaml")
+                                            .display()
+                                    ))
+                                    .size(10.0)
+                                    .color(theme::dim()),
+                                );
+                            }
+                        }
                     }
                 });
         });
@@ -3726,6 +3835,9 @@ fn draw_palette(
             }
             PaletteMode::HostApp => commands::split_command(palette.query.trim())
                 .map(|(program, args)| Action::OpenHostApp { program, args }),
+            PaletteMode::EnvironmentPath => Some(Action::AssociateEnvironment(
+                palette.query.trim().to_owned(),
+            )),
         };
     }
     None

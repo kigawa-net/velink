@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use velink_core::{
-    BrowserKind, ContentId, ContentTarget, LaunchRequestId, LayoutNode, RuntimeInstanceId,
-    SplitAxis, Tab, TabId, WorkspaceSet,
+    BrowserKind, ContentId, ContentTarget, EnvironmentRef, LaunchRequestId, LayoutNode,
+    RuntimeInstanceId, SplitAxis, Tab, TabId, WorkspaceSet,
 };
 
 pub const VERSION: u32 = 1;
@@ -40,6 +40,14 @@ pub struct WorkspaceSnapshot {
     pub layout: Option<LayoutSnapshot>,
     #[serde(default)]
     pub browser: Option<BrowserSnapshot>,
+    #[serde(default)]
+    pub environment: Option<EnvironmentSnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentSnapshot {
+    pub path: String,
+    pub name: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +220,12 @@ pub fn snapshot(
                     BrowserKind::Firefox => BrowserSnapshot::Firefox,
                     BrowserKind::Chromium => BrowserSnapshot::Chromium,
                 }),
+                environment: workspace.environment.as_ref().map(|environment| {
+                    EnvironmentSnapshot {
+                        path: environment.path.clone(),
+                        name: environment.name.clone(),
+                    }
+                }),
             }
         })
         .collect();
@@ -253,6 +267,14 @@ pub fn restore(snapshot: &SessionSnapshot) -> Option<Restored> {
                 BrowserSnapshot::Firefox => BrowserKind::Firefox,
                 BrowserSnapshot::Chromium => BrowserKind::Chromium,
             });
+            restored.environment =
+                workspace
+                    .environment
+                    .as_ref()
+                    .map(|environment| EnvironmentRef {
+                        path: environment.path.clone(),
+                        name: environment.name.clone(),
+                    });
         }
         let browser = &mut set.get_mut(id)?.browser;
         for tab in &workspace.tabs {
@@ -447,6 +469,26 @@ mod tests {
             ContentTarget::Terminal { command }
             if command == &vec!["fish".to_owned(), "-l".to_owned()]
         ));
+    }
+
+    #[test]
+    fn workspace_environment_round_trips() {
+        let mut set = sample();
+        set.active_mut().unwrap().environment = Some(EnvironmentRef {
+            path: "/tmp/env".to_owned(),
+            name: "development".to_owned(),
+        });
+        let snapshot = snapshot(&set, None, 5, 6);
+        let restored = restore(&snapshot).unwrap();
+        let environment = restored
+            .workspaces
+            .active()
+            .unwrap()
+            .environment
+            .as_ref()
+            .unwrap();
+        assert_eq!(environment.path, "/tmp/env");
+        assert_eq!(environment.name, "development");
     }
 
     #[test]

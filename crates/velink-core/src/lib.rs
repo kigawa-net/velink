@@ -603,6 +603,15 @@ pub struct Workspace {
     pub browser: BrowserState,
     /// Browser used by "Open Workspace Browser"; `None` means no preference.
     pub preferred_browser: Option<BrowserKind>,
+    /// Environment definition associated with this workspace (WS-07).
+    pub environment: Option<EnvironmentRef>,
+}
+
+/// A validated `workspace.yaml` directory associated with a UI workspace.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnvironmentRef {
+    pub path: String,
+    pub name: String,
 }
 
 impl Workspace {
@@ -612,6 +621,7 @@ impl Workspace {
             name: name.into(),
             browser: BrowserState::default(),
             preferred_browser: None,
+            environment: None,
         }
     }
 }

@@ -75,7 +75,7 @@ Snap 版ブラウザは仮想ソケットに到達できないため明示的に
 | Native Application Tab | 🟡 | `velink launch` / Command Palette の **Open Host App** でホスト Wayland GUI を起動しタブ化できる。起動コマンドはセッションに保存。Manifest の `spec.gui` は `velink run` で起動できる |
 | Terminal Tab | ✅ | ローカル PTY タブ（VT パーサ・画面描画・IME・日本語入力・スクロールバック・ペースト対応）。コンテナ端末は今後の範囲 |
 | Browser Runtime Tab | ✅ | 外部ブラウザタブとして実装 |
-| Workspace Tab | 🟡 | Palette とキーボード操作のみ。管理画面は無い |
+| Workspace Tab | 🟡 | Palette とキーボード操作のみ。管理画面は無い。Palette から環境定義（`workspace.yaml`）を関連付けられる |
 | AI Tab | ⬜ | 未実装 |
 | Hybrid UI | 🟡 | egui ウィンドウ + ネイティブオーバーレイ |
 | GPU Compositor | 🟡 | 最終合成は glow(OpenGL)。コンテンツは CPU の SHM コピー |

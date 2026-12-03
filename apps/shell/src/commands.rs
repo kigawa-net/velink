@@ -38,6 +38,9 @@ pub enum Action {
     RenameWorkspacePrompt,
     RenameWorkspace(String),
     OpenSettings,
+    AssociateEnvironmentPrompt,
+    AssociateEnvironment(String),
+    ClearEnvironment,
     ToggleFullscreen,
     ClearHistory,
     ClearBookmarks,
@@ -67,6 +70,7 @@ pub enum PaletteMode {
     Url,
     WorkspaceName,
     HostApp,
+    EnvironmentPath,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +113,15 @@ impl Palette {
         Self {
             mode: PaletteMode::HostApp,
             query: String::new(),
+            selected: 0,
+            focus_pending: true,
+        }
+    }
+
+    pub fn environment_path(prefill: String) -> Self {
+        Self {
+            mode: PaletteMode::EnvironmentPath,
+            query: prefill,
             selected: 0,
             focus_pending: true,
         }
@@ -191,6 +204,25 @@ pub fn static_items() -> Vec<PaletteItem> {
         PaletteItem::new("Clear History", "", Action::ClearHistory),
         PaletteItem::new("Clear Bookmarks", "", Action::ClearBookmarks),
         PaletteItem::new("Quit Velink", "Ctrl+Q", Action::Quit),
+    ]
+}
+
+/// Environment association entries (WS-07).
+pub fn environment_items(current: Option<(&str, &str)>) -> Vec<PaletteItem> {
+    let detail = current
+        .map(|(name, _)| format!("current: {name}"))
+        .unwrap_or_else(|| "none".to_owned());
+    vec![
+        PaletteItem::new(
+            "Associate Environment",
+            detail,
+            Action::AssociateEnvironmentPrompt,
+        ),
+        PaletteItem::new(
+            "Clear Environment Association",
+            "",
+            Action::ClearEnvironment,
+        ),
     ]
 }
 
