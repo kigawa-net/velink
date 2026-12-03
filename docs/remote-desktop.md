@@ -28,6 +28,23 @@ kubectl port-forward service/velink-remote 8080:8080
 cargo run -p velink-desktop -- remote ws://127.0.0.1:8080/vnc
 ```
 
+### ローカル実行（Kubernetes 不要）
+
+サーバーバイナリは Kubernetes に依存しない。ServiceAccount トークンが無い環境では
+Lease 確保をスキップし、そのまま Xvfb + XFCE + TigerVNC を起動する。
+Docker さえあればクラスタなしで使える（Apple Silicon の Mac の Docker Desktop でも可。
+ホストのアーキテクチャ向けにビルドされる）:
+
+```sh
+# リポジトリルートで実行。初回は Rust のコンパイルで数分〜十数分かかる
+docker build -f crates/velink-remote/Dockerfile -t velink-remote:local .
+docker run --rm -p 8080:8080 velink-remote:local
+```
+
+別のターミナルから `ws://127.0.0.1:8080/vnc` に接続する。
+`ws://` は平文・認証なしのため信頼できるローカル経路専用。
+解像度は環境変数で変えられる（例: `-e VELINK_WIDTH=1600 -e VELINK_HEIGHT=900`）。
+
 Linux のクライアントは X11 または XWayland が必要。
 ビルド時には X11 開発パッケージ（Debian/Ubuntu: `libx11-dev`）を用意する。
 Windows でも同じコマンドを使用できる。
