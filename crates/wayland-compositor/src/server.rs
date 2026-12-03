@@ -27,15 +27,20 @@ use smithay::input::touch::{
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::{wl_seat, wl_shm};
-use smithay::utils::{Point, Serial, Size, Transform};
+use smithay::utils::{Point, Rectangle, Serial, Size, Transform};
 use smithay::wayland::compositor::CompositorClientState as ClientCompositorState;
+use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
+use smithay::xwayland::{
+    X11Surface, X11Wm, XWayland, XWaylandClientData, XWaylandEvent, XwmHandler,
+    xwm::{Reorder, ResizeEdge, WmWindowProperty, XwmId},
+};
 use smithay::{
     backend::renderer::utils::on_commit_buffer_handler,
     input::{SeatHandler, SeatState},
 };
 use smithay::{
     delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
-    delegate_text_input_manager, delegate_xdg_dialog, delegate_xdg_shell,
+    delegate_text_input_manager, delegate_xdg_dialog, delegate_xdg_shell, delegate_xwayland_shell,
     reexports::wayland_server::{
         Client, Display, DisplayHandle, ListeningSocket,
         backend::{ClientData, ClientId, DisconnectReason},
@@ -97,12 +102,21 @@ struct State {
     _output_manager: OutputManagerState,
     data_device: DataDeviceState,
     _text_input: TextInputManagerState,
+    xwayland_shell: XWaylandShellState,
+    xwm: Option<X11Wm>,
     shared: Arc<Shared>,
     /// Maps a client surface to the window table entry it belongs to.
     surfaces: HashMap<WlSurface, u64>,
     toplevels: HashMap<u64, ToplevelSurface>,
     /// Child surfaces (xdg popups and subsurfaces) by window ID.
     children: HashMap<u64, WlSurface>,
+    /// X11 window id → window table entry.
+    x11_windows: HashMap<u32, u64>,
+    /// X11 surfaces by window table entry.
+    x11_surfaces: HashMap<u64, X11Surface>,
+    /// First buffers committed before the X11 association was known.
+    pending_x11_buffers:
+        HashMap<WlSurface, smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer>,
 }
 
 impl State {
@@ -319,12 +333,75 @@ impl State {
         }
     }
 
+    /// Bind an XWayland surface to a window table entry. Called once the
+    /// xwayland-shell serial associates the X11 window with its wl_surface.
+    fn register_x11_surface(&mut self, wl_surface: WlSurface, surface: X11Surface) {
+        let x11 = surface.window_id();
+        if self.x11_windows.contains_key(&x11) {
+            return;
+        }
+        let id = self.shared.open_window();
+        self.shared.set_title(id, &surface.title());
+        self.surfaces.insert(wl_surface.clone(), id);
+        self.x11_windows.insert(x11, id);
+        self.output.enter(&wl_surface);
+        self.x11_surfaces.insert(id, surface);
+        // XWayland may have committed its first buffer before the serial
+        // association reached us; take the buffer captured at commit time.
+        if let Some(buffer) = self.pending_x11_buffers.remove(&wl_surface) {
+            if let Ok(Some(captured)) = with_buffer_contents(&buffer, copy_shm) {
+                self.shared.push_frame(
+                    id,
+                    captured.width,
+                    captured.height,
+                    captured.stride,
+                    captured.format,
+                    captured.pixels,
+                );
+                return;
+            }
+        }
+        self.capture_current(&wl_surface, id);
+    }
+
+    fn capture_current(&mut self, surface: &WlSurface, window_id: u64) {
+        let buffer = with_states(surface, |states| {
+            match states
+                .cached_state
+                .get::<smithay::wayland::compositor::SurfaceAttributes>()
+                .current()
+                .buffer
+                .as_ref()
+            {
+                Some(smithay::wayland::compositor::BufferAssignment::NewBuffer(buffer)) => {
+                    Some(buffer.clone())
+                }
+                _ => None,
+            }
+        });
+        if let Some(buffer) = buffer {
+            if let Ok(Some(captured)) = with_buffer_contents(&buffer, copy_shm) {
+                self.shared.push_frame(
+                    window_id,
+                    captured.width,
+                    captured.height,
+                    captured.stride,
+                    captured.format,
+                    captured.pixels,
+                );
+            }
+        }
+    }
+
     fn drop_windows(&mut self, removed: &[u64]) {
         self.surfaces.retain(|_, window| !removed.contains(window));
         for id in removed {
             self.toplevels.remove(id);
             self.children.remove(id);
+            self.x11_surfaces.remove(id);
         }
+        self.x11_windows
+            .retain(|_, window| !removed.contains(window));
     }
 
     fn read_client_clipboard(&mut self) {
@@ -530,15 +607,110 @@ impl XdgDialogHandler for State {
         }
     }
 }
+impl XWaylandShellHandler for State {
+    fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
+        &mut self.xwayland_shell
+    }
+
+    fn surface_associated(&mut self, _xwm: XwmId, wl_surface: WlSurface, surface: X11Surface) {
+        self.register_x11_surface(wl_surface, surface);
+    }
+}
+impl XwmHandler for State {
+    fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
+        self.xwm.as_mut().expect("X11 window manager is running")
+    }
+
+    fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
+
+    fn new_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
+
+    fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        let id = self.x11_windows.get(&window.window_id()).copied();
+        if let (Some(id), Some(parent)) = (id, window.is_transient_for()) {
+            if let Some(parent) = self.x11_windows.get(&parent).copied() {
+                // X11 transients (file pickers, alerts) belong to their parent.
+                self.shared.set_dialog_parent(id, Some(parent));
+            }
+        }
+        if let Err(error) = window.set_mapped(true) {
+            eprintln!("velink-compositor: could not map X11 window: {error}");
+        }
+    }
+
+    fn mapped_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
+
+    fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        if let Some(id) = self.x11_windows.get(&window.window_id()).copied() {
+            self.shared.set_mapped(id, false);
+        }
+    }
+
+    fn destroyed_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        if let Some(id) = self.x11_windows.get(&window.window_id()).copied() {
+            let removed = self.shared.remove_window(id);
+            self.drop_windows(&removed);
+        }
+    }
+
+    fn configure_request(
+        &mut self,
+        _xwm: XwmId,
+        window: X11Surface,
+        _x: Option<i32>,
+        _y: Option<i32>,
+        w: Option<u32>,
+        h: Option<u32>,
+        _reorder: Option<Reorder>,
+    ) {
+        if let (Some(width), Some(height)) = (w, h) {
+            let width = width.clamp(64, 8192) as i32;
+            let height = height.clamp(64, 8192) as i32;
+            let _ = window.configure(Some(Rectangle::from_size(Size::new(width, height))));
+        }
+    }
+
+    fn configure_notify(
+        &mut self,
+        _xwm: XwmId,
+        _window: X11Surface,
+        _geometry: Rectangle<i32, smithay::utils::Logical>,
+        _above: Option<u32>,
+    ) {
+    }
+
+    fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
+        if property != WmWindowProperty::Title {
+            return;
+        }
+        if let Some(id) = self.x11_windows.get(&window.window_id()).copied() {
+            self.shared.set_title(id, &window.title());
+        }
+    }
+
+    fn resize_request(
+        &mut self,
+        _xwm: XwmId,
+        _window: X11Surface,
+        _button: u32,
+        _resize_edge: ResizeEdge,
+    ) {
+    }
+
+    fn move_request(&mut self, _xwm: XwmId, _window: X11Surface, _button: u32) {}
+}
 impl CompositorHandler for State {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor
     }
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
-        &client
-            .get_data::<ClientState>()
-            .expect("client state")
-            .compositor
+        if let Some(state) = client.get_data::<ClientState>() {
+            &state.compositor
+        } else if let Some(state) = client.get_data::<XWaylandClientData>() {
+            &state.compositor_state
+        } else {
+            panic!("unknown client state")
+        }
     }
 
     fn new_subsurface(&mut self, surface: &WlSurface, parent: &WlSurface) {
@@ -554,6 +726,7 @@ impl CompositorHandler for State {
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        self.pending_x11_buffers.remove(surface);
         if let Some(id) = self.surfaces.remove(surface) {
             let removed = self.shared.remove_window(id);
             self.drop_windows(&removed);
@@ -580,6 +753,20 @@ impl CompositorHandler for State {
             }
         });
 
+        if window_id.is_none() {
+            if let BufferState::New(buffer) = &assignment {
+                let is_x11 = with_states(surface, |states| {
+                    states.role == Some(smithay::wayland::xwayland_shell::XWAYLAND_SHELL_ROLE)
+                });
+                if is_x11 {
+                    // The X11 window is associated a moment after its first
+                    // commit. Keep that buffer so the window is not blank
+                    // until the next frame.
+                    self.pending_x11_buffers
+                        .insert(surface.clone(), buffer.clone());
+                }
+            }
+        }
         if let Some(window_id) = window_id {
             match assignment {
                 BufferState::New(buffer) => {
@@ -705,6 +892,7 @@ delegate_seat!(State);
 delegate_text_input_manager!(State);
 delegate_xdg_shell!(State);
 delegate_xdg_dialog!(State);
+delegate_xwayland_shell!(State);
 delegate_shm!(State);
 delegate_output!(State);
 delegate_data_device!(State);
@@ -781,6 +969,51 @@ fn run(
     let output_manager = OutputManagerState::new_with_xdg_output::<State>(&handle);
     let data_device = DataDeviceState::new::<State>(&handle);
     XdgDialogState::new::<State>(&handle);
+    let xwayland_shell = XWaylandShellState::new::<State>(&handle);
+    let mut event_loop =
+        calloop::EventLoop::<'static, State>::try_new().map_err(io::Error::other)?;
+    let loop_handle = event_loop.handle();
+    match XWayland::spawn(
+        &handle,
+        None,
+        std::iter::empty::<(String, String)>(),
+        true,
+        std::process::Stdio::null(),
+        std::process::Stdio::null(),
+        |_| {},
+    ) {
+        Ok((xwayland, xwayland_client)) => {
+            let wm_handle = loop_handle.clone();
+            if let Err(error) =
+                loop_handle.insert_source(xwayland, move |event, _, state| match event {
+                    XWaylandEvent::Ready {
+                        x11_socket,
+                        display_number,
+                    } => {
+                        state.shared.set_x11_display(display_number);
+                        match X11Wm::start_wm(
+                            wm_handle.clone(),
+                            x11_socket,
+                            xwayland_client.clone(),
+                        ) {
+                            Ok(wm) => state.xwm = Some(wm),
+                            Err(error) => {
+                                eprintln!("velink-compositor: X11 window manager failed: {error}");
+                            }
+                        }
+                    }
+                    XWaylandEvent::Error => {
+                        eprintln!("velink-compositor: XWayland failed to start");
+                    }
+                })
+            {
+                eprintln!("velink-compositor: could not watch XWayland: {error}");
+            }
+        }
+        Err(error) => {
+            eprintln!("velink-compositor: XWayland unavailable: {error}");
+        }
+    }
     let clipboard = Arc::new(Mutex::new(String::new()));
     let mut state = State {
         compositor: CompositorState::new::<State>(&handle),
@@ -801,10 +1034,15 @@ fn run(
         _output_manager: output_manager,
         data_device,
         _text_input: TextInputManagerState::new::<State>(&handle),
+        xwayland_shell,
+        xwm: None,
         shared,
         surfaces: HashMap::new(),
         toplevels: HashMap::new(),
         children: HashMap::new(),
+        x11_windows: HashMap::new(),
+        x11_surfaces: HashMap::new(),
+        pending_x11_buffers: HashMap::new(),
     };
     let socket = match socket_name.as_deref() {
         Some(name) => ListeningSocket::bind(name),
@@ -834,6 +1072,9 @@ fn run(
         display
             .dispatch_clients(&mut state)
             .map_err(io::Error::other)?;
+        event_loop
+            .dispatch(Duration::ZERO, &mut state)
+            .map_err(io::Error::other)?;
         if state.clipboard_dirty {
             state.clipboard_dirty = false;
             state.read_client_clipboard();
@@ -860,18 +1101,23 @@ fn run(
                     width,
                     height,
                 } => {
+                    let width = width.clamp(64, 8192) as i32;
+                    let height = height.clamp(64, 8192) as i32;
                     if let Some(toplevel) = state.toplevels.get(&window).cloned() {
-                        let width = width.clamp(64, 8192) as i32;
-                        let height = height.clamp(64, 8192) as i32;
                         toplevel.with_pending_state(|pending| {
                             pending.size = Some(Size::new(width, height));
                         });
                         toplevel.send_configure();
+                    } else if let Some(surface) = state.x11_surfaces.get(&window).cloned() {
+                        let _ =
+                            surface.configure(Some(Rectangle::from_size(Size::new(width, height))));
                     }
                 }
                 CompositorCommand::Close { window } => {
                     if let Some(toplevel) = state.toplevels.get(&window).cloned() {
                         toplevel.send_close();
+                    } else if let Some(surface) = state.x11_surfaces.get(&window).cloned() {
+                        let _ = surface.close();
                     }
                 }
                 CompositorCommand::Focus { window } => state.focus_window(window),

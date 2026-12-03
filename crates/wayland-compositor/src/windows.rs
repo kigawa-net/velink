@@ -349,6 +349,7 @@ pub struct Shared {
     table: Mutex<WindowTable>,
     commands: Mutex<VecDeque<CompositorCommand>>,
     wayland_display: Mutex<String>,
+    x11_display: Mutex<Option<String>>,
     host_clipboard: Mutex<(u64, String)>,
     cursor: Mutex<String>,
     runtime: Mutex<Box<dyn RuntimeProvider>>,
@@ -381,6 +382,7 @@ impl Shared {
             table: Mutex::new(WindowTable::default()),
             commands: Mutex::new(VecDeque::new()),
             wayland_display: Mutex::new(String::new()),
+            x11_display: Mutex::new(None),
             host_clipboard: Mutex::new((0, String::new())),
             cursor: Mutex::new("default".to_owned()),
             runtime: Mutex::new(Box::new(LocalNativeRuntime::new())),
@@ -394,6 +396,15 @@ impl Shared {
 
     pub fn wayland_display(&self) -> String {
         self.wayland_display.lock().expect("display mutex").clone()
+    }
+
+    /// X11 display served by the compositor's XWayland instance, once ready.
+    pub fn set_x11_display(&self, number: u32) {
+        *self.x11_display.lock().expect("x11 display mutex") = Some(format!(":{number}"));
+    }
+
+    pub fn x11_display(&self) -> Option<String> {
+        self.x11_display.lock().expect("x11 display mutex").clone()
     }
 
     /// Start a browser on the virtual display. Returns the launch request ID.
@@ -606,6 +617,9 @@ impl Shared {
             // connecting to a host X11/Wayland session.
             .with_env("GDK_BACKEND", "wayland")
             .with_env("QT_QPA_PLATFORM", "wayland");
+        if let Some(x11_display) = self.x11_display() {
+            spec = spec.with_env("DISPLAY", x11_display);
+        }
         let created = self.runtime.lock().expect("runtime provider").create(&spec);
         match created {
             Ok(_) => {
