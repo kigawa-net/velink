@@ -1385,9 +1385,17 @@ mod tests {
             init[0..2].copy_from_slice(&1280u16.to_be_bytes());
             init[2..4].copy_from_slice(&720u16.to_be_bytes());
             server.write_all(&init).await.unwrap();
-            let mut request = [0u8; 10];
-            server.read_exact(&mut request).await.unwrap();
-            assert_eq!(request.as_slice(), update_request(1280, 720, false));
+            let mut setup = [0u8; 46];
+            server.read_exact(&mut setup).await.unwrap();
+            assert_eq!(
+                &setup[..20],
+                &[0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]
+            );
+            assert_eq!(&setup[20..24], &[2, 0, 0, 3]);
+            assert_eq!(&setup[24..28], &16i32.to_be_bytes()); // ZRLE
+            assert_eq!(&setup[28..32], &5i32.to_be_bytes()); // Hextile
+            assert_eq!(&setup[32..36], &0i32.to_be_bytes()); // Raw
+            assert_eq!(&setup[36..], &update_request(1280, 720, false));
             // Close: the viewer must surface the disconnect.
         });
         let state = Arc::new(Mutex::new(Shared {
