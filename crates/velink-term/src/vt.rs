@@ -9,10 +9,8 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Attributes {
     pub bold: bool,
-    /// 0-7 normal, 8-15 bright, `None` for the default color.
-    pub fg: Option<u8>,
-    /// 0-7 normal, 8-15 bright, `None` for the default color.
-    pub bg: Option<u8>,
+    pub fg: crate::screen::Color,
+    pub bg: crate::screen::Color,
 }
 
 /// One parsed screen operation.
@@ -346,6 +344,7 @@ fn csi_flag(params: &[u16], seen: bool) -> u16 {
 }
 
 fn sgr_attributes(params: &[u16]) -> Attributes {
+    use crate::screen::Color;
     let mut attrs = Attributes::default();
     if params.is_empty() {
         return attrs;
@@ -356,17 +355,41 @@ fn sgr_attributes(params: &[u16]) -> Attributes {
             0 => attrs = Attributes::default(),
             1 => attrs.bold = true,
             22 => attrs.bold = false,
-            30..=37 => attrs.fg = Some((params[index] - 30) as u8),
-            90..=97 => attrs.fg = Some((params[index] - 90 + 8) as u8),
-            39 => attrs.fg = None,
-            40..=47 => attrs.bg = Some((params[index] - 40) as u8),
-            100..=107 => attrs.bg = Some((params[index] - 100 + 8) as u8),
-            49 => attrs.bg = None,
+            30..=37 => attrs.fg = Color::Indexed((params[index] - 30) as u8),
+            90..=97 => attrs.fg = Color::Indexed((params[index] - 90 + 8) as u8),
+            38 => {
+                index += extended_color(&params[index + 1..], &mut attrs.fg);
+            }
+            39 => attrs.fg = Color::Default,
+            40..=47 => attrs.bg = Color::Indexed((params[index] - 40) as u8),
+            100..=107 => attrs.bg = Color::Indexed((params[index] - 100 + 8) as u8),
+            48 => {
+                index += extended_color(&params[index + 1..], &mut attrs.bg);
+            }
+            49 => attrs.bg = Color::Default,
             _ => {}
         }
         index += 1;
     }
     attrs
+}
+
+/// Parse an SGR extended color (`38;5;n`, `38;2;r;g;b` and the `48`
+/// background forms). Returns how many extra parameters were consumed
+/// (0 when the sequence is truncated, leaving the target unchanged).
+fn extended_color(rest: &[u16], target: &mut crate::screen::Color) -> usize {
+    use crate::screen::Color;
+    match rest {
+        [5, n, ..] => {
+            *target = Color::Indexed(*n as u8);
+            2
+        }
+        [2, r, g, b, ..] => {
+            *target = Color::Rgb(*r as u8, *g as u8, *b as u8);
+            4
+        }
+        _ => 0,
+    }
 }
 
 fn is_utf8_start(byte: u8) -> bool {
@@ -378,6 +401,7 @@ fn is_utf8_start(byte: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screen::Color;
 
     fn parse(input: &[u8]) -> Vec<Op> {
         Parser::new().feed(input)
@@ -505,8 +529,59 @@ mod tests {
             vec![
                 Op::SetAttributes(Attributes {
                     bold: true,
-                    fg: Some(1),
-                    bg: None
+                    fg: Color::Indexed(1),
+                    bg: Color::Default
+                }),
+                Op::Text('X'),
+                Op::SetAttributes(Attributes::default()),
+                Op::Text('Y'),
+            ]
+        );
+    }
+
+    #[test]
+    fn sgr_extended_colors_parse() {
+        use crate::screen::Color;
+        let ops = parse(b"\x1b[38;5;200mX\x1b[48;2;10;20;30mY\x1b[0mZ");
+        assert_eq!(
+            ops,
+            vec![
+                Op::SetAttributes(Attributes {
+                    bold: false,
+                    fg: Color::Indexed(200),
+                    bg: Color::Default
+                }),
+                Op::Text('X'),
+                // Each sequence carries complete state: fg resets here.
+                Op::SetAttributes(Attributes {
+                    bold: false,
+                    fg: Color::Default,
+                    bg: Color::Rgb(10, 20, 30)
+                }),
+                Op::Text('Y'),
+                Op::SetAttributes(Attributes::default()),
+                Op::Text('Z'),
+            ]
+        );
+        // Truncated sequences leave the color unchanged instead of erroring.
+        assert_eq!(
+            parse(b"\x1b[38;5m"),
+            vec![Op::SetAttributes(Attributes::default())]
+        );
+        assert_eq!(
+            parse(b"\x1b[38;2;10;20m"),
+            vec![Op::SetAttributes(Attributes::default())]
+        );
+        // Foreground 39 and background 49 reset to the default.
+        let ops = parse(b"\x1b[38;5;200;48;5;22mX\x1b[39;49mY");
+        assert_eq!(
+            ops,
+            vec![
+                // One sequence accumulates fg and bg together.
+                Op::SetAttributes(Attributes {
+                    bold: false,
+                    fg: Color::Indexed(200),
+                    bg: Color::Indexed(22)
                 }),
                 Op::Text('X'),
                 Op::SetAttributes(Attributes::default()),

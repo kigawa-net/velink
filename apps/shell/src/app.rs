@@ -17,7 +17,9 @@ use velink_core::{
     BrowserKind, ContentId, ContentTarget, EnvironmentRef, LaunchRequestId, ManagedWindowId,
     RuntimeInstanceId, SplitAxis, SurfaceId, Tab, TabId, Workspace, WorkspaceId, WorkspaceSet,
 };
-use velink_term::{Parser as VtParser, PtySession, PtySize, Screen as TermScreen};
+use velink_term::{
+    Color as TermColor, Parser as VtParser, PtySession, PtySize, Screen as TermScreen,
+};
 
 use crate::audit::AuditLog;
 use crate::bookmarks::{self, Bookmarks};
@@ -2916,38 +2918,49 @@ impl Shell {
             };
             let mut col = 0;
             let mut run = String::new();
-            let mut run_fg = None;
+            let mut run_fg = TermColor::Default;
+            let mut run_bg = TermColor::Default;
             let mut run_bold = false;
-            let flush_run = |col: &mut usize, run: &mut String, fg: Option<u8>, bold: bool| {
-                if run.is_empty() {
-                    return;
-                }
-                let width = run.chars().count();
-                painter.text(
-                    pos2(
+            let flush_run =
+                |col: &mut usize, run: &mut String, fg: TermColor, bg: TermColor, bold: bool| {
+                    if run.is_empty() {
+                        return;
+                    }
+                    let width = run.chars().count();
+                    let at = pos2(
                         origin.x + *col as f32 * char_width,
                         origin.y + row as f32 * row_height,
-                    ),
-                    Align2::LEFT_TOP,
-                    std::mem::take(run),
-                    font_id.clone(),
-                    ansi_color(fg, bold),
-                );
-                *col += width;
-            };
+                    );
+                    if bg != TermColor::Default {
+                        painter.rect_filled(
+                            Rect::from_min_size(at, vec2(width as f32 * char_width, row_height)),
+                            CornerRadius::ZERO,
+                            ansi_color(bg, false),
+                        );
+                    }
+                    painter.text(
+                        at,
+                        Align2::LEFT_TOP,
+                        std::mem::take(run),
+                        font_id.clone(),
+                        ansi_color(fg, bold),
+                    );
+                    *col += width;
+                };
             for cell in line.iter() {
                 if cell.ch == '\0' {
                     col += 1;
                     continue;
                 }
-                if cell.fg != run_fg || cell.bold != run_bold {
-                    flush_run(&mut col, &mut run, run_fg, run_bold);
+                if cell.fg != run_fg || cell.bg != run_bg || cell.bold != run_bold {
+                    flush_run(&mut col, &mut run, run_fg, run_bg, run_bold);
                     run_fg = cell.fg;
+                    run_bg = cell.bg;
                     run_bold = cell.bold;
                 }
                 run.push(cell.ch);
             }
-            flush_run(&mut col, &mut run, run_fg, run_bold);
+            flush_run(&mut col, &mut run, run_fg, run_bg, run_bold);
         }
 
         if focused && state.screen.is_live() {
@@ -3529,7 +3542,7 @@ fn evdev_button(button: PointerButton) -> u32 {
 }
 
 /// Standard 16-color ANSI palette on a dark background.
-fn ansi_color(color: Option<u8>, bold: bool) -> Color32 {
+fn ansi_color(color: TermColor, bold: bool) -> Color32 {
     const NORMAL: [[u8; 3]; 8] = [
         [128, 128, 128], // black as gray so it stays readable
         [205, 49, 49],
@@ -3551,9 +3564,9 @@ fn ansi_color(color: Option<u8>, bold: bool) -> Color32 {
         [255, 255, 255],
     ];
     match color {
-        None if bold => Color32::WHITE,
-        None => Color32::from_rgb(220, 220, 220),
-        Some(index) => {
+        TermColor::Default if bold => Color32::WHITE,
+        TermColor::Default => Color32::from_rgb(220, 220, 220),
+        TermColor::Indexed(index) if index < 16 => {
             let [r, g, b] = if bold || index >= 8 {
                 BRIGHT[(index as usize) % 8]
             } else {
@@ -3561,6 +3574,24 @@ fn ansi_color(color: Option<u8>, bold: bool) -> Color32 {
             };
             Color32::from_rgb(r, g, b)
         }
+        // 6x6x6 color cube: 16 + 36r + 6g + b.
+        TermColor::Indexed(index) if index < 232 => {
+            let level = |component: u8| {
+                if component == 0 {
+                    0
+                } else {
+                    55 + 40 * component
+                }
+            };
+            let cube = index - 16;
+            Color32::from_rgb(level(cube / 36), level((cube % 36) / 6), level(cube % 6))
+        }
+        // Grayscale ramp: 8, 18, ..., 238.
+        TermColor::Indexed(index) => {
+            let gray = 8 + 10 * (index - 232);
+            Color32::from_rgb(gray, gray, gray)
+        }
+        TermColor::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
     }
 }
 
@@ -4411,6 +4442,56 @@ mod tests {
         assert!(!ime_composing(&egui::ImeEvent::Disabled, true));
         assert!(ime_composing(&egui::ImeEvent::Enabled, true));
         assert!(!ime_composing(&egui::ImeEvent::Enabled, false));
+    }
+
+    #[test]
+    fn ansi_palette_mapping_covers_all_ranges() {
+        use velink_term::Color as TermColor;
+        // Defaults and the classic 16 preserve the old behavior.
+        assert_eq!(
+            ansi_color(TermColor::Default, false),
+            Color32::from_rgb(220, 220, 220)
+        );
+        assert_eq!(ansi_color(TermColor::Default, true), Color32::WHITE);
+        assert_eq!(
+            ansi_color(TermColor::Indexed(1), false),
+            Color32::from_rgb(205, 49, 49)
+        );
+        assert_eq!(
+            ansi_color(TermColor::Indexed(1), true),
+            Color32::from_rgb(241, 76, 76)
+        );
+        assert_eq!(
+            ansi_color(TermColor::Indexed(9), false),
+            Color32::from_rgb(241, 76, 76)
+        );
+        // 6x6x6 cube corners: 16 is black, 231 is white, 21 is pure blue.
+        assert_eq!(
+            ansi_color(TermColor::Indexed(16), false),
+            Color32::from_rgb(0, 0, 0)
+        );
+        assert_eq!(
+            ansi_color(TermColor::Indexed(231), false),
+            Color32::from_rgb(255, 255, 255)
+        );
+        assert_eq!(
+            ansi_color(TermColor::Indexed(21), false),
+            Color32::from_rgb(0, 0, 255)
+        );
+        // Grayscale ramp ends: 232 is near-black, 255 is near-white.
+        assert_eq!(
+            ansi_color(TermColor::Indexed(232), false),
+            Color32::from_rgb(8, 8, 8)
+        );
+        assert_eq!(
+            ansi_color(TermColor::Indexed(255), false),
+            Color32::from_rgb(238, 238, 238)
+        );
+        // Truecolor passes through untouched.
+        assert_eq!(
+            ansi_color(TermColor::Rgb(10, 20, 30), false),
+            Color32::from_rgb(10, 20, 30)
+        );
     }
 
     #[test]

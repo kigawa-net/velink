@@ -7,7 +7,19 @@
 use crate::vt::{Attributes, Op};
 
 /// A 256-color ANSI index (0-7 normal, 8-15 bright). `None` is the default.
-pub type Color = Option<u8>;
+/// A terminal color: default, palette index, or direct RGB.
+///
+/// `Indexed` covers the full 0-255 ANSI palette (0-7 normal, 8-15 bright,
+/// 16-231 6x6x6 cube, 232-255 grayscale ramp). Stored per cell so the
+/// shell can render it without re-parsing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Color {
+    /// Terminal default (theme foreground/background).
+    #[default]
+    Default,
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell {
@@ -22,8 +34,8 @@ impl Default for Cell {
         Self {
             ch: ' ',
             bold: false,
-            fg: None,
-            bg: None,
+            fg: Color::Default,
+            bg: Color::Default,
         }
     }
 }
@@ -582,9 +594,9 @@ mod tests {
     fn sgr_colors_land_on_cells() {
         let screen = run("\x1b[31mR\x1b[0mN", 10, 5);
         let line = screen.line(0).unwrap();
-        assert_eq!(line[0].fg, Some(1));
+        assert_eq!(line[0].fg, Color::Indexed(1));
         assert_eq!(line[0].ch, 'R');
-        assert_eq!(line[1].fg, None);
+        assert_eq!(line[1].fg, Color::Default);
     }
 
     #[test]
