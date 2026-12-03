@@ -381,6 +381,29 @@ VELINK_COMPOSITOR_SOCKET=$XDG_RUNTIME_DIR/velink-compositor.sock velink-shell
 `$XDG_RUNTIME_DIR/velink-compositor.sock` です。接続先が無い場合は
 compositor の起動方法を示して終了します。
 
+## デスクトップアプリからの利用
+
+`velink-desktop containers [DIR]` でコンテナ実行基盤の GUI が開きます。
+ターミナルや CLI の別途インストールは不要で、デスクトップ版単体で使えます
+（配布物に CLI 機能を内蔵）。Workspace ディレクトリの入力・更新、
+アプリケーションの一覧と状態表示、`Lock` / `Apply`、`Run` / `Stop` / `Logs` を
+備えます。実行・停止・ログ取得などの重い処理はワーカースレッドで行い、
+ウィンドウは固まりません。Workspace ディレクトリは設定ファイルの
+`containers_dir` に保存され、次回起動時に復元されます。
+
+```sh
+velink-desktop containers ~/dev/myenv
+```
+
+`Run` は detach 実行（`velink run --detach` 相当）です。`local-container`
+配置にはコンテナ CLI が必要で、Linux では Rootless Podman、
+macOS では `podman machine` を起動した Podman か、`VELINK_CONTAINER_BIN=docker`
+で Docker Desktop を指定します（`docker` 指定時は `--userns=keep-id` が
+未対応のため起動に失敗することがあります。その場合は Podman を使ってください）。
+`local-native` の browser 配置は macOS でも動作します（Firefox / Chrome の
+.app を自動検出）。`verify` / `diff` / `snapshot` / `repair` などの高度な操作は
+CLI のままです。
+
 ## まだ実装していないコマンド
 
 | コマンド | 理由 |

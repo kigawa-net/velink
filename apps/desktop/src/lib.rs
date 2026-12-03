@@ -1,4 +1,5 @@
 mod auth;
+mod containers_gui;
 mod endpoint;
 mod platform;
 mod remote_client;
@@ -15,6 +16,13 @@ pub fn run() -> Result<(), String> {
             return Err("unexpected extra arguments".into());
         }
         return open_settings();
+    }
+    if first.as_deref() == Some("containers") {
+        let dir = args.next();
+        if args.next().is_some() {
+            return Err("unexpected extra arguments".into());
+        }
+        return open_containers(dir);
     }
     if first.is_none() || first.as_deref() == Some("remote") {
         let cli = args.next();
@@ -61,7 +69,7 @@ pub fn run() -> Result<(), String> {
     }
     let browser = first.unwrap();
     let Some(url) = args.next() else {
-        return Err("missing URL (usage: velink-desktop [remote [ws[s]://host/vnc | vnc://host[:port]]] | settings | <firefox|chromium> <url>)".into());
+        return Err("missing URL (usage: velink-desktop [remote [ws[s]://host/vnc | vnc://host[:port]]] | settings | containers [dir] | <firefox|chromium> <url>)".into());
     };
     if args.next().is_some() {
         return Err("unexpected extra arguments".into());
@@ -109,6 +117,12 @@ fn vnc_password_from(config: Option<&std::path::Path>) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let password = endpoint::config_string(&text, "vnc_password")?;
     (!password.is_empty()).then_some(password)
+}
+
+/// Open the container platform window.
+pub fn open_containers(dir: Option<String>) -> Result<(), String> {
+    platform::enable_dpi_awareness();
+    containers_gui::open(endpoint::default_config_path(), dir).map(|_| ())
 }
 
 /// Open settings without starting a remote session.

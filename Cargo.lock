@@ -3292,7 +3292,10 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "ureq",
+ "velink-cli",
  "velink-core",
+ "velink-env",
+ "velink-runtime",
  "webbrowser",
  "windows-sys 0.61.2",
 ]
