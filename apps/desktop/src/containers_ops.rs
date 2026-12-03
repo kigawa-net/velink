@@ -45,11 +45,12 @@ pub fn load_status(dir: &Path) -> OpsResult<ContainersStatus> {
         None
     };
     let committed = environment.read_lock().ok();
-    let drifted: std::collections::HashSet<&str> = committed
+    let differences: Option<Vec<velink_env::Difference>> = committed
         .as_ref()
         .map(|lock| environment.verify(lock, false))
         .transpose()
-        .map_err(message)?
+        .map_err(message)?;
+    let drifted: std::collections::HashSet<&str> = differences
         .as_ref()
         .map(|items| items.iter().map(|item| item.application.as_str()).collect())
         .unwrap_or_default();
