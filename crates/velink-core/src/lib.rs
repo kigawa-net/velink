@@ -62,6 +62,9 @@ pub enum ContentTarget {
         url: String,
         /// Browser used for this tab, when known.
         browser: Option<BrowserKind>,
+        /// Trusted host GUI command when this tab runs a native app.
+        /// `None` for browser tabs.
+        host_command: Option<Vec<String>>,
     },
     /// A page rendered by the shell itself. The Velink web engine is not wired
     /// up yet, so these tabs currently show the internal start page or a
@@ -803,6 +806,7 @@ mod tests {
                     surface_id: Some(SurfaceId(3)),
                     url: "https://example.com/".into(),
                     browser: Some(BrowserKind::Firefox),
+                    host_command: None,
                 },
             })
             .unwrap();

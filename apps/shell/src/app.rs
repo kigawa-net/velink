@@ -699,6 +699,7 @@ impl Shell {
         url: String,
         title: String,
         browser: Option<BrowserKind>,
+        host_command: Option<Vec<String>>,
     ) -> TabId {
         self.next_tab_id += 1;
         self.next_content_id += 1;
@@ -715,6 +716,7 @@ impl Shell {
                 surface_id: window.map(SurfaceId),
                 url,
                 browser,
+                host_command,
             },
         };
         self.workspaces
@@ -844,6 +846,7 @@ impl Shell {
             url.clone(),
             format!("{}: starting", browser_name(kind)),
             Some(kind),
+            None,
         );
         self.audit
             .log("browser_launch", &format!("{} {}", browser_name(kind), url));
@@ -871,7 +874,7 @@ impl Shell {
             .as_mut()
             .expect("session was created above")
             .client()
-            .launch_host(program, program, args)
+            .launch_host(program, program, args, &[])
         {
             Ok(launch) => launch,
             Err(error) => {
@@ -881,18 +884,98 @@ impl Shell {
             }
         };
         let name = program.rsplit('/').next().unwrap_or(program);
+        let mut command = Vec::with_capacity(args.len() + 1);
+        command.push(program.to_owned());
+        command.extend(args.iter().cloned());
         let tab = self.add_external_tab(
             launch,
             None,
             format!("velink://app/{program}"),
             format!("{name}: starting"),
             None,
+            Some(command),
         );
         // Arguments are not audited: they can contain tokens or paths.
         self.audit
             .log("host_launch", &format!("{program} ({} args)", args.len()));
         self.pending_launches.insert(tab, self.now + 30.0);
         self.activate_tab(tab);
+        self.toast(format!("Starting {name}..."));
+        self.chrome_hold_until = self.now + 1.5;
+    }
+
+    /// Relaunch a host app tab whose window is gone. The command is stored
+    /// on the tab (and in the session file) so restarts do not lose it.
+    fn relaunch_host_app(&mut self, tab_id: TabId) {
+        let Some((command, old_window)) = self.active_browser().tab(tab_id).and_then(|tab| {
+            let ContentTarget::ExternalBrowser {
+                host_command: Some(command),
+                ..
+            } = &tab.target
+            else {
+                return None;
+            };
+            Some((command.clone(), external_window_id(tab)))
+        }) else {
+            return;
+        };
+        let Some((program, args)) = command.split_first() else {
+            self.toast("This app has no launch command".to_owned());
+            return;
+        };
+        if self.session.is_none() {
+            match BrowserSession::start(&self.settings) {
+                Ok(session) => self.session = Some(session),
+                Err(error) => {
+                    self.toast(format!("Browser runtime unavailable: {error}"));
+                    return;
+                }
+            }
+        }
+        let launch = match self
+            .session
+            .as_mut()
+            .expect("session was created above")
+            .client()
+            .launch_host(program, program, args, &[])
+        {
+            Ok(launch) => launch,
+            Err(error) => {
+                self.drop_session();
+                self.toast(format!("Could not start {program}: {error}"));
+                return;
+            }
+        };
+        let name = program.rsplit('/').next().unwrap_or(program);
+        if let Some(window) = old_window {
+            self.textures.remove(&window);
+            self.popups.remove(&window);
+        }
+        self.window_tabs.retain(|_, tab| *tab != tab_id);
+        if let Some(tab) = self
+            .workspaces
+            .active_mut()
+            .expect("the shell always has an active workspace")
+            .browser
+            .tab_mut(tab_id)
+        {
+            tab.title = format!("{name}: starting");
+            if let ContentTarget::ExternalBrowser {
+                launch_request_id,
+                window_id,
+                surface_id,
+                ..
+            } = &mut tab.target
+            {
+                *launch_request_id = LaunchRequestId(launch);
+                *window_id = None;
+                *surface_id = None;
+            }
+        }
+        self.closed_tabs.remove(&tab_id);
+        self.pending_launches.insert(tab_id, self.now + 30.0);
+        self.activate_tab(tab_id);
+        self.audit.log("host_relaunch", program);
         self.toast(format!("Starting {name}..."));
         self.chrome_hold_until = self.now + 1.5;
     }
@@ -1199,7 +1282,16 @@ impl Shell {
             .active_browser()
             .tab(focused)
             .map(|tab| tab.target.clone());
-        if let Some(ContentTarget::ExternalBrowser { window_id, .. }) = target {
+        if let Some(ContentTarget::ExternalBrowser {
+            window_id,
+            host_command,
+            ..
+        }) = target
+        {
+            if host_command.is_some() {
+                self.toast("Host apps have no address; open a new tab".to_owned());
+                return;
+            }
             let Some(window) = window_id.map(|id| id.0) else {
                 self.toast("Browser is not running; reopen the tab first".to_owned());
                 return;
@@ -1252,7 +1344,7 @@ impl Shell {
             PaletteMode::Url => {
                 let prefill = self
                     .focused_url()
-                    .filter(|url| url != START_URL)
+                    .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
                     .unwrap_or_default();
                 Palette::url(prefill)
             }
@@ -1291,6 +1383,7 @@ impl Shell {
                 self.chrome_open = true;
             }
             Action::OpenHostApp { program, args } => self.open_host_app(&program, &args),
+            Action::RelaunchHostApp(tab) => self.relaunch_host_app(tab),
             Action::OpenWorkspaceBrowser => {
                 let kind = self
                     .workspaces
@@ -1674,8 +1767,14 @@ impl Shell {
             } else {
                 window.title.clone()
             };
-            let tab =
-                self.add_external_tab(0, Some(window.id), "about:blank".to_owned(), title, None);
+            let tab = self.add_external_tab(
+                0,
+                Some(window.id),
+                "about:blank".to_owned(),
+                title,
+                None,
+                None,
+            );
             self.window_tabs.insert(window.id, tab);
         }
 
@@ -3342,7 +3441,7 @@ fn draw_closed_page(
             RichText::new(if browser.is_some() {
                 "The browser window was closed. This tab keeps the last known URL."
             } else {
-                "The application window was closed. Reopen it from the Command Palette."
+                "The application window was closed. Relaunch it below."
             })
             .size(12.0)
             .color(theme::dim()),
@@ -3357,6 +3456,12 @@ fn draw_closed_page(
         }
         ui.add_space(18.0);
         ui.horizontal(|ui| {
+            if browser.is_none()
+                && url.starts_with("velink://app/")
+                && ui.button("Relaunch").clicked()
+            {
+                *pending = Some(Action::RelaunchHostApp(tab_id));
+            }
             if ui.button("Reopen in Firefox").clicked() {
                 *pending = Some(Action::ReopenTab {
                     tab: tab_id,

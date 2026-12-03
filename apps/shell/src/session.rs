@@ -173,6 +173,7 @@ pub fn snapshot(
                             launch_request_id,
                             url,
                             browser,
+                            host_command,
                             ..
                         } => (
                             TabKind::Browser,
@@ -182,7 +183,7 @@ pub fn snapshot(
                                 BrowserKind::Firefox => BrowserSnapshot::Firefox,
                                 BrowserKind::Chromium => BrowserSnapshot::Chromium,
                             }),
-                            Vec::new(),
+                            host_command.clone().unwrap_or_default(),
                         ),
                         ContentTarget::Terminal { command } => (
                             TabKind::Terminal,
@@ -274,6 +275,11 @@ pub fn restore(snapshot: &SessionSnapshot) -> Option<Restored> {
                             BrowserSnapshot::Firefox => BrowserKind::Firefox,
                             BrowserSnapshot::Chromium => BrowserKind::Chromium,
                         }),
+                        host_command: if tab.command.is_empty() {
+                            None
+                        } else {
+                            Some(tab.command.clone())
+                        },
                     }
                 }
                 TabKind::Terminal => {
@@ -396,6 +402,7 @@ mod tests {
                         surface_id: Some(SurfaceId(3)),
                         url: "https://example.com/".into(),
                         browser: Some(BrowserKind::Firefox),
+                        host_command: None,
                     },
                 })
                 .unwrap();
@@ -439,6 +446,56 @@ mod tests {
             &tab.target,
             ContentTarget::Terminal { command }
             if command == &vec!["fish".to_owned(), "-l".to_owned()]
+        ));
+    }
+
+    #[test]
+    fn host_app_commands_round_trip_and_restore_closed() {
+        let mut set = sample();
+        let workspace = set.active_mut().unwrap();
+        workspace
+            .browser
+            .add_tab(Tab {
+                id: TabId(9),
+                content_id: ContentId(9),
+                title: "gtk4-demo: starting".into(),
+                target: ContentTarget::ExternalBrowser {
+                    launch_request_id: LaunchRequestId(3),
+                    runtime_instance_id: RuntimeInstanceId(1),
+                    session_id: None,
+                    window_id: None,
+                    surface_id: None,
+                    url: "velink://app/gtk4-demo".into(),
+                    browser: None,
+                    host_command: Some(vec!["gtk4-demo".to_owned(), "--title=Demo".to_owned()]),
+                },
+            })
+            .unwrap();
+        let snapshot = snapshot(&set, None, 10, 10);
+        let host = snapshot.workspaces[0]
+            .tabs
+            .iter()
+            .find(|tab| tab.id == 9)
+            .unwrap();
+        assert_eq!(host.kind, TabKind::Browser);
+        assert_eq!(host.command, vec!["gtk4-demo", "--title=Demo"]);
+
+        let restored = restore(&snapshot).unwrap();
+        assert!(restored.closed.contains(&TabId(9)));
+        let tab = restored
+            .workspaces
+            .active()
+            .unwrap()
+            .browser
+            .tab(TabId(9))
+            .unwrap();
+        assert!(matches!(
+            &tab.target,
+            ContentTarget::ExternalBrowser {
+                host_command: Some(command),
+                browser: None,
+                ..
+            } if command == &vec!["gtk4-demo".to_owned(), "--title=Demo".to_owned()]
         ));
     }
 

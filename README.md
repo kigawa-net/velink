@@ -52,6 +52,8 @@ Workspace ごとに既定ブラウザを設定できます。Command Palette の
 Command Palette の **Open Host App** から、ホストの Wayland GUI アプリを
 プログラム名と引数で起動できます（例: `weston-terminal --font-size=12`）。
 引用符とバックスラッシュに対応します。コンテナ隔離はないため信頼済みアプリ専用です。
+起動コマンドはセッションに保存され、再起動後は閉じたタブとして復元されます。
+**Relaunch** から同じコマンドで再実行できます。
 
 開いた URL は `~/.config/velink/history.json` に記録され、Command Palette の
 **History: …** から再利用できます（外部ブラウザ内部の履歴は取得しません）。

@@ -16,6 +16,7 @@ pub enum Action {
     OpenBrowser(BrowserKind),
     PromptHostApp,
     OpenHostApp { program: String, args: Vec<String> },
+    RelaunchHostApp(TabId),
     OpenWorkspaceBrowser,
     SetWorkspaceBrowser(Option<BrowserKind>),
     NextTab,
