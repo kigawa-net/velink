@@ -779,6 +779,19 @@ fn run(dir: &Path, application: &str, detach: bool, dry_run: bool) -> Result<(),
     Ok(())
 }
 
+/// Whether a host GUI program resolves on this machine: an existing
+/// file for paths, otherwise a `PATH` lookup. Mirrors the container and
+/// Cosign CLI availability checks.
+fn gui_program_found(program: &str) -> bool {
+    let path = Path::new(program);
+    if path.components().count() > 1 {
+        return path.is_file();
+    }
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|directory| directory.join(path).is_file()))
+        .unwrap_or(false)
+}
+
 /// Print what `velink run` would launch without spawning anything,
 /// contacting any daemon, or creating directories. Environment values
 /// are never resolved or displayed, only names and sources (EC-12).
@@ -1014,7 +1027,20 @@ fn repair_with(
         }
         match resolved.runtime {
             RuntimePlacement::LocalNative => {
-                println!("{name}: local-native (not managed by repair)");
+                if let Some(gui) = resolved.gui {
+                    // The program runs on the machine that runs it, and
+                    // repair already acts locally, so a missing program is
+                    // a typo worth failing on. Managed lifecycle stays out
+                    // of scope: gui apps are not daemons repair restarts.
+                    if gui_program_found(&gui.program) {
+                        println!("{name}: gui {} (not managed by repair)", gui.program);
+                    } else {
+                        println!("{name}: gui program {} not found", gui.program);
+                        unresolved += 1;
+                    }
+                } else {
+                    println!("{name}: local-native (not managed by repair)");
+                }
             }
             RuntimePlacement::Remote => {
                 println!("{name}: remote (requires exkes; cannot repair here)");
@@ -1461,7 +1487,14 @@ fn logs_with(
     Ok(())
 }
 
-fn suspend(dir: &Path, application: Option<&str>, all: bool, stray: bool) -> Result<(), CliError> {
+/// Freeze running containers for an application (cgroup freezer).
+/// Shared with the desktop GUI.
+pub fn suspend(
+    dir: &Path,
+    application: Option<&str>,
+    all: bool,
+    stray: bool,
+) -> Result<(), CliError> {
     let empty = if stray {
         "no stray containers"
     } else {
@@ -1478,7 +1511,13 @@ fn suspend(dir: &Path, application: Option<&str>, all: bool, stray: bool) -> Res
     )
 }
 
-fn resume(dir: &Path, application: Option<&str>, all: bool, stray: bool) -> Result<(), CliError> {
+/// Thaw containers frozen with suspend. Shared with the desktop GUI.
+pub fn resume(
+    dir: &Path,
+    application: Option<&str>,
+    all: bool,
+    stray: bool,
+) -> Result<(), CliError> {
     let empty = if stray {
         "no stray containers"
     } else {
@@ -3440,6 +3479,53 @@ mod tests {
             1,
             "{calls}"
         );
+    }
+
+    #[test]
+    fn repair_flags_missing_gui_programs() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("repair".to_owned())).unwrap();
+        let to_gui = |program: &str| {
+            let browser = workspace.path().join("applications/browser.yaml");
+            let text = fs::read_to_string(&browser).unwrap();
+            let stripped = text.replace("  browser: firefox\n  url: https://example.com\n", "");
+            let without_gui: String = stripped
+                .lines()
+                .filter(|line| *line != "  gui:" && !line.starts_with("    program: "))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            fs::write(
+                &browser,
+                without_gui + &format!("  gui:\n    program: {program}\n"),
+            )
+            .unwrap();
+        };
+        // A program that exists on this machine passes.
+        let program = workspace.path().join("bin").join("term-stub");
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        fs::write(&program, "#!/bin/sh\n").unwrap();
+        to_gui(&program.to_string_lossy());
+        lock(workspace.path()).unwrap();
+        let (_directory, mut runtime, _log) = stub_state_runtime();
+        repair_with(
+            workspace.path(),
+            Some("browser"),
+            RepairOptions::default(),
+            &mut runtime,
+        )
+        .unwrap();
+
+        // A program that does not exist fails the repair.
+        to_gui("/nonexistent/velink-gui-probe");
+        lock(workspace.path()).unwrap();
+        let error = repair_with(
+            workspace.path(),
+            Some("browser"),
+            RepairOptions::default(),
+            &mut runtime,
+        )
+        .unwrap_err();
+        assert!(matches!(error, CliError::RepairIncomplete(1)), "{error:?}");
     }
 
     #[test]
