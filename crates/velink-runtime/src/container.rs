@@ -204,6 +204,53 @@ impl ContainerRuntime {
         self.act_on_application(application, "resume", &["unpause"])
     }
 
+    /// Fetch `logs` output for every running container of the application.
+    /// Returns `(container name, log output)` pairs in listing order.
+    /// An empty result means nothing is running, not an error.
+    pub fn logs_by_application(
+        &self,
+        application: &str,
+        tail: Option<usize>,
+    ) -> Result<Vec<(String, String)>, RuntimeError> {
+        let mut collected = Vec::new();
+        for container in self
+            .list()?
+            .into_iter()
+            .filter(|container| container.application == application)
+        {
+            let mut command = std::process::Command::new(&self.config.binary);
+            command
+                .arg("logs")
+                .stdin(Stdio::null())
+                .stderr(Stdio::piped());
+            let tail_arg;
+            if let Some(lines) = tail {
+                tail_arg = lines.to_string();
+                command.arg("--tail").arg(&tail_arg);
+            }
+            command.arg(&container.name);
+            let output = output_with_retry(&mut command).map_err(|error| {
+                RuntimeError::Backend(format!(
+                    "could not read logs of {}: {error}",
+                    container.name
+                ))
+            })?;
+            if !output.status.success() {
+                return Err(RuntimeError::Backend(format!(
+                    "{} logs of {} failed: {}",
+                    self.config.binary,
+                    container.name,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+            collected.push((
+                container.name,
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+            ));
+        }
+        Ok(collected)
+    }
+
     /// Run `<bin> <args...> <name>` for every running container of the
     /// application. Returns the affected container names.
     fn act_on_application(

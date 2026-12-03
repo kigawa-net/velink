@@ -326,6 +326,16 @@ velink resume editor
 ファイルシステム状態は保持）・再開します（SS-04 / SS-05 の CLI 対応）。
 `stop` と同じ対象指定（`<app>` / `--all` / `--stray`）が使えます。
 
+```sh
+velink logs editor
+velink logs editor --tail 50
+```
+
+稼働中コンテナのログを表示します（`podman logs` の透過利用）。
+複数ある場合は `== 名前 ==` の見出し付きで全て表示します。
+何も動いていなければ `no running containers for <app>` と表示して
+終了コード 0 で終わります。参照系のため監査ログには残りません。
+
 ### 13. ホストGUIアプリの起動
 
 ```sh

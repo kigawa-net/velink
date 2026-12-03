@@ -77,6 +77,13 @@ pub enum Command {
         #[arg(long)]
         stray: bool,
     },
+    /// Show container logs for an application.
+    Logs {
+        application: String,
+        /// Show only the last N lines per container.
+        #[arg(long)]
+        tail: Option<usize>,
+    },
     /// Freeze running containers for an application (cgroup freezer).
     Suspend {
         /// Omitted when `--all` or `--stray` selects the targets.
@@ -289,6 +296,7 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
             all,
             stray,
         } => stop(&cli.dir, application.as_deref(), all, stray),
+        Command::Logs { application, tail } => logs(&cli.dir, &application, tail),
         Command::Suspend {
             application,
             all,
@@ -1407,6 +1415,52 @@ fn stop(dir: &Path, application: Option<&str>, all: bool, stray: bool) -> Result
     )
 }
 
+/// Print `logs` output for an application's running containers.
+/// Read-only like `status`: no audit entry, exit 0 when idle.
+fn logs(dir: &Path, application: &str, tail: Option<usize>) -> Result<(), CliError> {
+    logs_with(dir, application, tail, &ContainerRuntime::from_env())
+}
+
+/// [`logs`] with an injected runtime, so tests do not depend on the
+/// process environment or an installed container CLI.
+fn logs_with(
+    dir: &Path,
+    application: &str,
+    tail: Option<usize>,
+    runtime: &ContainerRuntime,
+) -> Result<(), CliError> {
+    use velink_env::RuntimePlacement;
+
+    let environment = Environment::load(dir)?;
+    let resolved = environment.resolve(application)?;
+    if !matches!(resolved.runtime, RuntimePlacement::LocalContainer) {
+        return Err(CliError::Message(format!(
+            "{application} does not use the container runtime"
+        )));
+    }
+    if !runtime.cli_available() {
+        return Err(CliError::Message(format!(
+            "{} is not installed; set VELINK_CONTAINER_BIN or install Rootless Podman",
+            runtime.binary_name()
+        )));
+    }
+    let entries = runtime.logs_by_application(application, tail)?;
+    if entries.is_empty() {
+        println!("no running containers for {application}");
+        return Ok(());
+    }
+    for (name, output) in &entries {
+        if entries.len() > 1 {
+            println!("== {name} ==");
+        }
+        print!("{output}");
+        if !output.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(())
+}
+
 fn suspend(dir: &Path, application: Option<&str>, all: bool, stray: bool) -> Result<(), CliError> {
     let empty = if stray {
         "no stray containers"
@@ -2287,6 +2341,55 @@ mod tests {
         let runtime =
             ContainerRuntime::new(velink_runtime::ContainerConfig::new(stub.to_string_lossy()));
         (directory, runtime, log)
+    }
+
+    #[test]
+    fn logs_prints_output_per_container_with_tail() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("st".to_owned())).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let stub = directory.path().join("podman-stub");
+        let calls = directory.path().join("calls.log");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = ps ]; then printf 'aaa111 velink-editor-1 velink.application=editor\\nbbb222 velink-editor-2 velink.application=editor\\n'; elif [ \"$1\" = logs ]; then printf '%s\\n' \"$@\" >> {}; printf 'line1\\nline2\\n'; else exit 1; fi\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let runtime =
+            ContainerRuntime::new(velink_runtime::ContainerConfig::new(stub.to_string_lossy()));
+        logs_with(workspace.path(), "editor", Some(50), &runtime).unwrap();
+        let recorded = std::fs::read_to_string(&calls).unwrap();
+        assert!(
+            recorded.contains("logs\n--tail\n50\nvelink-editor-1"),
+            "{recorded}"
+        );
+        assert!(
+            recorded.contains("logs\n--tail\n50\nvelink-editor-2"),
+            "{recorded}"
+        );
+    }
+
+    #[test]
+    fn logs_reports_idle_and_rejects_non_containers() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("st".to_owned())).unwrap();
+        let (_directory, runtime, _log) = stub_ps_only("");
+        logs_with(workspace.path(), "editor", None, &runtime).unwrap();
+        let error = logs_with(workspace.path(), "browser", None, &runtime).unwrap_err();
+        assert!(
+            matches!(&error, CliError::Message(message) if message.contains("does not use the container runtime")),
+            "{error:?}"
+        );
+        let error = logs_with(workspace.path(), "missing", None, &runtime).unwrap_err();
+        assert!(matches!(&error, CliError::Env(_)), "{error:?}");
     }
 
     #[test]
