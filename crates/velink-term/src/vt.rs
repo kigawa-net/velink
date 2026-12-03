@@ -52,6 +52,20 @@ pub enum Op {
     EraseDisplay(u8),
     /// Erase in line. `0` = right, `1` = left, `2` = whole line.
     EraseLine(u8),
+    /// Insert blank lines at the cursor row (IL `CSI n L`).
+    InsertLines(u16),
+    /// Delete lines at the cursor row (DL `CSI n M`).
+    DeleteLines(u16),
+    /// Insert blank characters at the cursor column (ICH `CSI n @`).
+    InsertChars(u16),
+    /// Delete characters at the cursor column (DCH `CSI n P`).
+    DeleteChars(u16),
+    /// Erase (blank) characters at the cursor column (ECH `CSI n X`).
+    EraseChars(u16),
+    /// Scroll the scroll region up (SU `CSI n S`).
+    ScrollUp(u16),
+    /// Scroll the scroll region down (SD `CSI n T`).
+    ScrollDown(u16),
     SetAttributes(Attributes),
     /// Window title from OSC 0/2 (`ESC ] 0 ; text BEL`). The shell shows
     /// it on the terminal tab; empty titles mean "no title".
@@ -325,6 +339,13 @@ impl Parser {
                     }
                     b'J' => Some(Op::EraseDisplay(csi_flag(params, *seen) as u8)),
                     b'K' => Some(Op::EraseLine(csi_flag(params, *seen) as u8)),
+                    b'L' => Some(Op::InsertLines(csi_count(params, *seen))),
+                    b'M' => Some(Op::DeleteLines(csi_count(params, *seen))),
+                    b'@' => Some(Op::InsertChars(csi_count(params, *seen))),
+                    b'P' => Some(Op::DeleteChars(csi_count(params, *seen))),
+                    b'X' => Some(Op::EraseChars(csi_count(params, *seen))),
+                    b'S' => Some(Op::ScrollUp(csi_count(params, *seen))),
+                    b'T' => Some(Op::ScrollDown(csi_count(params, *seen))),
                     b's' => Some(Op::SaveCursor),
                     b'u' => Some(Op::RestoreCursor),
                     b'r' => Some(Op::SetScrollRegion {
@@ -594,6 +615,18 @@ mod tests {
         assert_eq!(parse(b"\x1b[u"), vec![Op::RestoreCursor]);
         // Same bytes, spelled out explicitly.
         assert_eq!(parse(&[0x1b, b'[', b'u']), vec![Op::RestoreCursor]);
+    }
+
+    #[test]
+    fn edit_ops_parse_with_count_or_default_one() {
+        assert_eq!(parse(b"\x1b[2L"), vec![Op::InsertLines(2)]);
+        assert_eq!(parse(b"\x1b[L"), vec![Op::InsertLines(1)]);
+        assert_eq!(parse(b"\x1b[3M"), vec![Op::DeleteLines(3)]);
+        assert_eq!(parse(b"\x1b[@"), vec![Op::InsertChars(1)]);
+        assert_eq!(parse(b"\x1b[2P"), vec![Op::DeleteChars(2)]);
+        assert_eq!(parse(b"\x1b[4X"), vec![Op::EraseChars(4)]);
+        assert_eq!(parse(b"\x1b[S"), vec![Op::ScrollUp(1)]);
+        assert_eq!(parse(b"\x1b[2T"), vec![Op::ScrollDown(2)]);
     }
 
     #[test]

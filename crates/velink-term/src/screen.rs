@@ -229,6 +229,13 @@ impl Screen {
             }
             Op::EraseDisplay(mode) => self.erase_display(*mode),
             Op::EraseLine(mode) => self.erase_line(*mode),
+            Op::InsertLines(count) => self.insert_lines(*count),
+            Op::DeleteLines(count) => self.delete_lines(*count),
+            Op::InsertChars(count) => self.insert_chars(*count),
+            Op::DeleteChars(count) => self.delete_chars(*count),
+            Op::EraseChars(count) => self.erase_chars(*count),
+            Op::ScrollUp(count) => self.scroll_region_up(*count),
+            Op::ScrollDown(count) => self.scroll_region_down(*count),
             Op::SaveCursor => self.saved_cursor = self.cursor,
             Op::RestoreCursor => self.cursor = self.saved_cursor,
             Op::SetScrollRegion { top, bottom } => self.set_scroll_region(*top, *bottom),
@@ -473,6 +480,92 @@ impl Screen {
         }
     }
 
+    /// Insert blank lines at the cursor row (IL). Lines within the
+    /// scroll region shift down; lines pushed past the region bottom
+    /// are lost. Ignored when the cursor is outside the region.
+    fn insert_lines(&mut self, count: u16) {
+        if self.cursor.row < self.scroll_top || self.cursor.row > self.scroll_bottom {
+            return;
+        }
+        let count = (count.max(1) as usize).min(self.scroll_bottom - self.cursor.row + 1);
+        for _ in 0..count {
+            self.grid.remove(self.scroll_bottom);
+            self.grid
+                .insert(self.cursor.row, vec![Cell::default(); self.cols]);
+        }
+        self.cursor.col = 0;
+    }
+
+    /// Delete lines at the cursor row (DL). Lines below shift up and
+    /// blank lines appear at the region bottom. Ignored outside the
+    /// region.
+    fn delete_lines(&mut self, count: u16) {
+        if self.cursor.row < self.scroll_top || self.cursor.row > self.scroll_bottom {
+            return;
+        }
+        let count = (count.max(1) as usize).min(self.scroll_bottom - self.cursor.row + 1);
+        for _ in 0..count {
+            self.grid.remove(self.cursor.row);
+            self.grid
+                .insert(self.scroll_bottom, vec![Cell::default(); self.cols]);
+        }
+        self.cursor.col = 0;
+    }
+
+    /// Insert blank characters at the cursor column (ICH), shifting
+    /// the rest of the line right. Cells pushed past the edge are lost.
+    fn insert_chars(&mut self, count: u16) {
+        let count = (count.max(1) as usize).min(self.cols - self.cursor.col);
+        let row = &mut self.grid[self.cursor.row];
+        row.copy_within(self.cursor.col..self.cols - count, self.cursor.col + count);
+        row[self.cursor.col..self.cursor.col + count].fill(Cell::default());
+    }
+
+    /// Delete characters at the cursor column (DCH), shifting the rest
+    /// of the line left and filling blanks at the end.
+    fn delete_chars(&mut self, count: u16) {
+        let count = (count.max(1) as usize).min(self.cols - self.cursor.col);
+        let row = &mut self.grid[self.cursor.row];
+        row.copy_within(self.cursor.col + count..self.cols, self.cursor.col);
+        row[self.cols - count..].fill(Cell::default());
+    }
+
+    /// Erase (blank) characters at the cursor column (ECH).
+    fn erase_chars(&mut self, count: u16) {
+        let count = (count.max(1) as usize).min(self.cols - self.cursor.col);
+        let row = &mut self.grid[self.cursor.row];
+        row[self.cursor.col..self.cursor.col + count].fill(Cell::default());
+    }
+
+    /// Scroll the scroll region up by `count` lines (SU). On a
+    /// full-screen region this is a normal scroll (keeps history);
+    /// a sub-region moves only its own lines.
+    fn scroll_region_up(&mut self, count: u16) {
+        if self.scroll_top == 0 && self.scroll_bottom + 1 >= self.rows {
+            for _ in 0..count.max(1) {
+                self.scroll_up();
+            }
+            return;
+        }
+        for _ in 0..count.max(1) {
+            self.grid.remove(self.scroll_top);
+            self.grid
+                .insert(self.scroll_bottom, vec![Cell::default(); self.cols]);
+        }
+        self.scroll_offset = 0;
+    }
+
+    /// Scroll the scroll region down by `count` lines (SD): blank lines
+    /// appear at the region top, lines pushed past the bottom are lost.
+    fn scroll_region_down(&mut self, count: u16) {
+        for _ in 0..count.max(1) {
+            self.grid.remove(self.scroll_bottom);
+            self.grid
+                .insert(self.scroll_top, vec![Cell::default(); self.cols]);
+        }
+        self.scroll_offset = 0;
+    }
+
     fn erase_line(&mut self, mode: u8) {
         let row = &mut self.grid[self.cursor.row];
         match mode {
@@ -694,6 +787,48 @@ mod tests {
         let line = screen.line(0).unwrap();
         assert!(line[0].underline && line[0].inverse && line[0].strikethrough);
         assert!(!line[1].underline && !line[1].inverse && !line[1].strikethrough);
+    }
+
+    #[test]
+    fn edit_ops_insert_delete_blank_and_scroll() {
+        // Line ops: rows ABCDE, insert 2 at row 1, delete 1 at row 3.
+        let mut screen = Screen::new(3, 5);
+        for (row, ch) in ['A', 'B', 'C', 'D', 'E'].iter().enumerate() {
+            screen.apply(&Op::CursorPosition {
+                row: row as u16,
+                col: 0,
+            });
+            screen.apply(&Op::Text(*ch));
+        }
+        screen.apply(&Op::CursorPosition { row: 1, col: 0 });
+        screen.apply(&Op::InsertLines(2));
+        assert_eq!(screen.line_text(0), Some("A".to_owned()));
+        assert_eq!(screen.line_text(1), Some(String::new()));
+        assert_eq!(screen.line_text(2), Some(String::new()));
+        assert_eq!(screen.line_text(3), Some("B".to_owned()));
+        assert_eq!(screen.line_text(4), Some("C".to_owned()));
+        screen.apply(&Op::CursorPosition { row: 3, col: 0 });
+        screen.apply(&Op::DeleteLines(1));
+        assert_eq!(screen.line_text(3), Some("C".to_owned()));
+        assert_eq!(screen.line_text(4), Some(String::new()));
+        // Char ops on row 0 ("A"): ICH, DCH, ECH.
+        screen.apply(&Op::CursorPosition { row: 0, col: 0 });
+        screen.apply(&Op::InsertChars(2));
+        assert_eq!(screen.line_text(0), Some("  A".to_owned()));
+        screen.apply(&Op::CursorPosition { row: 0, col: 0 });
+        screen.apply(&Op::Text('Z'));
+        screen.apply(&Op::CursorPosition { row: 0, col: 1 });
+        screen.apply(&Op::DeleteChars(1));
+        assert_eq!(screen.line_text(0), Some("ZA".to_owned()));
+        screen.apply(&Op::CursorPosition { row: 0, col: 0 });
+        screen.apply(&Op::EraseChars(1));
+        assert_eq!(screen.line_text(0), Some(" A".to_owned()));
+        // SU/SD move the region; SU on a full region keeps history.
+        screen.apply(&Op::ScrollDown(1));
+        assert_eq!(screen.line_text(0), Some(String::new()));
+        assert_eq!(screen.line_text(4), Some("C".to_owned()));
+        screen.apply(&Op::ScrollUp(1));
+        assert_eq!(screen.scrollback_len(), 1);
     }
 
     #[test]
