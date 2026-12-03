@@ -40,22 +40,61 @@ fn retry_busy<T>(mut attempt: impl FnMut() -> std::io::Result<T>) -> std::io::Re
     }
 }
 
+/// How the container CLI maps the invoking user.
+///
+/// Podman uses `--userns=keep-id`; Docker and other OCI CLIs need an explicit
+/// `--user` because they default to running the image as root.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContainerFlavor {
+    Podman,
+    Docker,
+    Other,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContainerConfig {
     /// Container CLI. Defaults to `$VELINK_CONTAINER_BIN` or `podman`.
     pub binary: String,
+    pub flavor: ContainerFlavor,
+}
+
+fn flavor_for(binary: &str) -> ContainerFlavor {
+    let name = Path::new(binary)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if name.contains("podman") {
+        ContainerFlavor::Podman
+    } else if name.contains("docker") {
+        ContainerFlavor::Docker
+    } else {
+        ContainerFlavor::Other
+    }
 }
 
 impl ContainerConfig {
     pub fn new(binary: impl Into<String>) -> Self {
-        Self {
-            binary: binary.into(),
-        }
+        let binary = binary.into();
+        let flavor = flavor_for(&binary);
+        Self { binary, flavor }
     }
 
     pub fn from_env() -> Self {
         let binary = std::env::var("VELINK_CONTAINER_BIN").unwrap_or_else(|_| "podman".to_owned());
-        Self { binary }
+        let flavor = match std::env::var("VELINK_CONTAINER_FLAVOR").ok().as_deref() {
+            Some("podman") => ContainerFlavor::Podman,
+            Some("docker") => ContainerFlavor::Docker,
+            Some(_) => ContainerFlavor::Other,
+            None => flavor_for(&binary),
+        };
+        Self { binary, flavor }
+    }
+
+    /// Host user id to map into the container, if the CLI needs one.
+    fn host_user(&self) -> String {
+        // SAFETY: getuid/getgid cannot fail.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        format!("{uid}:{gid}")
     }
 }
 
@@ -132,10 +171,16 @@ impl ContainerRuntime {
             name.to_owned(),
             "--label".to_owned(),
             format!("velink.application={}", spec.application),
-            "--userns=keep-id".to_owned(),
             "--security-opt=no-new-privileges".to_owned(),
             "--cap-drop=ALL".to_owned(),
         ];
+        match self.config.flavor {
+            ContainerFlavor::Podman => args.push("--userns=keep-id".to_owned()),
+            ContainerFlavor::Docker | ContainerFlavor::Other => {
+                args.push("--user".to_owned());
+                args.push(self.config.host_user());
+            }
+        }
         if spec.read_only_root {
             args.push("--read-only".to_owned());
             args.push("--tmpfs".to_owned());
@@ -514,6 +559,33 @@ mod tests {
     }
 
     #[test]
+    fn docker_maps_the_host_user_without_podman_userns() {
+        let spec = LaunchSpec::oci(
+            "editor",
+            format!("docker.io/library/alpine@{DIGEST}"),
+            vec!["/bin/sh".to_owned()],
+        );
+        let config = ContainerConfig::new("docker");
+        assert_eq!(config.flavor, ContainerFlavor::Docker);
+        let args = ContainerRuntime::new(config)
+            .arguments(&spec, "test")
+            .unwrap();
+        assert!(!args.contains(&"--userns=keep-id".to_owned()));
+        let user = args
+            .iter()
+            .position(|argument| argument == "--user")
+            .expect("--user");
+        assert!(args[user + 1].contains(':'));
+    }
+
+    #[test]
+    fn flavor_follows_the_binary_name() {
+        assert_eq!(flavor_for("/usr/bin/podman"), ContainerFlavor::Podman);
+        assert_eq!(flavor_for("/usr/local/bin/docker"), ContainerFlavor::Docker);
+        assert_eq!(flavor_for("nerdctl"), ContainerFlavor::Other);
+    }
+
+    #[test]
     fn unpinned_images_are_rejected() {
         let spec = LaunchSpec::oci("editor", "docker.io/library/alpine:latest", Vec::new());
         assert!(matches!(
@@ -670,5 +742,85 @@ mod tests {
         assert!(recorded.contains("pause\nvelink-editor-9"), "{recorded}");
         assert!(recorded.contains("unpause\nvelink-editor-9"), "{recorded}");
         assert!(!recorded.contains("velink-browser-2"), "{recorded}");
+    }
+
+    /// Real container run against the local CLI. Ignored by default because it
+    /// needs a daemon and a pinned image; run with
+    /// `VELINK_TEST_CONTAINER=docker cargo test -p velink-runtime -- --ignored`.
+    #[test]
+    #[ignore = "requires a running container CLI and a pinned local image"]
+    fn container_cli_runs_a_pinned_image_with_velink_mounts() {
+        let binary = std::env::var("VELINK_TEST_CONTAINER").unwrap_or_else(|_| "docker".to_owned());
+        let config = ContainerConfig::new(binary.clone());
+        if !cli_available(&config) {
+            eprintln!("skipping: {binary} is not available");
+            return;
+        }
+        let image = std::env::var("VELINK_TEST_IMAGE").unwrap_or_else(|_| {
+            "alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"
+                .to_owned()
+        });
+        let workspace = tempfile::tempdir().unwrap();
+        let socket_dir = tempfile::tempdir().unwrap();
+        let socket = socket_dir.path().join("wayland-0");
+        std::fs::write(&socket, b"placeholder").unwrap();
+
+        let script = "printf '%s|%s' \"$WAYLAND_DISPLAY\" \"$XDG_RUNTIME_DIR\" \
+                      > /workspace/env; \
+                      test -f /run/velink/wayland-0 && echo ok > /workspace/mounted; \
+                      exec sleep 30";
+        let spec = LaunchSpec::oci(
+            "e2e-container",
+            image,
+            vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()],
+        )
+        .with_mount(MountSpec::new(workspace.path(), "/workspace"))
+        .with_mount(MountSpec::new(&socket, "/run/velink/wayland-0"))
+        .with_env("WAYLAND_DISPLAY", "wayland-0")
+        .with_env("XDG_RUNTIME_DIR", "/run/velink")
+        .with_network(NetworkPolicy::None);
+
+        let mut runtime = ContainerRuntime::new(config);
+        let process = runtime.create(&spec).expect("create container");
+
+        let env_path = workspace.path().join("env");
+        let mut waited = 0;
+        while !env_path.exists() && waited < 300 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            waited += 1;
+        }
+        let contents = std::fs::read_to_string(&env_path).expect("container wrote env file");
+        assert_eq!(contents, "wayland-0|/run/velink");
+        assert!(
+            workspace.path().join("mounted").exists(),
+            "wayland socket was not mounted"
+        );
+
+        let mut listed = Vec::new();
+        for _ in 0..100 {
+            listed = runtime.list().expect("list");
+            if listed
+                .iter()
+                .any(|container| container.application == "e2e-container")
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            listed
+                .iter()
+                .any(|container| container.application == "e2e-container"),
+            "{listed:?}"
+        );
+
+        runtime.stop(process).expect("stop container");
+        for container in listed {
+            let _ = Command::new(&runtime.config.binary)
+                .args(["rm", "-f", &container.name])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 }

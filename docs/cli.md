@@ -134,8 +134,15 @@ velink run editor --dry-run
 | `remote` | 未対応（exkes 統合待ち） |
 
 コンテナ実行には Podman が必要です。別の CLI を使う場合は
-`VELINK_CONTAINER_BIN` を設定してください。`VELINK_CONTAINER_LOG=1` でコンテナの
-標準エラーを表示します。
+`VELINK_CONTAINER_BIN` を設定してください。Docker のように実行ユーザーを
+明示する必要がある CLI では、バイナリ名から flavor を判定して
+`--user <uid>:<gid>` を使います（Podman は `--userns=keep-id`）。
+自動判定を上書きするときは `VELINK_CONTAINER_FLAVOR=podman|docker|other` を
+設定します。`VELINK_CONTAINER_LOG=1` でコンテナの標準エラーを表示します。
+
+```sh
+VELINK_CONTAINER_BIN=docker velink run editor
+```
 
 `WAYLAND_DISPLAY` と `XDG_RUNTIME_DIR` が設定されている場合、コンテナには Wayland
 Socket だけがマウントされます。ホストの Wayland Socket をそのまま公開しません。

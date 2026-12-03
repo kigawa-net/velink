@@ -26,6 +26,12 @@
 >   `velink cp`（宣言済み storage mount とのファイル授受）、
 >   `velink logs`、`run --dry-run`、CLI 変更操作の workspace 監査ログ
 >  （`.velink/audit.log`）。
+> - 追記（2026-12-03）: タッチ入力を IPC `Touch` と compositor の
+>   `wl_touch` 転送で実装。実機タッチ環境での確認は残る。
+> - 追記（2026-12-03）: コンテナ CLI の flavor 判定を追加し、Podman の
+>   `--userns=keep-id` と Docker の `--user <uid>:<gid>` を切り替える。
+>   この環境の Docker で `init → lock → apply → verify → run → logs →
+>   status → stop` を実機確認した（Podman 実機は引き続き未確認）。
 > - 未着色のまま残る本文の表（§1 の Runtime・CLI 行、§2.4、§2.5、§2.12、
 >   §2.16 の P0 行など）は、スナップショット時点の記述として読むこと。
 
@@ -106,7 +112,7 @@ Snap 版ブラウザは仮想ソケットに到達できないため明示的に
 | 複数ウィンドウ・タブ | ✅ | タブ、Split View（入れ子可）、ポップアップ |
 | ポップアップ・ダイアログ | 🟡 | xdg_popup は親子・オフセット・グラブ対応。Modal 種別は無い |
 | キーボード・マウス | ✅ | evdev キーコード、修飾キー、ポインタ、ホイール |
-| タッチ | ⬜ | 未対応 |
+| タッチ | 🟡 | IPC `Touch` → compositor の `wl_touch` 転送を実装。実機確認は残る |
 | IME | ✅ | egui の IME イベントを text-input プロトコルで転送（実ブラウザ確認は残る） |
 | アクセシビリティ | ⬜ | 未対応 |
 | 最小限の操作 UI | ✅ | Content First / Chrome on Demand |
@@ -186,7 +192,7 @@ compositor 側の `Shared` Drop も最終手段として停止する。
 | 機能 | 状態 | 補足 |
 | --- | --- | --- |
 | GUI 描画 | ✅ | 仮想 Wayland + SHM フレーム |
-| 入力 | ✅ | キーボード・ポインタ＋IME 確定/preedit（タッチ無し） |
+| 入力 | ✅ | キーボード・ポインタ・タッチ＋IME 確定/preedit |
 | ファイル | 🟡 | `velink cp` でホストと保存層（宣言済みマウント）の間をコピーできる。実行中アプリへのライブ転送は無い |
 | 音声 | ⬜ | PipeWire 連携無し |
 | マイク / カメラ | ⬜ | 未対応 |
@@ -394,7 +400,10 @@ v2.1 は履歴として保持し、新規の設計・実装では v3 を参照�
   生成コマンドライン（`--read-only`、`--network=none`、3 マウント、固定 Digest）
   を stub で確認した。
 - 残り: Podman 実機での GUI アプリ起動と画面表示の確認（この環境に Podman が
-  ないため未実施）。Compositor 起動中の `stop_all` は両ランタイムを停止する。
+  ないため未実施）。追記: Docker では CLI の一連の経路を実機確認済み
+  （`VELINK_CONTAINER_BIN=docker`、固定 Digest・読み取り専用 rootfs・mount・
+  Wayland Socket の受け渡し・run/logs/status/stop）。GUI の描画確認は残る。
+  Compositor 起動中の `stop_all` は両ランタイムを停止する。
 - 追記: 信頼済みホスト GUI（`spec.gui` / `velink launch` / palette）。compositor の
   `LaunchHost` IPC が `LocalNativeRuntime` で仮想ディスプレイ上に起動する。
   実 compositor バイナリに `LaunchHost` を送り、stub が仮想 display と IPC 由来の
