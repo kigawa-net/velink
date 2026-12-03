@@ -87,6 +87,7 @@ enum PaneContent {
         closed: bool,
         popups: Vec<PopupView>,
         browser: Option<BrowserKind>,
+        environment_app: bool,
     },
     Terminal {
         closed: bool,
@@ -692,6 +693,7 @@ impl Shell {
         id
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_external_tab(
         &mut self,
         launch: u64,
@@ -700,6 +702,7 @@ impl Shell {
         title: String,
         browser: Option<BrowserKind>,
         host_command: Option<Vec<String>>,
+        environment_app: Option<(String, String)>,
     ) -> TabId {
         self.next_tab_id += 1;
         self.next_content_id += 1;
@@ -717,6 +720,7 @@ impl Shell {
                 url,
                 browser,
                 host_command,
+                environment_app,
             },
         };
         self.workspaces
@@ -847,6 +851,7 @@ impl Shell {
             format!("{}: starting", browser_name(kind)),
             Some(kind),
             None,
+            None,
         );
         self.audit
             .log("browser_launch", &format!("{} {}", browser_name(kind), url));
@@ -894,6 +899,7 @@ impl Shell {
             format!("{name}: starting"),
             None,
             Some(command),
+            None,
         );
         // Arguments are not audited: they can contain tokens or paths.
         self.audit
@@ -983,6 +989,115 @@ impl Shell {
     /// Validate and attach a `workspace.yaml` directory to this UI workspace
     /// (WS-07). The path is stored with the environment name so the session
     /// file can show it without re-reading the manifest.
+    /// Ask the compositor to launch a manifest application on its virtual
+    /// display. Secrets are resolved by the compositor, not sent by the shell.
+    fn request_environment_launch(&mut self, environment: &str, application: &str) -> Option<u64> {
+        if self.session.is_none() {
+            match BrowserSession::start(&self.settings) {
+                Ok(session) => self.session = Some(session),
+                Err(error) => {
+                    self.toast(format!("Browser runtime unavailable: {error}"));
+                    return None;
+                }
+            }
+        }
+        match self
+            .session
+            .as_mut()
+            .expect("session was created above")
+            .client()
+            .launch_environment(environment, application)
+        {
+            Ok(launch) => Some(launch),
+            Err(error) => {
+                self.drop_session();
+                self.toast(format!("Could not start {application}: {error}"));
+                None
+            }
+        }
+    }
+
+    fn launch_environment_app(&mut self, environment: &str, application: &str) {
+        let Some(launch) = self.request_environment_launch(environment, application) else {
+            return;
+        };
+        let tab = self.add_external_tab(
+            launch,
+            None,
+            format!("velink://env/{application}"),
+            format!("{application}: starting"),
+            None,
+            None,
+            Some((environment.to_owned(), application.to_owned())),
+        );
+        self.audit.log(
+            "environment_launch",
+            &format!("{application} ({environment})"),
+        );
+        self.pending_launches.insert(tab, self.now + 30.0);
+        self.activate_tab(tab);
+        self.toast(format!("Starting {application}..."));
+        self.chrome_hold_until = self.now + 1.5;
+    }
+
+    fn relaunch_environment_app(&mut self, tab_id: TabId) {
+        let Some((environment, application, old_window)) =
+            self.active_browser().tab(tab_id).and_then(|tab| {
+                let ContentTarget::ExternalBrowser {
+                    environment_app: Some((environment, application)),
+                    ..
+                } = &tab.target
+                else {
+                    return None;
+                };
+                Some((
+                    environment.clone(),
+                    application.clone(),
+                    external_window_id(tab),
+                ))
+            })
+        else {
+            return;
+        };
+        let Some(launch) = self.request_environment_launch(&environment, &application) else {
+            return;
+        };
+        if let Some(window) = old_window {
+            self.textures.remove(&window);
+            self.popups.remove(&window);
+        }
+        self.window_tabs.retain(|_, tab| *tab != tab_id);
+        if let Some(tab) = self
+            .workspaces
+            .active_mut()
+            .expect("the shell always has an active workspace")
+            .browser
+            .tab_mut(tab_id)
+        {
+            tab.title = format!("{application}: starting");
+            if let ContentTarget::ExternalBrowser {
+                launch_request_id,
+                window_id,
+                surface_id,
+                ..
+            } = &mut tab.target
+            {
+                *launch_request_id = LaunchRequestId(launch);
+                *window_id = None;
+                *surface_id = None;
+            }
+        }
+        self.closed_tabs.remove(&tab_id);
+        self.pending_launches.insert(tab_id, self.now + 30.0);
+        self.activate_tab(tab_id);
+        self.audit.log(
+            "environment_relaunch",
+            &format!("{application} ({environment})"),
+        );
+        self.toast(format!("Starting {application}..."));
+        self.chrome_hold_until = self.now + 1.5;
+    }
+
     fn associate_environment(&mut self, input: &str) {
         let input = input.trim();
         if input.is_empty() {
@@ -1526,6 +1641,11 @@ impl Shell {
             }
             Action::AssociateEnvironment(path) => self.associate_environment(&path),
             Action::ClearEnvironment => self.clear_environment(),
+            Action::LaunchEnvironmentApp {
+                environment,
+                application,
+            } => self.launch_environment_app(&environment, &application),
+            Action::RelaunchEnvironmentApp(tab) => self.relaunch_environment_app(tab),
             Action::ToggleFullscreen => self.toggle_fullscreen(ctx),
             Action::ClearHistory => {
                 self.history.clear();
@@ -1834,6 +1954,7 @@ impl Shell {
                 Some(window.id),
                 "about:blank".to_owned(),
                 title,
+                None,
                 None,
                 None,
             );
@@ -2415,6 +2536,7 @@ impl Shell {
                         url,
                         window_id,
                         browser,
+                        environment_app,
                         ..
                     } => {
                         let window = window_id.map(|id| id.0);
@@ -2427,6 +2549,7 @@ impl Shell {
                             closed: self.closed_tabs.contains(&tab.id),
                             popups,
                             browser: *browser,
+                            environment_app: environment_app.is_some(),
                         }
                     }
                 };
@@ -2986,6 +3109,15 @@ impl Shell {
                 .as_ref()
                 .map(|(name, path)| (name.as_str(), path.as_str())),
         ));
+        if let Some((name, path)) = &environment {
+            if let Ok(manifest) = velink_env::Environment::load(Path::new(path)) {
+                items.extend(commands::environment_app_items(
+                    path,
+                    name,
+                    manifest.application_names(),
+                ));
+            }
+        }
         let Some(palette) = &mut self.palette else {
             return;
         };
@@ -3375,8 +3507,18 @@ fn draw_page(
             url,
             closed: true,
             browser,
+            environment_app,
             ..
-        } => draw_closed_page(ui, rect, title, url, tab_id, *browser, pending),
+        } => draw_closed_page(
+            ui,
+            rect,
+            title,
+            url,
+            tab_id,
+            *browser,
+            *environment_app,
+            pending,
+        ),
         PaneContent::Terminal { .. } => {
             // Terminals are drawn by `draw_terminal_pane`, which needs the
             // shell for PTY pumping and resizing.
@@ -3455,6 +3597,8 @@ fn draw_starting_page(
         ui.label(
             RichText::new(if url.starts_with("velink://app/") {
                 "Host application"
+            } else if url.starts_with("velink://env/") {
+                "Environment application"
             } else {
                 url
             })
@@ -3468,7 +3612,9 @@ fn draw_starting_page(
             .inner_margin(Margin::symmetric(10, 5))
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new(if url.starts_with("velink://app/") {
+                    RichText::new(if url.starts_with("velink://env/") {
+                        "STARTING ENVIRONMENT APPLICATION"
+                    } else if url.starts_with("velink://app/") {
                         "STARTING HOST APPLICATION"
                     } else {
                         "STARTING VIRTUAL BROWSER"
@@ -3479,7 +3625,10 @@ fn draw_starting_page(
             });
         ui.add_space(14.0);
         ui.label(
-            RichText::new(if url.starts_with("velink://app/") {
+            RichText::new(if url.starts_with("velink://env/") {
+                "The application is being built from the workspace definition and \
+                 will appear in this pane."
+            } else if url.starts_with("velink://app/") {
                 "The application is running on Velink's virtual Wayland display. \
                  Its first committed frame will appear in this pane."
             } else {
@@ -3496,6 +3645,7 @@ fn draw_starting_page(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_closed_page(
     ui: &mut Ui,
     rect: Rect,
@@ -3503,6 +3653,7 @@ fn draw_closed_page(
     url: &str,
     tab_id: TabId,
     browser: Option<BrowserKind>,
+    environment_app: bool,
     pending: &mut Option<Action>,
 ) {
     ui.add_space(48.0);
@@ -3518,6 +3669,8 @@ fn draw_closed_page(
         ui.label(
             RichText::new(if url.starts_with("velink://app/") {
                 "Host application"
+            } else if url.starts_with("velink://env/") {
+                "Environment application"
             } else {
                 url
             })
@@ -3526,7 +3679,9 @@ fn draw_closed_page(
         );
         ui.add_space(18.0);
         ui.label(
-            RichText::new(if browser.is_some() {
+            RichText::new(if environment_app {
+                "The environment application window was closed. Relaunch it below."
+            } else if browser.is_some() {
                 "The browser window was closed. This tab keeps the last known URL."
             } else {
                 "The application window was closed. Relaunch it below."
@@ -3544,7 +3699,11 @@ fn draw_closed_page(
         }
         ui.add_space(18.0);
         ui.horizontal(|ui| {
+            if environment_app && ui.button("Relaunch").clicked() {
+                *pending = Some(Action::RelaunchEnvironmentApp(tab_id));
+            }
             if browser.is_none()
+                && !environment_app
                 && url.starts_with("velink://app/")
                 && ui.button("Relaunch").clicked()
             {

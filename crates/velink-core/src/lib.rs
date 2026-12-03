@@ -65,6 +65,9 @@ pub enum ContentTarget {
         /// Trusted host GUI command when this tab runs a native app.
         /// `None` for browser tabs.
         host_command: Option<Vec<String>>,
+        /// Associated environment and application when launched from a
+        /// `workspace.yaml` definition (WS-07), used for relaunch.
+        environment_app: Option<(String, String)>,
     },
     /// A page rendered by the shell itself. The Velink web engine is not wired
     /// up yet, so these tabs currently show the internal start page or a
@@ -817,6 +820,7 @@ mod tests {
                     url: "https://example.com/".into(),
                     browser: Some(BrowserKind::Firefox),
                     host_command: None,
+                    environment_app: None,
                 },
             })
             .unwrap();

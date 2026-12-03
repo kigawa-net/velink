@@ -79,6 +79,9 @@ pub struct TabSnapshot {
     /// Terminal command line. Only meaningful for `TabKind::Terminal`.
     #[serde(default)]
     pub command: Vec<String>,
+    /// Associated environment root and application name for environment apps.
+    #[serde(default)]
+    pub environment_app: Option<(String, String)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,15 +176,16 @@ pub fn snapshot(
                 .tabs_in_order()
                 .into_iter()
                 .map(|tab| {
-                    let (kind, url, launch, browser, command) = match &tab.target {
+                    let (kind, url, launch, browser, command, environment_app) = match &tab.target {
                         ContentTarget::InternalPage { url } => {
-                            (TabKind::Internal, url.clone(), None, None, Vec::new())
+                            (TabKind::Internal, url.clone(), None, None, Vec::new(), None)
                         }
                         ContentTarget::ExternalBrowser {
                             launch_request_id,
                             url,
                             browser,
                             host_command,
+                            environment_app,
                             ..
                         } => (
                             TabKind::Browser,
@@ -192,6 +196,7 @@ pub fn snapshot(
                                 BrowserKind::Chromium => BrowserSnapshot::Chromium,
                             }),
                             host_command.clone().unwrap_or_default(),
+                            environment_app.clone(),
                         ),
                         ContentTarget::Terminal { command } => (
                             TabKind::Terminal,
@@ -199,6 +204,7 @@ pub fn snapshot(
                             None,
                             None,
                             command.clone(),
+                            None,
                         ),
                     };
                     TabSnapshot {
@@ -209,6 +215,7 @@ pub fn snapshot(
                         launch,
                         browser,
                         command,
+                        environment_app,
                     }
                 })
                 .collect();
@@ -302,6 +309,7 @@ pub fn restore(snapshot: &SessionSnapshot) -> Option<Restored> {
                         } else {
                             Some(tab.command.clone())
                         },
+                        environment_app: tab.environment_app.clone(),
                     }
                 }
                 TabKind::Terminal => {
@@ -425,6 +433,7 @@ mod tests {
                         url: "https://example.com/".into(),
                         browser: Some(BrowserKind::Firefox),
                         host_command: None,
+                        environment_app: None,
                     },
                 })
                 .unwrap();
@@ -472,6 +481,48 @@ mod tests {
     }
 
     #[test]
+    fn environment_app_tabs_round_trip() {
+        let mut set = sample();
+        let workspace = set.active_mut().unwrap();
+        workspace
+            .browser
+            .add_tab(Tab {
+                id: TabId(10),
+                content_id: ContentId(10),
+                title: "editor: starting".into(),
+                target: ContentTarget::ExternalBrowser {
+                    launch_request_id: LaunchRequestId(4),
+                    runtime_instance_id: RuntimeInstanceId(1),
+                    session_id: None,
+                    window_id: None,
+                    surface_id: None,
+                    url: "velink://env/editor".into(),
+                    browser: None,
+                    host_command: None,
+                    environment_app: Some(("/tmp/env".into(), "editor".into())),
+                },
+            })
+            .unwrap();
+        let snapshot = snapshot(&set, None, 11, 11);
+        let restored = restore(&snapshot).unwrap();
+        assert!(restored.closed.contains(&TabId(10)));
+        let tab = restored
+            .workspaces
+            .active()
+            .unwrap()
+            .browser
+            .tab(TabId(10))
+            .unwrap();
+        assert!(matches!(
+            &tab.target,
+            ContentTarget::ExternalBrowser {
+                environment_app: Some((environment, application)),
+                ..
+            } if environment == "/tmp/env" && application == "editor"
+        ));
+    }
+
+    #[test]
     fn workspace_environment_round_trips() {
         let mut set = sample();
         set.active_mut().unwrap().environment = Some(EnvironmentRef {
@@ -510,6 +561,7 @@ mod tests {
                     url: "velink://app/gtk4-demo".into(),
                     browser: None,
                     host_command: Some(vec!["gtk4-demo".to_owned(), "--title=Demo".to_owned()]),
+                    environment_app: None,
                 },
             })
             .unwrap();

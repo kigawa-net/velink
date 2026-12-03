@@ -130,6 +130,13 @@ pub enum Request {
         args: Vec<String>,
         env: Vec<(String, String)>,
     },
+    /// Launch an application declared by a workspace definition. The
+    /// compositor loads the manifest, resolves env/mounts, and starts the
+    /// right runtime (host GUI, browser, or container) on the virtual display.
+    LaunchEnvironment {
+        environment: String,
+        application: String,
+    },
     /// IME composition result for a window. The compositor forwards it
     /// through the text-input protocol; windows without a text input
     /// ignore it.
@@ -358,6 +365,18 @@ impl Client {
         }
     }
 
+    /// Launch an application declared by an environment definition.
+    pub fn launch_environment(&mut self, environment: &str, application: &str) -> io::Result<u64> {
+        match self.request(&Request::LaunchEnvironment {
+            environment: environment.to_owned(),
+            application: application.to_owned(),
+        })? {
+            Response::Launched { launch } => Ok(launch),
+            Response::Error { message } => Err(io::Error::other(message)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     /// Fetch the latest committed frame, or `None` if the window is gone.
     pub fn frame(&mut self, window: u64) -> io::Result<Option<Frame>> {
         let (response, payload) = self.request_with_payload(&Request::GetFrame { window })?;
@@ -489,6 +508,19 @@ mod tests {
             application: "editor".into(),
             image: "example.com/editor@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
             command: vec!["/bin/editor".into()],
+        };
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, &request, &[]).unwrap();
+        let (decoded, payload): (Request, Vec<u8>) = read_message(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(decoded, request);
+        assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn environment_launches_round_trip() {
+        let request = Request::LaunchEnvironment {
+            environment: "/tmp/env".into(),
+            application: "editor".into(),
         };
         let mut bytes = Vec::new();
         write_message(&mut bytes, &request, &[]).unwrap();

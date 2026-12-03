@@ -12,10 +12,16 @@ pub enum Action {
     CloseFocusedTab,
     CloseTab(TabId),
     ActivateTab(TabId),
-    ReopenTab { tab: TabId, browser: BrowserKind },
+    ReopenTab {
+        tab: TabId,
+        browser: BrowserKind,
+    },
     OpenBrowser(BrowserKind),
     PromptHostApp,
-    OpenHostApp { program: String, args: Vec<String> },
+    OpenHostApp {
+        program: String,
+        args: Vec<String>,
+    },
     RelaunchHostApp(TabId),
     OpenWorkspaceBrowser,
     SetWorkspaceBrowser(Option<BrowserKind>),
@@ -23,7 +29,10 @@ pub enum Action {
     PreviousTab,
     MoveTabLeft,
     MoveTabRight,
-    ReorderTab { tab: TabId, index: usize },
+    ReorderTab {
+        tab: TabId,
+        index: usize,
+    },
     RestoreClosedTab,
     FocusUrl,
     Navigate(String),
@@ -41,6 +50,11 @@ pub enum Action {
     AssociateEnvironmentPrompt,
     AssociateEnvironment(String),
     ClearEnvironment,
+    LaunchEnvironmentApp {
+        environment: String,
+        application: String,
+    },
+    RelaunchEnvironmentApp(TabId),
     ToggleFullscreen,
     ClearHistory,
     ClearBookmarks,
@@ -224,6 +238,26 @@ pub fn environment_items(current: Option<(&str, &str)>) -> Vec<PaletteItem> {
             Action::ClearEnvironment,
         ),
     ]
+}
+
+/// Applications declared by the workspace's associated environment.
+pub fn environment_app_items<'a>(
+    environment: &str,
+    name: &str,
+    applications: impl Iterator<Item = &'a str>,
+) -> Vec<PaletteItem> {
+    applications
+        .map(|application| {
+            PaletteItem::new(
+                format!("Environment App: {application}"),
+                name.to_owned(),
+                Action::LaunchEnvironmentApp {
+                    environment: environment.to_owned(),
+                    application: application.to_owned(),
+                },
+            )
+        })
+        .collect()
 }
 
 /// Case-insensitive subsequence/word-aware filtering, best matches first.
@@ -414,6 +448,21 @@ mod tests {
     fn unmatched_queries_return_nothing() {
         let items = items();
         assert!(filter_items(&items, "zzz").is_empty());
+    }
+
+    #[test]
+    fn environment_app_items_carry_the_environment_path() {
+        let items = environment_app_items("/tmp/env", "dev", ["editor", "browser"].into_iter());
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].label, "Environment App: editor");
+        assert_eq!(items[0].detail, "dev");
+        assert_eq!(
+            items[0].action,
+            Action::LaunchEnvironmentApp {
+                environment: "/tmp/env".into(),
+                application: "editor".into(),
+            }
+        );
     }
 
     #[test]

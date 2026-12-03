@@ -3486,6 +3486,7 @@ dependencies = [
  "smithay",
  "tempfile",
  "velink-core",
+ "velink-env",
  "velink-ipc",
  "velink-runtime",
  "wayland-client",

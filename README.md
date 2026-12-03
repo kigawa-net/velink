@@ -59,6 +59,10 @@ Workspace は環境定義（`workspace.yaml` を含むディレクトリ）と�
 Command Palette の **Associate Environment** でパスを指定すると検証して保存し、
 **Clear Environment Association** で解除します。関連付けは Workspace ごとに
 セッションへ保存され、セキュリティ情報にも表示されます。
+関連付けた環境のアプリは **Environment App: 名前** から起動できます。host GUI /
+ブラウザ / コンテナの違いは compositor が Manifest を解決して振り分けます。
+起動したタブは環境とアプリ名を保持し、ウィンドウが閉じた後も **Relaunch** で
+同じ定義から再起動できます。
 
 開いた URL は `~/.config/velink/history.json` に記録され、Command Palette の
 **History: …** から再利用できます（外部ブラウザ内部の履歴は取得しません）。

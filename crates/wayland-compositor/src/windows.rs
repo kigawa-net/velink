@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use velink_core::BrowserKind;
 use velink_ipc::{Browser, Frame, FrameHeader, PixelFormat, WindowInfo};
 use velink_runtime::{
-    ContainerRuntime, LaunchSpec, LocalNativeRuntime, MountSpec, RuntimeProvider,
+    ContainerRuntime, LaunchSpec, LocalNativeRuntime, MountSpec, NetworkPolicy, RuntimeProvider,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -352,8 +352,30 @@ impl Shared {
 
     /// Start a browser on the virtual display. Returns the launch request ID.
     pub fn launch(&self, browser: Browser, url: &str) -> io::Result<u64> {
+        let launch = {
+            let mut table = self.table.lock().expect("window table");
+            table.request_launch()
+        };
+        self.spawn_browser(launch, browser, url, &[])?;
+        Ok(launch)
+    }
+
+    /// Spawn a browser for an already reserved launch ID. Extra environment
+    /// entries come from a manifest; `WAYLAND_DISPLAY` always wins so a
+    /// manifest cannot redirect the browser to the host session.
+    fn spawn_browser(
+        &self,
+        launch: u64,
+        browser: Browser,
+        url: &str,
+        extra_env: &[(String, String)],
+    ) -> io::Result<()> {
         let url = url.trim();
         if !(url.starts_with("http://") || url.starts_with("https://") || url == "about:blank") {
+            self.table
+                .lock()
+                .expect("window table")
+                .cancel_launch(launch);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "only http, https and about:blank can be launched",
@@ -361,12 +383,12 @@ impl Shared {
         }
         let display = self.wayland_display();
         if display.is_empty() {
+            self.table
+                .lock()
+                .expect("window table")
+                .cancel_launch(launch);
             return Err(io::Error::other("Wayland display is not ready"));
         }
-        let launch = {
-            let mut table = self.table.lock().expect("window table");
-            table.request_launch()
-        };
         let kind = match browser {
             Browser::Firefox => BrowserKind::Firefox,
             Browser::Chromium => BrowserKind::Chromium,
@@ -401,6 +423,12 @@ impl Shared {
         for (key, value) in envs {
             spec = spec.with_env(key, value);
         }
+        for (key, value) in extra_env {
+            if key == "WAYLAND_DISPLAY" {
+                continue;
+            }
+            spec = spec.with_env(key, value);
+        }
         for arg in args {
             spec = spec.with_arg(*arg);
         }
@@ -408,7 +436,7 @@ impl Shared {
         match created {
             Ok(_) => {
                 self.reap();
-                Ok(launch)
+                Ok(())
             }
             Err(error) => {
                 self.table
@@ -536,6 +564,135 @@ impl Shared {
                     .expect("window table")
                     .cancel_launch(launch);
                 Err(io::Error::other(error.to_string()))
+            }
+        }
+    }
+
+    /// Start an application declared by a workspace definition. The
+    /// compositor resolves manifests, env references and mounts, then routes
+    /// to the same runtime used by `velink run`.
+    pub fn launch_environment(&self, root: &str, application: &str) -> io::Result<u64> {
+        use velink_env::RuntimePlacement;
+
+        let environment =
+            velink_env::Environment::load(std::path::Path::new(root)).map_err(io::Error::other)?;
+        environment.apply().map_err(io::Error::other)?;
+        let resolved = environment.resolve(application).map_err(io::Error::other)?;
+        let env = environment
+            .resolve_env(application)
+            .map_err(io::Error::other)?;
+        let display = self.wayland_display();
+        if display.is_empty() {
+            return Err(io::Error::other("Wayland display is not ready"));
+        }
+
+        let launch = {
+            let mut table = self.table.lock().expect("window table");
+            table.request_launch()
+        };
+        let cancel = || {
+            self.table
+                .lock()
+                .expect("window table")
+                .cancel_launch(launch);
+        };
+
+        match resolved.runtime {
+            RuntimePlacement::LocalNative => {
+                if let Some(gui) = resolved.gui {
+                    let mut spec = LaunchSpec::command(application, &gui.program, gui.args);
+                    for (key, value) in &env {
+                        if key != "WAYLAND_DISPLAY" {
+                            spec = spec.with_env(key, value);
+                        }
+                    }
+                    spec = spec
+                        .with_env("WAYLAND_DISPLAY", display)
+                        .with_env("GDK_BACKEND", "wayland")
+                        .with_env("QT_QPA_PLATFORM", "wayland");
+                    let created = self.runtime.lock().expect("runtime provider").create(&spec);
+                    match created {
+                        Ok(_) => {
+                            self.reap();
+                            Ok(launch)
+                        }
+                        Err(error) => {
+                            cancel();
+                            Err(io::Error::other(error.to_string()))
+                        }
+                    }
+                } else if let Some(browser) = resolved.browser.as_deref() {
+                    let browser = match browser {
+                        "firefox" => Browser::Firefox,
+                        "chromium" | "chrome" => Browser::Chromium,
+                        other => {
+                            cancel();
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("unknown browser {other}"),
+                            ));
+                        }
+                    };
+                    self.spawn_browser(launch, browser, &resolved.url, &env)?;
+                    Ok(launch)
+                } else {
+                    cancel();
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{application}: set spec.browser or spec.gui"),
+                    ))
+                }
+            }
+            RuntimePlacement::LocalContainer => {
+                let Some(image) = resolved.image.clone() else {
+                    cancel();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{application}: image is not pinned"),
+                    ));
+                };
+                let mut spec = LaunchSpec::oci(application, image, resolved.command.clone())
+                    .with_read_only_root(resolved.read_only_root)
+                    .with_network(if resolved.network == "restricted" {
+                        NetworkPolicy::None
+                    } else {
+                        NetworkPolicy::Host
+                    });
+                for mount in &resolved.mounts {
+                    spec = spec.with_mount(MountSpec::new(&mount.host, &mount.container));
+                }
+                for (key, value) in &env {
+                    spec = spec.with_env(key, value);
+                }
+                spec = spec
+                    .with_env("WAYLAND_DISPLAY", display.clone())
+                    .with_env("XDG_RUNTIME_DIR", "/run/velink");
+                if let Some(socket) = wayland_socket(&display) {
+                    let target = std::path::PathBuf::from(format!("/run/velink/{display}"));
+                    spec = spec.with_mount(MountSpec::new(socket, target));
+                }
+                let created = self
+                    .containers
+                    .lock()
+                    .expect("container runtime")
+                    .create(&spec);
+                match created {
+                    Ok(_) => {
+                        self.reap();
+                        Ok(launch)
+                    }
+                    Err(error) => {
+                        cancel();
+                        Err(io::Error::other(error.to_string()))
+                    }
+                }
+            }
+            RuntimePlacement::Remote => {
+                cancel();
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("{application}: remote placement requires exkes"),
+                ))
             }
         }
     }
@@ -781,6 +938,63 @@ mod tests {
             std::fs::File::open(&stub).unwrap().sync_all().unwrap()
         }
         stub
+    }
+
+    #[test]
+    fn environment_launches_resolve_manifest_and_env() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("env.txt");
+        let stub = directory.path().join("app-stub");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nprintf '%s:%s' \"$WAYLAND_DISPLAY\" \"$LOG_LEVEL\" > {}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::File::open(&stub).unwrap().sync_all().unwrap()
+        }
+        std::fs::create_dir_all(directory.path().join("applications")).unwrap();
+        std::fs::write(
+            directory.path().join("workspace.yaml"),
+            "apiVersion: velink.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: env\nspec:\n  applications:\n    - ref: applications/term.yaml\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("applications/term.yaml"),
+            format!(
+                "apiVersion: velink.io/v1alpha1\nkind: Application\nmetadata:\n  name: term\nspec:\n  runtime:\n    placement: local-native\n  gui:\n    program: {}\n  env:\n    - name: LOG_LEVEL\n      value: debug\n",
+                stub.display()
+            ),
+        )
+        .unwrap();
+
+        let shared = Shared::new();
+        shared.set_wayland_display("wayland-99");
+        let root = directory.path().to_string_lossy().into_owned();
+        let launch = shared.launch_environment(&root, "term").unwrap();
+        assert!(launch > 0);
+
+        let mut reaped = 0;
+        for _ in 0..100 {
+            reaped += shared
+                .runtime
+                .lock()
+                .expect("runtime provider")
+                .reap()
+                .len();
+            if reaped > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(reaped, 1);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "wayland-99:debug");
     }
 
     #[test]
