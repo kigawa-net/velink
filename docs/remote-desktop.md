@@ -153,3 +153,50 @@ cargo packager -p velink-desktop --release --formats nsis
 ```
 
 インストーラーには `velink-desktop.exe` と `velink-settings.exe` が含まれる。
+
+## macOS クライアント
+
+Apple Silicon (ARM64) の Mac 専用。Intel Mac には対応していない。
+
+### インストール
+
+GitHub Release の最新版から `velink_*.dmg` をダウンロードして開き、
+`velink.app` を Applications フォルダにドラッグする。
+`v*` タグの push 時に Release へ自動添付される。タグ前でも Actions の `Release` ワークフローの
+成果物 `velink-macos-dmg` から取得できる。
+
+インストーラーは署名されていないため、初回起動時は Gatekeeper にブロックされる。
+`velink.app` を右クリック（または Control キーを押しながらクリック）→「開く」で起動する。
+またはターミナルで検疫属性を外す:
+
+```sh
+xattr -d com.apple.quarantine /Applications/velink.app
+```
+
+### 接続先の設定
+
+接続先の指定と設定画面の使い方は Windows クライアントと同じ。
+設定ウィンドウはターミナルから開ける:
+
+```sh
+/Applications/velink.app/Contents/MacOS/velink-desktop settings
+```
+
+設定ファイルは `~/.config/velink/config.toml`（`XDG_CONFIG_HOME` を尊重、権限 0600）。
+トークンは同じディレクトリの `token.json`。`wss://` の Keycloak ログイン手順も同じ。
+
+### 注意
+
+- キーボードは US 配列を前提とする。
+- `velink-shell`（統合ブラウザシェル）は macOS に対応していない。
+  macOS ではリモートデスクトップクライアント（`velink-desktop`）のみ提供する。
+
+### DMG のビルド（開発者向け）
+
+Apple Silicon の Mac 上で実行する:
+
+```sh
+cargo install cargo-packager --locked
+cargo build -p velink-desktop --release --locked
+cargo packager -p velink-desktop --release --formats dmg
+```

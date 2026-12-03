@@ -108,3 +108,45 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ steps.installer.outputs.path }}
+
+  macos-dmg:
+    name: macOS dmg
+    runs-on: macos-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build desktop
+        run: cargo build -p velink-desktop --release --locked
+
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked
+
+      - name: Build DMG
+        run: cargo packager -p velink-desktop --release --formats dmg
+
+      - name: Locate DMG
+        id: dmg
+        shell: bash
+        run: |
+          find . -name '*.dmg' -not -path './target/release/build/*'
+          echo "path=$(find . -name '*.dmg' -not -path './target/release/build/*' | head -n1)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: velink-macos-dmg
+          path: ${{ steps.dmg.outputs.path }}
+          if-no-files-found: error
+
+      - name: Attach DMG to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.dmg.outputs.path }}
