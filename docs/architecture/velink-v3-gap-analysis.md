@@ -81,6 +81,11 @@
 >   合計 32M ピクセル（RGBA で約 128 MiB）を超えたら、非表示ウィンドウの
 >   テクスチャを最終使用時刻の古い順に解放する。可視ウィンドウは解放せず、
 >   再表示時は全画面フレームを取得し直す。
+> - 追記（2026-12-03）: GUI を持たない `local-container` アプリを Terminal タブで
+>   起動できるようにした。Manifest の `command` と `image`（固定 Digest）、storage
+>   マウント、`spec.env`、network 制限を GUI コンテナと同じ規則で `run -it` に渡す。
+>   Wayland Socket は渡さない。Terminal タブのコマンドはセッションに保存されるため、
+>   再起動時は同じ定義から再実行される。
 > - 未着色のまま残る本文の表（§1 の Runtime・CLI 行、§2.4、§2.5、§2.12、
 >   §2.16 の P0 行など）は、スナップショット時点の記述として読むこと。
 
@@ -133,7 +138,7 @@ v3 の「各プロジェクトは独立、Velink で統合」という方針自�
 | --- | --- | --- |
 | Web アプリ | Browser Runtime | ✅ 外部ブラウザをタブ表示 |
 | Linux GUI アプリ | OCI コンテナ | 🟡 ホスト直接起動（Wayland / XWayland）とコンテナ起動の配線・実機確認済み。隔離はコンテナ側 |
-| Linux CLI アプリ | OCI コンテナ | ⬜ Terminal タブ自体が無い |
+| Linux CLI アプリ | OCI コンテナ | ✅ CLI のみの `local-container` アプリは、GUI と同じマウント・env・ネットワーク制限で `run -it` の Terminal タブになる（実機は Docker で確認） |
 | GPU アプリ | GPU 対応コンテナ | ⬜ |
 | Windows アプリ | Wine / VM | ⬜ |
 | バックグラウンドサービス | OCI コンテナ | ⬜ |

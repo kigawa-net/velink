@@ -165,6 +165,27 @@ impl ContainerRuntime {
 
     /// Container CLI arguments for a spec. Exposed for tests and diagnostics.
     pub fn arguments(&self, spec: &LaunchSpec, name: &str) -> Result<Vec<String>, RuntimeError> {
+        self.arguments_inner(spec, Some(name))
+    }
+
+    /// Arguments for an interactive run attached to a terminal.
+    ///
+    /// Stdin stays open and a TTY is allocated. No `--name` is used so a
+    /// restored terminal tab never collides with a previous container; the
+    /// application label still lets `velink stop --all` find it.
+    pub fn interactive_arguments(&self, spec: &LaunchSpec) -> Result<Vec<String>, RuntimeError> {
+        let mut args = self.arguments_inner(spec, None)?;
+        // Flags must come before the image.
+        args.insert(1, "-i".to_owned());
+        args.insert(2, "-t".to_owned());
+        Ok(args)
+    }
+
+    fn arguments_inner(
+        &self,
+        spec: &LaunchSpec,
+        name: Option<&str>,
+    ) -> Result<Vec<String>, RuntimeError> {
         let LaunchTarget::Oci { image, command } = &spec.target else {
             return Err(RuntimeError::Unsupported("host browser launches"));
         };
@@ -176,13 +197,15 @@ impl ContainerRuntime {
         let mut args = vec![
             "run".to_owned(),
             "--rm".to_owned(),
-            "--name".to_owned(),
-            name.to_owned(),
             "--label".to_owned(),
             format!("velink.application={}", spec.application),
             "--security-opt=no-new-privileges".to_owned(),
             "--cap-drop=ALL".to_owned(),
         ];
+        if let Some(name) = name {
+            args.push("--name".to_owned());
+            args.push(name.to_owned());
+        }
         match self.config.flavor {
             ContainerFlavor::Podman => args.push("--userns=keep-id".to_owned()),
             ContainerFlavor::Docker | ContainerFlavor::Other => {
@@ -579,6 +602,27 @@ mod tests {
         assert!(capabilities.persistent_storage);
         assert!(!capabilities.snapshot);
         assert!(!capabilities.detach);
+    }
+
+    #[test]
+    fn interactive_arguments_attach_a_tty_and_skip_the_name() {
+        let image = format!("docker.io/library/alpine@{DIGEST}");
+        let spec = LaunchSpec::oci("shell", &image, vec!["sh".to_owned()])
+            .with_read_only_root(true)
+            .with_network(NetworkPolicy::None);
+        let args = runtime()
+            .interactive_arguments(&spec)
+            .expect("interactive args");
+        assert_eq!(args.first().map(String::as_str), Some("run"));
+        assert_eq!(args.get(1).map(String::as_str), Some("-i"));
+        assert_eq!(args.get(2).map(String::as_str), Some("-t"));
+        assert!(!args.iter().any(|arg| arg == "--name"));
+        assert!(args.contains(&"--read-only".to_owned()));
+        let position = args
+            .iter()
+            .position(|arg| arg == &image)
+            .expect("image is present");
+        assert_eq!(args.get(position + 1).map(String::as_str), Some("sh"));
     }
 
     #[test]

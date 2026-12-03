@@ -33,6 +33,7 @@ use crate::session;
 use crate::settings::{self, Settings, Theme};
 use crate::theme;
 use crate::typing;
+use velink_runtime::{ContainerRuntime, LaunchSpec, MountSpec, NetworkPolicy};
 
 struct Toast {
     text: String,
@@ -1067,6 +1068,32 @@ impl Shell {
     }
 
     fn launch_environment_app(&mut self, environment: &str, application: &str) {
+        // CLI-only container apps run in a terminal tab instead of waiting
+        // for a Wayland window that will never appear.
+        match self.environment_terminal_command(environment, application) {
+            Ok(Some(command)) => {
+                let tab = self.open_terminal(Some(command));
+                if let Some(tab) = self
+                    .workspaces
+                    .active_mut()
+                    .and_then(|workspace| workspace.browser.tab_mut(tab))
+                {
+                    tab.title = application.to_owned();
+                }
+                self.audit.log(
+                    "environment_terminal",
+                    &format!("{application} ({environment})"),
+                );
+                self.toast(format!("{application}: terminal"));
+                self.chrome_hold_until = self.now + 1.5;
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.toast(error);
+                return;
+            }
+        }
         let Some(launch) = self.request_environment_launch(environment, application) else {
             return;
         };
@@ -1087,6 +1114,20 @@ impl Shell {
         self.activate_tab(tab);
         self.toast(format!("Starting {application}..."));
         self.chrome_hold_until = self.now + 1.5;
+    }
+
+    /// A terminal command for a CLI-only container application.
+    ///
+    /// `Ok(None)` means the app needs the GUI path (browser or Wayland
+    /// window). Errors are shown to the user instead of falling through,
+    /// because the compositor would wait forever for a window.
+    fn environment_terminal_command(
+        &self,
+        root: &str,
+        application: &str,
+    ) -> Result<Option<Vec<String>>, String> {
+        let runtime = ContainerRuntime::from_env();
+        environment_terminal_command(Path::new(root), application, &runtime)
     }
 
     fn relaunch_environment_app(&mut self, tab_id: TabId) {
@@ -4091,6 +4132,74 @@ fn texture_evictions(
     evicted
 }
 
+/// A terminal command for a CLI-only container application, if the manifest
+/// describes one. `Ok(None)` leaves the app to the GUI launch path.
+fn environment_terminal_command(
+    root: &Path,
+    application: &str,
+    runtime: &ContainerRuntime,
+) -> Result<Option<Vec<String>>, String> {
+    let environment =
+        velink_env::Environment::load(root).map_err(|error| format!("{application}: {error}"))?;
+    let resolved = environment
+        .resolve(application)
+        .map_err(|error| format!("{application}: {error}"))?;
+    if resolved.runtime != velink_env::RuntimePlacement::LocalContainer
+        || resolved.gui.is_some()
+        || resolved.browser.is_some()
+    {
+        return Ok(None);
+    }
+    let env = environment
+        .resolve_env(application)
+        .map_err(|error| format!("{application}: {error}"))?;
+    environment
+        .apply()
+        .map_err(|error| format!("{application}: {error}"))?;
+    if !runtime.cli_available() {
+        return Err(format!(
+            "{} is not installed: cannot start {application}",
+            runtime.binary_name()
+        ));
+    }
+    terminal_argv(runtime, application, &resolved, &env).map(Some)
+}
+
+/// `docker/podman run -it` command for a CLI application, sharing the same
+/// mounts, env, network policy and root filesystem rules as GUI containers.
+fn terminal_argv(
+    runtime: &ContainerRuntime,
+    application: &str,
+    resolved: &velink_env::ResolvedApp,
+    env: &[(String, String)],
+) -> Result<Vec<String>, String> {
+    let image = resolved
+        .image
+        .clone()
+        .ok_or_else(|| format!("{application}: image is not pinned"))?;
+    let mut spec = LaunchSpec::oci(application, image, resolved.command.clone())
+        .with_read_only_root(resolved.read_only_root)
+        .with_network(if resolved.network == "restricted" {
+            NetworkPolicy::None
+        } else {
+            NetworkPolicy::Host
+        })
+        .with_env("TERM", "xterm-256color");
+    for mount in &resolved.mounts {
+        spec = spec.with_mount(MountSpec::new(mount.host.clone(), mount.container.clone()));
+    }
+    for (key, value) in env {
+        spec = spec.with_env(key, value);
+    }
+    let mut argv = vec![runtime.binary_name().to_owned()];
+    argv.extend(
+        runtime
+            .interactive_arguments(&spec)
+            .map_err(|error| error.to_string())?,
+    );
+    Ok(argv)
+}
+
 fn drop_zone(rect: Rect, position: egui::Pos2) -> (SplitAxis, bool) {
     let left = position.x - rect.left();
     let right = rect.right() - position.x;
@@ -4708,6 +4817,96 @@ mod tests {
             dialog: false,
             modal: false,
         }
+    }
+
+    #[test]
+    #[ignore = "requires a container daemon and VELINK_TEST_GUI_IMAGE"]
+    fn container_terminal_runs_a_command_through_a_pty() {
+        let Ok(image) = std::env::var("VELINK_TEST_GUI_IMAGE") else {
+            return;
+        };
+        let Some((repository, digest)) = image.rsplit_once('@') else {
+            panic!("VELINK_TEST_GUI_IMAGE must be repository@sha256:...");
+        };
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(directory.path().join("applications")).unwrap();
+        std::fs::write(
+            directory.path().join("workspace.yaml"),
+            "apiVersion: velink.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: term-test\nspec:\n  applications:\n    - ref: applications/term.yaml\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("applications/term.yaml"),
+            format!(
+                "apiVersion: velink.io/v1alpha1\nkind: Application\nmetadata:\n  name: term\nspec:\n  runtime:\n    placement: local-container\n  image:\n    repository: {repository}\n    digest: {digest}\n  command: [\"/bin/sh\", \"-c\", \"echo velink-terminal-ok\"]\n"
+            ),
+        )
+        .unwrap();
+
+        let runtime = ContainerRuntime::from_env();
+        let argv = environment_terminal_command(directory.path(), "term", &runtime)
+            .expect("terminal command")
+            .expect("a CLI container app");
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let mut pty = PtySession::spawn(&argv, PtySize::new(80, 24)).expect("pty starts");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut output = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(bytes) = pty.read() {
+                output.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            if output.contains("velink-terminal-ok") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            output.contains("velink-terminal-ok"),
+            "container terminal output: {output:?}"
+        );
+    }
+
+    #[test]
+    fn terminal_argv_reuses_the_container_policy_without_a_display() {
+        const DIGEST: &str =
+            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let resolved = velink_env::ResolvedApp {
+            name: "shell".to_owned(),
+            runtime: velink_env::RuntimePlacement::LocalContainer,
+            image: Some(format!("docker.io/library/alpine@{DIGEST}")),
+            command: vec!["/bin/sh".to_owned()],
+            browser: None,
+            url: String::new(),
+            gui: None,
+            mounts: vec![velink_env::MountPlan {
+                host: PathBuf::from("/tmp/work"),
+                container: "/workspace".to_owned(),
+            }],
+            read_only_root: true,
+            network: "restricted".to_owned(),
+        };
+        let runtime = ContainerRuntime::new(velink_runtime::ContainerConfig::new("podman"));
+        let argv = terminal_argv(
+            &runtime,
+            "shell",
+            &resolved,
+            &[("LANG".to_owned(), "C.UTF-8".to_owned())],
+        )
+        .unwrap();
+        assert_eq!(argv.first().map(String::as_str), Some("podman"));
+        assert!(argv.contains(&"-i".to_owned()));
+        assert!(argv.contains(&"-t".to_owned()));
+        assert!(argv.contains(&"--read-only".to_owned()));
+        assert!(argv.contains(&"--network=none".to_owned()));
+        assert!(argv.contains(&"/tmp/work:/workspace".to_owned()));
+        assert!(argv.contains(&"LANG=C.UTF-8".to_owned()));
+        assert!(argv.contains(&"/bin/sh".to_owned()));
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg.contains("WAYLAND_DISPLAY") || arg.contains("/run/velink")),
+            "CLI terminals do not get the compositor socket"
+        );
     }
 
     #[test]
