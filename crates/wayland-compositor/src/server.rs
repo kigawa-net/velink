@@ -44,7 +44,7 @@ use smithay::{
     reexports::wayland_server::{
         Client, Display, DisplayHandle, ListeningSocket,
         backend::{ClientData, ClientId, DisconnectReason},
-        protocol::{wl_buffer, wl_surface::WlSurface},
+        protocol::{wl_buffer, wl_callback::WlCallback, wl_surface::WlSurface},
     },
     wayland::{
         buffer::BufferHandler,
@@ -120,6 +120,8 @@ struct State {
         HashMap<WlSurface, smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer>,
     /// Last host clipboard generation announced to XWayland.
     x11_clipboard_generation: u64,
+    /// Frame callbacks waiting for the next display tick.
+    pending_frame_callbacks: Vec<(Instant, WlCallback)>,
 }
 
 impl State {
@@ -392,6 +394,22 @@ impl State {
                     captured.format,
                     captured.pixels,
                 );
+            }
+        }
+    }
+
+    fn fire_frame_callbacks(&mut self) {
+        let now = Instant::now();
+        let time = self.time();
+        let mut index = 0;
+        while index < self.pending_frame_callbacks.len() {
+            if self.pending_frame_callbacks[index].0 <= now {
+                let (_, callback) = self.pending_frame_callbacks.swap_remove(index);
+                if callback.is_alive() {
+                    callback.done(time);
+                }
+            } else {
+                index += 1;
             }
         }
     }
@@ -866,7 +884,9 @@ impl CompositorHandler for State {
             }
         }
 
-        // The shell consumed this commit; let the client render the next one.
+        // Do not let clients spin: deliver frame callbacks on the next
+        // display tick instead of immediately after every commit.
+        let due = Instant::now() + FRAME_INTERVAL;
         with_states(surface, |states| {
             for callback in states
                 .cached_state
@@ -875,7 +895,7 @@ impl CompositorHandler for State {
                 .frame_callbacks
                 .drain(..)
             {
-                callback.done(0);
+                self.pending_frame_callbacks.push((due, callback));
             }
         });
 
@@ -914,6 +934,9 @@ enum BufferState {
     Removed,
     Unchanged,
 }
+
+/// Display tick used to pace client frame callbacks (~60 Hz).
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 fn copy_shm(ptr: *const u8, len: usize, data: BufferData) -> Option<CapturedFrame> {
     if data.width <= 0 || data.height <= 0 || data.stride <= 0 {
@@ -1113,6 +1136,7 @@ fn run(
         x11_surfaces: HashMap::new(),
         pending_x11_buffers: HashMap::new(),
         x11_clipboard_generation: 0,
+        pending_frame_callbacks: Vec::new(),
     };
     let socket = match socket_name.as_deref() {
         Some(name) => ListeningSocket::bind(name),
@@ -1145,6 +1169,7 @@ fn run(
         event_loop
             .dispatch(Duration::ZERO, &mut state)
             .map_err(io::Error::other)?;
+        state.fire_frame_callbacks();
         if state.clipboard_dirty {
             state.clipboard_dirty = false;
             state.read_client_clipboard();
@@ -1595,6 +1620,107 @@ mod tests {
         assert!(child.dialog);
     }
 
+    /// Frame callbacks are paced to roughly the display refresh rate instead
+    /// of firing immediately after every commit.
+    #[test]
+    fn frame_callbacks_are_paced_to_the_display() {
+        use std::os::unix::net::UnixStream;
+        use wayland_client::{
+            Connection, Dispatch, Proxy, QueueHandle,
+            globals::{GlobalListContents, registry_queue_init},
+            protocol::{wl_callback, wl_compositor, wl_registry, wl_surface},
+        };
+
+        if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+            return;
+        }
+
+        #[derive(Default)]
+        struct FrameClient {
+            done: usize,
+        }
+
+        macro_rules! impl_empty {
+            ($iface:ty) => {
+                impl Dispatch<$iface, ()> for FrameClient {
+                    fn event(
+                        _: &mut Self,
+                        _: &$iface,
+                        _: <$iface as Proxy>::Event,
+                        _: &(),
+                        _: &Connection,
+                        _: &QueueHandle<Self>,
+                    ) {
+                    }
+                }
+            };
+        }
+
+        impl_empty!(wl_compositor::WlCompositor);
+        impl_empty!(wl_surface::WlSurface);
+
+        impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for FrameClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_registry::WlRegistry,
+                _: wl_registry::Event,
+                _: &GlobalListContents,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        impl Dispatch<wl_callback::WlCallback, ()> for FrameClient {
+            fn event(
+                state: &mut Self,
+                _: &wl_callback::WlCallback,
+                event: wl_callback::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let wl_callback::Event::Done { .. } = event {
+                    state.done += 1;
+                }
+            }
+        }
+
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
+        let shared = Arc::new(Shared::new());
+        let display = spawn(std::sync::Arc::clone(&shared), None).expect("display starts");
+        let stream = UnixStream::connect(std::path::Path::new(&runtime).join(&display)).unwrap();
+        let connection = Connection::from_socket(stream).unwrap();
+        let (globals, mut queue) = registry_queue_init::<FrameClient>(&connection).unwrap();
+        let qh = queue.handle();
+        let compositor = globals
+            .bind::<wl_compositor::WlCompositor, _, _>(&qh, 4..=4, ())
+            .unwrap();
+        let surface = compositor.create_surface(&qh, ());
+        surface.commit();
+        queue.roundtrip(&mut FrameClient::default()).unwrap();
+
+        let mut state = FrameClient::default();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(400) {
+            let before = state.done;
+            surface.frame(&qh, ());
+            surface.commit();
+            // Wait for this callback; a client only renders once per tick.
+            while state.done == before && started.elapsed() < Duration::from_secs(2) {
+                queue.blocking_dispatch(&mut state).unwrap();
+            }
+        }
+        let elapsed = started.elapsed().as_secs_f64();
+        let rate = state.done as f64 / elapsed;
+        assert!(
+            rate <= 90.0,
+            "frame callbacks were not paced: {rate:.1}/s ({} in {elapsed:.2}s)",
+            state.done
+        );
+        assert!(state.done >= 5, "frame callbacks stalled: {}", state.done);
+    }
+
     /// X11 clipboard <-> host clipboard bridge. Requires Xwayland and xclip.
     #[test]
     fn xwayland_clipboard_bridges_both_ways() {
@@ -1619,14 +1745,13 @@ mod tests {
         // The selection announcement races with xclip's startup, so retry.
         shared.set_clipboard("from wayland".to_owned());
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut last = String::new();
         loop {
             let output = std::process::Command::new("timeout")
                 .args(["2", "xclip", "-selection", "clipboard", "-o"])
                 .env("DISPLAY", &x11)
                 .output()
                 .expect("xclip runs");
-            last = format!(
+            let last = format!(
                 "{} {}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
