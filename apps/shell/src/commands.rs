@@ -14,6 +14,8 @@ pub enum Action {
     ActivateTab(TabId),
     ReopenTab { tab: TabId, browser: BrowserKind },
     OpenBrowser(BrowserKind),
+    PromptHostApp,
+    OpenHostApp { program: String, args: Vec<String> },
     OpenWorkspaceBrowser,
     SetWorkspaceBrowser(Option<BrowserKind>),
     NextTab,
@@ -63,6 +65,7 @@ pub enum PaletteMode {
     Command,
     Url,
     WorkspaceName,
+    HostApp,
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +103,15 @@ impl Palette {
             focus_pending: true,
         }
     }
+
+    pub fn host_app() -> Self {
+        Self {
+            mode: PaletteMode::HostApp,
+            query: String::new(),
+            selected: 0,
+            focus_pending: true,
+        }
+    }
 }
 
 /// Static commands. Workspace and tab entries are appended by the shell.
@@ -116,6 +128,11 @@ pub fn static_items() -> Vec<PaletteItem> {
             "Open in Chromium",
             "virtual Wayland",
             Action::OpenBrowser(BrowserKind::Chromium),
+        ),
+        PaletteItem::new(
+            "Open Host App",
+            "trusted Wayland GUI",
+            Action::PromptHostApp,
         ),
         PaletteItem::new(
             "Open Workspace Browser",
@@ -193,6 +210,63 @@ pub fn filter_items<'a>(items: &'a [PaletteItem], query: &str) -> Vec<&'a Palett
         .collect();
     scored.sort_by_key(|(score, index, _)| (*score, *index));
     scored.into_iter().map(|(_, _, item)| item).collect()
+}
+
+/// Split a command line into a program and its arguments.
+///
+/// Surrounding single/double quotes are removed and backslash escapes the
+/// next character. Returns `None` for empty input or an unterminated quote.
+pub fn split_command(input: &str) -> Option<(String, Vec<String>)> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut token = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+    while let Some(character) = chars.next() {
+        match quote {
+            Some(delimiter) => {
+                if character == delimiter {
+                    quote = None;
+                } else if character == '\\' && delimiter == '"' {
+                    token.push(chars.next()?);
+                } else {
+                    token.push(character);
+                }
+            }
+            None => match character {
+                '\'' | '"' => {
+                    quote = Some(character);
+                    in_token = true;
+                }
+                '\\' => {
+                    token.push(chars.next()?);
+                    in_token = true;
+                }
+                character if character.is_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut token));
+                        in_token = false;
+                    }
+                }
+                character => {
+                    token.push(character);
+                    in_token = true;
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if in_token {
+        tokens.push(token);
+    }
+    let mut tokens = tokens.into_iter();
+    let program = tokens.next()?;
+    if program.trim().is_empty() {
+        return None;
+    }
+    Some((program, tokens.collect()))
 }
 
 fn score(haystack: &str, query: &str) -> Option<u32> {
@@ -307,5 +381,39 @@ mod tests {
     fn unmatched_queries_return_nothing() {
         let items = items();
         assert!(filter_items(&items, "zzz").is_empty());
+    }
+
+    #[test]
+    fn command_lines_split_on_whitespace_and_quotes() {
+        assert_eq!(
+            split_command("weston-terminal --font-size=12"),
+            Some((
+                "weston-terminal".to_owned(),
+                vec!["--font-size=12".to_owned()]
+            ))
+        );
+        assert_eq!(
+            split_command(r#"gtk4-demo --title "Hello world" 'two words'"#),
+            Some((
+                "gtk4-demo".to_owned(),
+                vec![
+                    "--title".to_owned(),
+                    "Hello world".to_owned(),
+                    "two words".to_owned()
+                ]
+            ))
+        );
+        assert_eq!(
+            split_command(r#"app "say \"hi\"""#),
+            Some(("app".to_owned(), vec![r#"say "hi""#.to_owned()]))
+        );
+    }
+
+    #[test]
+    fn incomplete_command_lines_are_rejected() {
+        assert_eq!(split_command("   "), None);
+        assert_eq!(split_command("''"), None);
+        assert_eq!(split_command("app 'unterminated"), None);
+        assert_eq!(split_command("app trailing\\"), None);
     }
 }

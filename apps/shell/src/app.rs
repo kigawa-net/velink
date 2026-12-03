@@ -854,6 +854,49 @@ impl Shell {
         self.chrome_hold_until = self.now + 1.5;
     }
 
+    /// Start a trusted host GUI command on the virtual display. The command
+    /// is not sandboxed; this path is for applications the user trusts.
+    fn open_host_app(&mut self, program: &str, args: &[String]) {
+        if self.session.is_none() {
+            match BrowserSession::start(&self.settings) {
+                Ok(session) => self.session = Some(session),
+                Err(error) => {
+                    self.toast(format!("Browser runtime unavailable: {error}"));
+                    return;
+                }
+            }
+        }
+        let launch = match self
+            .session
+            .as_mut()
+            .expect("session was created above")
+            .client()
+            .launch_host(program, program, args)
+        {
+            Ok(launch) => launch,
+            Err(error) => {
+                self.drop_session();
+                self.toast(format!("Could not start {program}: {error}"));
+                return;
+            }
+        };
+        let name = program.rsplit('/').next().unwrap_or(program);
+        let tab = self.add_external_tab(
+            launch,
+            None,
+            format!("velink://app/{program}"),
+            format!("{name}: starting"),
+            None,
+        );
+        // Arguments are not audited: they can contain tokens or paths.
+        self.audit
+            .log("host_launch", &format!("{program} ({} args)", args.len()));
+        self.pending_launches.insert(tab, self.now + 30.0);
+        self.activate_tab(tab);
+        self.toast(format!("Starting {name}..."));
+        self.chrome_hold_until = self.now + 1.5;
+    }
+
     /// Show `target` in the focused pane, replacing a background tab if needed.
     fn activate_tab(&mut self, target: TabId) {
         let current = self.focused;
@@ -1219,6 +1262,7 @@ impl Shell {
                     .map(|workspace| workspace.name.clone())
                     .unwrap_or_default(),
             ),
+            PaletteMode::HostApp => Palette::host_app(),
         });
         self.chrome_open = true;
     }
@@ -1242,6 +1286,11 @@ impl Shell {
                 self.chrome_hold_until = self.now + 1.2;
             }
             Action::OpenBrowser(kind) => self.open_browser(kind),
+            Action::PromptHostApp => {
+                self.palette = Some(Palette::host_app());
+                self.chrome_open = true;
+            }
+            Action::OpenHostApp { program, args } => self.open_host_app(&program, &args),
             Action::OpenWorkspaceBrowser => {
                 let kind = self
                     .workspaces
@@ -3216,7 +3265,15 @@ fn draw_starting_page(
                 .color(theme::text()),
         );
         ui.add_space(4.0);
-        ui.label(RichText::new(url).size(11.0).color(theme::dim()));
+        ui.label(
+            RichText::new(if url.starts_with("velink://app/") {
+                "Host application"
+            } else {
+                url
+            })
+            .size(11.0)
+            .color(theme::dim()),
+        );
         ui.add_space(18.0);
         Frame::new()
             .fill(Color32::from_rgb(30, 33, 45))
@@ -3224,17 +3281,24 @@ fn draw_starting_page(
             .inner_margin(Margin::symmetric(10, 5))
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new("STARTING VIRTUAL BROWSER")
-                        .size(10.0)
-                        .color(theme::accent()),
+                    RichText::new(if url.starts_with("velink://app/") {
+                        "STARTING HOST APPLICATION"
+                    } else {
+                        "STARTING VIRTUAL BROWSER"
+                    })
+                    .size(10.0)
+                    .color(theme::accent()),
                 );
             });
         ui.add_space(14.0);
         ui.label(
-            RichText::new(
+            RichText::new(if url.starts_with("velink://app/") {
+                "The application is running on Velink's virtual Wayland display. \
+                 Its first committed frame will appear in this pane."
+            } else {
                 "The browser is running on Velink's virtual Wayland display. \
-                 Its first committed frame will appear in this pane.",
-            )
+                 Its first committed frame will appear in this pane."
+            })
             .size(12.0)
             .color(theme::dim()),
         );
@@ -3264,12 +3328,24 @@ fn draw_closed_page(
                 .color(theme::text()),
         );
         ui.add_space(4.0);
-        ui.label(RichText::new(url).size(11.0).color(theme::dim()));
+        ui.label(
+            RichText::new(if url.starts_with("velink://app/") {
+                "Host application"
+            } else {
+                url
+            })
+            .size(11.0)
+            .color(theme::dim()),
+        );
         ui.add_space(18.0);
         ui.label(
-            RichText::new("The browser window was closed. This tab keeps the last known URL.")
-                .size(12.0)
-                .color(theme::dim()),
+            RichText::new(if browser.is_some() {
+                "The browser window was closed. This tab keeps the last known URL."
+            } else {
+                "The application window was closed. Reopen it from the Command Palette."
+            })
+            .size(12.0)
+            .color(theme::dim()),
         );
         if let Some(browser) = browser {
             ui.add_space(6.0);
@@ -3438,6 +3514,7 @@ fn draw_palette(
                         PaletteMode::Command => "Type a command...",
                         PaletteMode::Url => "Enter a URL or hostname...",
                         PaletteMode::WorkspaceName => "Workspace name...",
+                        PaletteMode::HostApp => "Host program and arguments...",
                     };
                     let response = ui.add(
                         TextEdit::singleline(&mut palette.query)
@@ -3509,6 +3586,23 @@ fn draw_palette(
                                     .color(theme::faint()),
                             );
                         }
+                        PaletteMode::HostApp => {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Enter  start     Esc  cancel")
+                                    .size(10.0)
+                                    .color(theme::faint()),
+                            );
+                            if !palette.query.trim().is_empty() {
+                                let detail = match commands::split_command(palette.query.trim()) {
+                                    Some((program, args)) => {
+                                        format!("Command: {program} ({} args)", args.len())
+                                    }
+                                    None => "Command: invalid quoting".to_owned(),
+                                };
+                                ui.label(RichText::new(detail).size(10.0).color(theme::dim()));
+                            }
+                        }
                     }
                 });
         });
@@ -3525,6 +3619,8 @@ fn draw_palette(
             PaletteMode::WorkspaceName => {
                 Some(Action::RenameWorkspace(palette.query.trim().to_owned()))
             }
+            PaletteMode::HostApp => commands::split_command(palette.query.trim())
+                .map(|(program, args)| Action::OpenHostApp { program, args }),
         };
     }
     None

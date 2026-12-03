@@ -49,6 +49,10 @@ Workspace ごとに既定ブラウザを設定できます。Command Palette の
 **Workspace Browser: Firefox / Chromium / Automatic** で選択し、
 **Open Workspace Browser** でそのブラウザを開きます。
 
+Command Palette の **Open Host App** から、ホストの Wayland GUI アプリを
+プログラム名と引数で起動できます（例: `weston-terminal --font-size=12`）。
+引用符とバックスラッシュに対応します。コンテナ隔離はないため信頼済みアプリ専用です。
+
 開いた URL は `~/.config/velink/history.json` に記録され、Command Palette の
 **History: …** から再利用できます（外部ブラウザ内部の履歴は取得しません）。
 
