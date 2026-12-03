@@ -14,11 +14,15 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState};
+use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState, TouchSlot};
 use smithay::input::Seat;
 use smithay::input::keyboard::{FilterResult, KeyboardHandle, Keycode, XkbConfig};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, PointerHandle,
+};
+use smithay::input::touch::{
+    DownEvent as TouchDownEvent, MotionEvent as TouchMotionEvent, TouchHandle,
+    UpEvent as TouchUpEvent,
 };
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::wayland_server::Resource;
@@ -84,6 +88,7 @@ struct State {
     clipboard_dirty: bool,
     keyboard: Option<KeyboardHandle<Self>>,
     pointer: PointerHandle<Self>,
+    touch: Option<TouchHandle<Self>>,
     started: Instant,
     serial: u32,
     focused_window: Option<u64>,
@@ -260,6 +265,57 @@ impl State {
                 time,
             },
         );
+    }
+
+    fn touch(&mut self, window: u64, slot: u32, phase: velink_ipc::TouchPhase, x: f64, y: f64) {
+        use velink_ipc::TouchPhase;
+
+        let Some(touch) = self.touch.clone() else {
+            return;
+        };
+        let time = self.time();
+        let serial = self.next_serial();
+        let slot = TouchSlot::from(Some(slot));
+        match phase {
+            TouchPhase::Down | TouchPhase::Motion => {
+                if phase == TouchPhase::Down && self.focused_window != Some(window) {
+                    self.focus_window(window);
+                }
+                let Some(surface) = self.surface_for(window) else {
+                    return;
+                };
+                let focus = Some((surface, Point::from((0.0, 0.0))));
+                let location = Point::from((x, y));
+                if phase == TouchPhase::Down {
+                    touch.down(
+                        self,
+                        focus,
+                        &TouchDownEvent {
+                            slot,
+                            location,
+                            serial,
+                            time,
+                        },
+                    );
+                } else {
+                    touch.motion(
+                        self,
+                        focus,
+                        &TouchMotionEvent {
+                            slot,
+                            location,
+                            time,
+                        },
+                    );
+                }
+                touch.frame(self);
+            }
+            TouchPhase::Up => {
+                touch.up(self, &TouchUpEvent { slot, serial, time });
+                touch.frame(self);
+            }
+            TouchPhase::Cancel => touch.cancel(self),
+        }
     }
 
     fn drop_windows(&mut self, removed: &[u64]) {
@@ -676,6 +732,7 @@ fn run(
         }
     };
     let pointer = seat.add_pointer();
+    let touch = Some(seat.add_touch());
     let output = Output::new(
         "velink-0".to_owned(),
         PhysicalProperties {
@@ -711,6 +768,7 @@ fn run(
         clipboard_dirty: false,
         keyboard,
         pointer,
+        touch,
         started: Instant::now(),
         serial: 0,
         focused_window: None,
@@ -822,6 +880,13 @@ fn run(
                     vertical,
                     horizontal,
                 } => state.pointer_axis(window, x, y, vertical, horizontal),
+                CompositorCommand::Touch {
+                    window,
+                    slot,
+                    phase,
+                    x,
+                    y,
+                } => state.touch(window, slot, phase, x, y),
                 CompositorCommand::PointerLeave { window } => state.pointer_leave(window),
             }
         }

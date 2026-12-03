@@ -28,6 +28,16 @@ pub enum Browser {
     Chromium,
 }
 
+/// Lifecycle of one touch contact.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TouchPhase {
+    Down,
+    Motion,
+    Up,
+    Cancel,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PixelFormat {
@@ -193,6 +203,14 @@ pub enum Request {
         y: f64,
         vertical: f64,
         horizontal: f64,
+    },
+    /// Touch contact for a window. `slot` is stable from down to up.
+    Touch {
+        window: u64,
+        slot: u32,
+        phase: TouchPhase,
+        x: f64,
+        y: f64,
     },
     PointerLeave {
         window: u64,
@@ -563,6 +581,22 @@ mod tests {
             browser: Browser::Firefox,
             url: "https://example.com".into(),
             private: false,
+        };
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, &request, &[]).unwrap();
+        let (decoded, payload): (Request, Vec<u8>) = read_message(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(decoded, request);
+        assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn touch_events_round_trip() {
+        let request = Request::Touch {
+            window: 3,
+            slot: 1,
+            phase: TouchPhase::Down,
+            x: 12.5,
+            y: 8.0,
         };
         let mut bytes = Vec::new();
         write_message(&mut bytes, &request, &[]).unwrap();

@@ -237,6 +237,16 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> 
                 shared.pointer_axis(window, x, y, vertical, horizontal);
                 Response::Ok
             }
+            Request::Touch {
+                window,
+                slot,
+                phase,
+                x,
+                y,
+            } => {
+                shared.touch(window, slot, phase, x, y);
+                Response::Ok
+            }
             Request::PointerLeave { window } => {
                 shared.pointer_leave(window);
                 Response::Ok

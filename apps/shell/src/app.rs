@@ -2488,6 +2488,23 @@ impl Shell {
                         });
                     }
                 }
+                Event::Touch { id, phase, pos, .. } => {
+                    if let Some((target, x, y)) = self.pointer_target(window, rect, pos) {
+                        let phase = match phase {
+                            egui::TouchPhase::Start => velink_ipc::TouchPhase::Down,
+                            egui::TouchPhase::Move => velink_ipc::TouchPhase::Motion,
+                            egui::TouchPhase::End => velink_ipc::TouchPhase::Up,
+                            egui::TouchPhase::Cancel => velink_ipc::TouchPhase::Cancel,
+                        };
+                        requests.push(velink_ipc::Request::Touch {
+                            window: target,
+                            slot: (id.0 % 1024) as u32,
+                            phase,
+                            x,
+                            y,
+                        });
+                    }
+                }
                 Event::PointerGone if pointer_inside => {
                     requests.push(velink_ipc::Request::PointerLeave { window });
                     pointer_inside = false;

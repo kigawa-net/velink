@@ -61,6 +61,13 @@ pub enum CompositorCommand {
         vertical: f64,
         horizontal: f64,
     },
+    Touch {
+        window: u64,
+        slot: u32,
+        phase: velink_ipc::TouchPhase,
+        x: f64,
+        y: f64,
+    },
     PointerLeave {
         window: u64,
     },
@@ -861,6 +868,19 @@ impl Shared {
             .lock()
             .expect("commands")
             .push_back(CompositorCommand::PointerLeave { window });
+    }
+
+    pub fn touch(&self, window: u64, slot: u32, phase: velink_ipc::TouchPhase, x: f64, y: f64) {
+        self.commands
+            .lock()
+            .expect("commands")
+            .push_back(CompositorCommand::Touch {
+                window,
+                slot,
+                phase,
+                x,
+                y,
+            });
     }
 
     pub fn set_clipboard(&self, text: String) {
