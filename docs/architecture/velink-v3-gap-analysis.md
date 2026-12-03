@@ -72,7 +72,7 @@ Snap 版ブラウザは仮想ソケットに到達できないため明示的に
 | 項目 | 状態 | 根拠・差分 |
 | --- | --- | --- |
 | Web Tab | ✅ | 内部スタートページ + 外部ブラウザタブ |
-| Native Application Tab | 🟡 | `velink launch` / Command Palette の **Open Host App** でホスト Wayland GUI を起動しタブ化できる |
+| Native Application Tab | 🟡 | `velink launch` / Command Palette の **Open Host App** でホスト Wayland GUI を起動しタブ化できる。Manifest の `spec.gui` は `velink run` で起動できる |
 | Terminal Tab | ✅ | ローカル PTY タブ（VT パーサ・画面描画・IME・日本語入力・スクロールバック・ペースト対応）。コンテナ端末は今後の範囲 |
 | Browser Runtime Tab | ✅ | 外部ブラウザタブとして実装 |
 | Workspace Tab | 🟡 | Palette とキーボード操作のみ。管理画面は無い |

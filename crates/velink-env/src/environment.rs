@@ -30,6 +30,14 @@ pub struct LockedEnv {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LockedGui {
+    pub program: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LockedApplication {
     pub manifest_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,6 +50,11 @@ pub struct LockedApplication {
     /// contain secrets (EC-12); values are resolved at `velink run` time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<LockedEnv>,
+    /// Declared host GUI program. Unlike containers this names a program
+    /// on the machine that runs it, so it is a declaration of intent
+    /// rather than a reproducible artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gui: Option<LockedGui>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +105,9 @@ pub struct ResolvedApp {
     pub command: Vec<String>,
     pub browser: Option<String>,
     pub url: String,
+    /// Declared host GUI program for `local-native` applications without
+    /// a browser. Run through the compositor, not executed directly.
+    pub gui: Option<crate::manifest::GuiSpec>,
     pub mounts: Vec<MountPlan>,
     pub read_only_root: bool,
     pub network: String,
@@ -311,6 +327,10 @@ impl Environment {
                     config_digest,
                     data_digest,
                     env,
+                    gui: loaded.manifest.spec.gui.as_ref().map(|gui| LockedGui {
+                        program: gui.program.clone(),
+                        args: gui.args.clone(),
+                    }),
                 },
             );
             platform.get_or_insert_with(|| {
@@ -492,6 +512,31 @@ impl Environment {
                         kind: DifferenceKind::SecretValue,
                     });
                 }
+            }
+            // Declared host GUI program. Like env sources this is a
+            // declaration, not a value, so drift is a Changed diff.
+            let current_gui = loaded.manifest.spec.gui.as_ref().map(|gui| LockedGui {
+                program: gui.program.clone(),
+                args: gui.args.clone(),
+            });
+            let expected_gui = lock
+                .applications
+                .get(name)
+                .and_then(|locked| locked.gui.clone());
+            if expected_gui != current_gui {
+                let render = |gui: &Option<LockedGui>| match gui {
+                    Some(gui) => format!("{} {}", gui.program, gui.args.join(" "))
+                        .trim_end()
+                        .to_owned(),
+                    None => "<none>".to_owned(),
+                };
+                differences.push(Difference {
+                    application: name.clone(),
+                    field: "gui",
+                    expected: Some(render(&expected_gui)),
+                    actual: Some(render(&current_gui)),
+                    kind: DifferenceKind::Changed,
+                });
             }
         }
 
@@ -722,6 +767,7 @@ impl Environment {
             command: spec.command.clone(),
             browser: spec.browser.clone(),
             url: spec.url.clone().unwrap_or_else(|| "about:blank".to_owned()),
+            gui: spec.gui.clone(),
             mounts,
             read_only_root: spec.runtime.read_only_root_filesystem,
             network: spec.permissions.network.clone(),
@@ -1611,5 +1657,101 @@ spec:
         assert!(crate::manifest::is_secret_name("AWS_SECRET_ACCESS_KEY"));
         assert!(!crate::manifest::is_secret_name("LOG_LEVEL"));
         assert!(!crate::manifest::is_secret_name("PORT"));
+    }
+
+    fn write_gui_sample(root: &Path) {
+        fs::create_dir_all(root.join("applications")).unwrap();
+        fs::write(
+            root.join("workspace.yaml"),
+            r#"
+apiVersion: velink.io/v1alpha1
+kind: Workspace
+metadata:
+  name: development
+spec:
+  applications:
+    - ref: applications/term.yaml
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("applications/term.yaml"),
+            r#"
+apiVersion: velink.io/v1alpha1
+kind: Application
+metadata:
+  name: term
+spec:
+  runtime:
+    placement: local-native
+  gui:
+    program: weston-terminal
+    args: ["--font-size=12"]
+  env:
+    - name: LOG_LEVEL
+      value: debug
+"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn gui_declarations_lock_verify_and_resolve() {
+        let directory = tempfile::tempdir().unwrap();
+        write_gui_sample(directory.path());
+        let environment = Environment::load(directory.path()).unwrap();
+        let resolved = environment.resolve("term").unwrap();
+        let gui = resolved.gui.expect("gui declaration resolves");
+        assert_eq!(gui.program, "weston-terminal");
+        assert_eq!(gui.args, vec!["--font-size=12".to_owned()]);
+
+        let lock = environment.computed_lock().unwrap();
+        let locked = &lock.applications["term"];
+        assert_eq!(locked.env.len(), 1);
+        let gui = locked.gui.as_ref().expect("gui declaration locks");
+        assert_eq!(gui.program, "weston-terminal");
+        assert!(environment.verify(&lock, false).unwrap().is_empty());
+
+        // Changing the program is declaration drift, reported as gui.
+        let app = directory.path().join("applications/term.yaml");
+        let text = fs::read_to_string(&app).unwrap();
+        fs::write(&app, text.replace("weston-terminal", "xterm")).unwrap();
+        let environment = Environment::load(directory.path()).unwrap();
+        let differences = environment.verify(&lock, false).unwrap();
+        assert!(
+            differences.iter().any(|difference| {
+                difference.kind == DifferenceKind::Changed
+                    && difference.application == "term"
+                    && difference.field == "gui"
+            }),
+            "{differences:?}"
+        );
+    }
+
+    #[test]
+    fn manifest_rejects_bad_gui_declarations() {
+        let directory = tempfile::tempdir().unwrap();
+        write_gui_sample(directory.path());
+        let app = directory.path().join("applications/term.yaml");
+        let valid = fs::read_to_string(&app).unwrap();
+
+        // Empty program.
+        fs::write(
+            &app,
+            valid.replace("program: weston-terminal", "program: ''"),
+        )
+        .unwrap();
+        assert!(Environment::load(directory.path()).is_err());
+
+        // Browser and gui are mutually exclusive.
+        fs::write(
+            &app,
+            valid.replace(
+                "  gui:\n    program: weston-terminal",
+                "  browser: firefox\n  gui:\n    program: weston-terminal",
+            ),
+        )
+        .unwrap();
+        assert!(Environment::load(directory.path()).is_err());
     }
 }

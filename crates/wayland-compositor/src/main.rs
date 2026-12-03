@@ -169,7 +169,8 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> 
                 application,
                 program,
                 args,
-            } => match shared.launch_host(&application, &program, &args) {
+                env,
+            } => match shared.launch_host(&application, &program, &args, &env) {
                 Ok(launch) => Response::Launched { launch },
                 Err(error) => Response::Error {
                     message: error.to_string(),

@@ -124,7 +124,7 @@ velink run browser --detach
 
 | placement | 動作 |
 | --- | --- |
-| `local-native` | ホストの Firefox / Chromium を起動（信頼済みアプリのみ） |
+| `local-native` | 信頼済みホストアプリを起動。`spec.browser` はブラウザ、`spec.gui` は汎用 GUI プログラム |
 | `local-container` | Rootless Podman で OCI コンテナを起動 |
 | `remote` | 未対応（exkes 統合待ち） |
 
@@ -137,6 +137,23 @@ Socket だけがマウントされます。ホストの Wayland Socket をその
 
 コンテナイメージは `repository@sha256:<64 hex>` の形式で固定されている必要があります。
 未固定の場合は実行を拒否します。
+
+`local-native` でブラウザ以外の GUI プログラムを宣言するには `spec.gui` を使います。
+
+```yaml
+spec:
+  runtime:
+    placement: local-native
+  gui:
+    program: weston-terminal
+    args: ["--font-size=12"]
+```
+
+`velink run <app>` は起動中の compositor に IPC で起動を依頼し、仮想ディスプレイ上に
+ウィンドウを開きます（`velink launch` の Manifest 版）。`spec.browser` との併用は
+不可です。`spec.env` は解決して引き渡します。compositor が起動していない場合は
+起動方法を示して終了します。ホスト上で直接動くため隔離境界ではありません。
+信頼できるプログラムだけを宣言してください。
 
 ### 5b. 環境変数と秘密情報
 

@@ -15,11 +15,11 @@ pub use audit::log as audit_log;
 pub use digest::{digest_dir, digest_file, empty_digest, sha256_hex, validate_digest};
 pub use environment::{
     AppPlan, ApplyPlan, Difference, DifferenceKind, Environment, LevelState, LockedApplication,
-    LockedEnv, LockedRuntime, Lockfile, MountPlan, ReproducibilityLevel, ResolvedApp,
+    LockedEnv, LockedGui, LockedRuntime, Lockfile, MountPlan, ReproducibilityLevel, ResolvedApp,
     RuntimePlacement, SnapshotInfo,
 };
 pub use manifest::{
-    API_VERSION, ApplicationManifest, ApplicationSpec, DisplaySpec, EnvValueFrom, EnvVar,
+    API_VERSION, ApplicationManifest, ApplicationSpec, DisplaySpec, EnvValueFrom, EnvVar, GuiSpec,
     ImageSignature, ImageSpec, LayoutSpec, LayoutTab, Metadata, PermissionsSpec, PlatformSpec,
     RecoverySpec, ResourcesSpec, RuntimeSpec, SessionSpec, StorageSpec, VolumeSpec,
     WorkspaceManifest, WorkspaceSpec, is_secret_name,
