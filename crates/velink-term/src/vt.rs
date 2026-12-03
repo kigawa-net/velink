@@ -42,6 +42,11 @@ pub enum Op {
     /// Window title from OSC 0/2 (`ESC ] 0 ; text BEL`). The shell shows
     /// it on the terminal tab; empty titles mean "no title".
     SetTitle(String),
+    /// DEC private mode set (`CSI ? ... h`). Only 1047/1048/1049
+    /// (alternate screen) are acted on; the rest are ignored.
+    DecSet(Vec<u16>),
+    /// DEC private mode reset (`CSI ? ... l`). See [`Op::DecSet`].
+    DecReset(Vec<u16>),
 }
 
 #[derive(Debug, Default)]
@@ -53,6 +58,9 @@ enum State {
         params: Vec<u16>,
         current: u16,
         seen: bool,
+        /// First private-marker byte (`?`, `>`, ...), if any. Only `?`
+        /// (DEC private modes) is acted on.
+        private: Option<u8>,
     },
     /// Operating system command (`ESC ] ... BEL` or `ESC ] ... ESC \`).
     /// Accumulates raw bytes; invalid UTF-8 becomes U+FFFD on termination.
@@ -111,6 +119,7 @@ impl Parser {
                         params: Vec::new(),
                         current: 0,
                         seen: false,
+                        private: None,
                     };
                 }
                 b']' => {
@@ -242,12 +251,13 @@ impl Parser {
     }
 
     fn feed_csi(&mut self, byte: u8, ops: &mut Vec<Op>) {
-        let (params, current, seen) = match &mut self.state {
+        let (params, current, seen, private) = match &mut self.state {
             State::Csi {
                 params,
                 current,
                 seen,
-            } => (params, current, seen),
+                private,
+            } => (params, current, seen, private),
             _ => unreachable!(),
         };
         match byte {
@@ -263,7 +273,11 @@ impl Parser {
                 *seen = false;
             }
             b'?' | b'>' | b'!' | b'$' | b'\'' | b'"' | b' ' => {
-                // Private prefixes and intermediates: collect, ignore.
+                // Private prefixes and intermediates: remember the first
+                // marker (`?` selects DEC private modes) and keep going.
+                if private.is_none() {
+                    *private = Some(byte);
+                }
             }
             _ => {
                 params.push(*current);
@@ -288,6 +302,21 @@ impl Parser {
                     b'J' => Some(Op::EraseDisplay(csi_flag(params, *seen) as u8)),
                     b'K' => Some(Op::EraseLine(csi_flag(params, *seen) as u8)),
                     b'm' => Some(Op::SetAttributes(sgr_attributes(params))),
+                    b'h' | b'l' if *private == Some(b'?') => {
+                        // The outer arm already pushed `current`; a bare
+                        // `?h` leaves only that phantom zero.
+                        let mut modes = std::mem::take(params);
+                        if !*seen {
+                            modes.clear();
+                        }
+                        if modes.is_empty() {
+                            None
+                        } else if byte == b'h' {
+                            Some(Op::DecSet(modes))
+                        } else {
+                            Some(Op::DecReset(modes))
+                        }
+                    }
                     _ => None,
                 };
                 *params = Vec::new();
@@ -453,6 +482,22 @@ mod tests {
     }
 
     #[test]
+    fn dec_private_modes_become_set_reset_ops() {
+        assert_eq!(parse(b"\x1b[?1049h"), vec![Op::DecSet(vec![1049])]);
+        assert_eq!(parse(b"\x1b[?1049l"), vec![Op::DecReset(vec![1049])]);
+        assert_eq!(
+            parse(b"\x1b[?1047;1048h"),
+            vec![Op::DecSet(vec![1047, 1048])]
+        );
+        // Other DEC modes parse but are ignored by the screen.
+        assert_eq!(parse(b"\x1b[?25h"), vec![Op::DecSet(vec![25])]);
+        assert_eq!(parse(b"\x1b[?2004l"), vec![Op::DecReset(vec![2004])]);
+        // No number means no modes; other prefixes are not DEC.
+        assert!(parse(b"\x1b[?h").is_empty());
+        assert!(parse(b"\x1b[>4h").is_empty());
+    }
+
+    #[test]
     fn sgr_colors_and_reset_work() {
         let ops = parse(b"\x1b[1;31mX\x1b[0mY");
         assert_eq!(
@@ -474,9 +519,14 @@ mod tests {
     fn unknown_sequences_are_dropped_without_losing_text() {
         assert_eq!(
             parse(b"a\x1b[?25lBC"),
-            vec![Op::Text('a'), Op::Text('B'), Op::Text('C')]
+            vec![
+                Op::Text('a'),
+                Op::DecReset(vec![25]),
+                Op::Text('B'),
+                Op::Text('C'),
+            ]
         );
-        // DEC private modes, device attributes and the like vanish too.
+        // Device attributes and non-DEC prefixes still vanish.
         assert_eq!(parse(b"\x1b[>0c\x1b[?1;2cX"), vec![Op::Text('X')]);
     }
 
