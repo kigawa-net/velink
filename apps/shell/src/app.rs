@@ -2281,9 +2281,19 @@ impl Shell {
                     }
                 }
                 Event::Paste(text) => {
-                    // Bracketed paste would be nicer; raw paste keeps every
-                    // byte the user copied.
-                    output.extend_from_slice(text.as_bytes());
+                    // Bracketed paste when the application asked for it;
+                    // raw paste otherwise, keeping every copied byte.
+                    if self
+                        .terminals
+                        .get(&tab)
+                        .is_some_and(|state| state.screen.bracketed_paste())
+                    {
+                        output.extend_from_slice(b"\x1b[200~");
+                        output.extend_from_slice(text.as_bytes());
+                        output.extend_from_slice(b"\x1b[201~");
+                    } else {
+                        output.extend_from_slice(text.as_bytes());
+                    }
                 }
                 Event::Key {
                     key,

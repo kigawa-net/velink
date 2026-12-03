@@ -59,6 +59,9 @@ pub struct Screen {
     scroll_offset: usize,
     /// Last window title from OSC 0/2. None until the application sets one.
     title: Option<String>,
+    /// Bracketed paste mode (DEC 2004). When the application enables it,
+    /// pasted text is wrapped in `ESC [ 200 ~` ... `ESC [ 201 ~`.
+    bracketed_paste: bool,
     /// Alternate screen grid (DEC 1047/1049). Swapped with `grid`
     /// while active so the main screen is preserved underneath.
     alt_grid: Vec<Vec<Cell>>,
@@ -83,6 +86,7 @@ impl Screen {
             scrollback_limit: 1000,
             scroll_offset: 0,
             title: None,
+            bracketed_paste: false,
             alt_grid: vec![vec![Cell::default(); cols]; rows],
             alt_cursor: Cursor { row: 0, col: 0 },
             use_alt: false,
@@ -93,6 +97,11 @@ impl Screen {
     /// Last window title from OSC 0/2. None until the application sets one.
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
+    }
+
+    /// Whether the application enabled bracketed paste (DEC 2004).
+    pub fn bracketed_paste(&self) -> bool {
+        self.bracketed_paste
     }
 
     /// Lines currently scrolled up from the live view. 0 follows output.
@@ -225,6 +234,9 @@ impl Screen {
                     self.saved_cursor = self.cursor;
                     self.enter_alt(true);
                 }
+                // Bracketed paste: the shell wraps pasted text so
+                // applications can tell it apart from typed input.
+                2004 => self.bracketed_paste = true,
                 _ => {}
             }
         }
@@ -238,6 +250,7 @@ impl Screen {
                 1047 => self.exit_alt(false),
                 1049 => self.exit_alt(true),
                 1048 => self.cursor = self.saved_cursor,
+                2004 => self.bracketed_paste = false,
                 _ => {}
             }
         }
@@ -541,6 +554,19 @@ mod tests {
         assert_eq!(screen.cols(), 6);
         assert_eq!(screen.rows(), 4);
         assert_eq!(screen.visible_text(3), Some(String::new()));
+    }
+
+    #[test]
+    fn bracketed_paste_mode_tracks_dec_2004() {
+        let mut screen = Screen::new(10, 2);
+        assert!(!screen.bracketed_paste());
+        screen.apply_all(&Parser::new().feed(b"\x1b[?2004h"));
+        assert!(screen.bracketed_paste());
+        screen.apply_all(&Parser::new().feed(b"\x1b[?2004l"));
+        assert!(!screen.bracketed_paste());
+        // Unknown modes do not touch the flag.
+        screen.apply_all(&Parser::new().feed(b"\x1b[?25h\x1b[?25l"));
+        assert!(!screen.bracketed_paste());
     }
 
     #[test]
