@@ -319,7 +319,9 @@ velink launch --env LOG_LEVEL=debug --env API_TOKEN_URL=file:///run/secrets/url 
   `valueFrom` と異なり、その場の値がそのまま送られるため、秘密情報は履歴に
   残るシェル履歴に注意して使ってください
 - 信頼済みアプリ専用です。コンテナ隔離はなく、ホストのユーザー権限で動作します
-- `WAYLAND_DISPLAY`、`GDK_BACKEND=wayland`、`QT_QPA_PLATFORM=wayland` を設定して起動します
+- `WAYLAND_DISPLAY`、`GDK_BACKEND=wayland`、`QT_QPA_PLATFORM=wayland` を設定して起動します。
+  仮想ディスプレイへの結線は IPC 由来の環境変数より常に優先され、
+  リクエストでホストのディスプレイへ付け替えることはできません
 - XWayland は提供しないため、Wayland 非対応のアプリは表示できません
 - 起動するには `velink-shell` か `velink-compositor` が動いている必要があります
 - 失敗時のログは `VELINK_HOST_LOG=1` で表示されます
