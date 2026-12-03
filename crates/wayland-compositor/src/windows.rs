@@ -497,7 +497,8 @@ impl Shared {
     /// process environment (including `XDG_RUNTIME_DIR`) is inherited. The
     /// command is not sandboxed, so callers must treat it as trusted.
     /// Extra environment entries (for example resolved `spec.env`) are
-    /// applied after the display defaults.
+    /// applied first: the virtual display wiring always wins, so an IPC
+    /// request can never redirect the child to a host display.
     pub fn launch_host(
         &self,
         application: &str,
@@ -513,15 +514,16 @@ impl Shared {
             let mut table = self.table.lock().expect("window table");
             table.request_launch()
         };
-        let mut spec = LaunchSpec::command(application, program, args.to_vec())
+        let mut spec = LaunchSpec::command(application, program, args.to_vec());
+        for (key, value) in env {
+            spec = spec.with_env(key, value);
+        }
+        spec = spec
             .with_env("WAYLAND_DISPLAY", display)
             // Keep toolkits on the virtual display instead of silently
             // connecting to a host X11/Wayland session.
             .with_env("GDK_BACKEND", "wayland")
             .with_env("QT_QPA_PLATFORM", "wayland");
-        for (key, value) in env {
-            spec = spec.with_env(key, value);
-        }
         let created = self.runtime.lock().expect("runtime provider").create(&spec);
         match created {
             Ok(_) => {
@@ -810,7 +812,12 @@ mod tests {
                 "terminal",
                 &program,
                 &[],
-                &[("VELINK_TEST_GUI_ENV".to_owned(), "from-ipc".to_owned())],
+                &[
+                    ("VELINK_TEST_GUI_ENV".to_owned(), "from-ipc".to_owned()),
+                    // A request must never redirect the child to a host
+                    // display: the virtual display wiring always wins.
+                    ("WAYLAND_DISPLAY".to_owned(), "wayland-evil".to_owned()),
+                ],
             )
             .unwrap();
         assert!(launch > 0);

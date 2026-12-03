@@ -178,8 +178,16 @@ impl LaunchSpec {
         }
     }
 
+    /// Set an environment variable, replacing any earlier entry for the
+    /// same key so display wiring applied last always wins.
     pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.env.push((key.into(), value.into()));
+        let key = key.into();
+        let value = value.into();
+        if let Some(slot) = self.env.iter_mut().find(|(existing, _)| *existing == key) {
+            slot.1 = value;
+        } else {
+            self.env.push((key, value));
+        }
         self
     }
 
@@ -490,6 +498,21 @@ mod tests {
         );
         assert_eq!(spec.args, vec!["--no-first-run".to_owned()]);
         assert_eq!(spec.mounts.len(), 1);
+    }
+
+    #[test]
+    fn launch_spec_env_replaces_duplicate_keys() {
+        let spec = LaunchSpec::command("test", "/bin/true", Vec::new())
+            .with_env("WAYLAND_DISPLAY", "evil")
+            .with_env("LOG_LEVEL", "debug")
+            .with_env("WAYLAND_DISPLAY", "wayland-1");
+        assert_eq!(
+            spec.env,
+            vec![
+                ("WAYLAND_DISPLAY".to_owned(), "wayland-1".to_owned()),
+                ("LOG_LEVEL".to_owned(), "debug".to_owned()),
+            ]
+        );
     }
 
     #[test]
