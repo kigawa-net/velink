@@ -127,8 +127,8 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> 
         }
 
         let response = match request {
-            Request::GetFrame { window } => {
-                match shared.frame(window) {
+            Request::GetFrame { window, full } => {
+                match shared.frame(window, full) {
                     Some(frame) => write_message(
                         &mut stream,
                         &Response::Frame {

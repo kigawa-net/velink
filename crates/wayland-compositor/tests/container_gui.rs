@@ -129,6 +129,56 @@ fn container_gui_window_is_captured_and_stopped() {
     let frame = frame.unwrap_or_else(|| panic!("window {} never rendered pixels", window.id));
     assert_eq!(frame.header.window, window.id);
 
+    // Typing damages only the text area. The compositor should then ship a
+    // sub-rectangle, while `frame_full` can still seed a fresh shell.
+    let base_generation = frame.header.generation;
+    let full_pixels = window.width as usize * window.height as usize;
+    let mut partial = None;
+    for _ in 0..5 {
+        let _ = client.request(&Request::Key {
+            window: window.id,
+            keycode: 30,
+            pressed: true,
+        });
+        let _ = client.request(&Request::Key {
+            window: window.id,
+            keycode: 30,
+            pressed: false,
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(candidate) = client.frame(window.id).expect("frame request") {
+                if candidate.header.generation > base_generation
+                    && (candidate.header.region_width as usize
+                        * candidate.header.region_height as usize)
+                        < full_pixels
+                {
+                    partial = Some(candidate);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if partial.is_some() {
+            break;
+        }
+    }
+    let partial = partial.expect("typing never produced a partial frame");
+    assert_eq!(
+        partial.data.len(),
+        partial.header.region_width as usize * partial.header.region_height as usize * 4
+    );
+
+    let full = client
+        .frame_full(window.id)
+        .expect("full frame request")
+        .expect("full frame is kept");
+    assert_eq!(
+        full.header.region(),
+        (0, 0, window.width as usize, window.height as usize)
+    );
+    assert_eq!(full.data.len(), full_pixels * 4);
+
     let _ = client.shutdown();
     drop(client);
     compositor.wait_exit();
