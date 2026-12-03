@@ -372,6 +372,10 @@ v2.1 は履歴として保持し、新規の設計・実装では v3 を参照�
   を stub で確認した。
 - 残り: Podman 実機での GUI アプリ起動と画面表示の確認（この環境に Podman が
   ないため未実施）。Compositor 起動中の `stop_all` は両ランタイムを停止する。
+- 追記: 信頼済みホスト GUI（`spec.gui` / `velink launch` / palette）。compositor の
+  `LaunchHost` IPC が `LocalNativeRuntime` で仮想ディスプレイ上に起動する。
+  実 compositor バイナリに `LaunchHost` を送り、stub が仮想 display と IPC 由来の
+  env を受け取る E2E テストが通る。空プログラムは起動前に拒否する。
 
 出口条件: ホストにアプリを入れずに、定義から GUI アプリが 1 つ起動し、
 削除 → 再作成で同じ画面状態に戻る。→ 配線は完了、実機確認が残る。
