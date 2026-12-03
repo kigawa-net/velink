@@ -14,9 +14,9 @@ jobs:
     name: Build & Push
     runs-on: ubuntu-latest
     env:
-      # Forgejo sets HARBOR_USER=robot$forgejo-ci as a repository variable;
-      # GitHub Actions keeps the account that owns the HARBOR_PASS secret.
-      HARBOR_USER: ${{ vars.HARBOR_USER || 'kigawa' }}
+      # A repository secret wins (Forgejo sets a per-repo robot account), then a
+      # repository variable, then the account that owns HARBOR_PASS on GitHub.
+      HARBOR_USER: ${{ secrets.HARBOR_USER || vars.HARBOR_USER || 'kigawa' }}
       DOCKER_REPOSITORY: harbor.kigawa.net/private/velink
       IMAGE_NAME: velink-remote
     steps:
