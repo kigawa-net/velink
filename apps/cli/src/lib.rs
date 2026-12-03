@@ -624,6 +624,12 @@ fn render_windows(windows: &[velink_ipc::WindowInfo]) -> String {
         let mut title = window.title.clone();
         if window.popup {
             title.push_str(" [popup]");
+        } else if window.dialog {
+            title.push_str(if window.modal {
+                " [dialog, modal]"
+            } else {
+                " [dialog]"
+            });
         }
         output.push_str(&format!(
             "{:<6} {:<8} {:<5} {:<6} {}\n",
@@ -2467,6 +2473,8 @@ mod tests {
                         y: 0,
                         popup: false,
                         grabbed: false,
+                        dialog: false,
+                        modal: false,
                     },
                     WindowInfo {
                         id: 5,
@@ -2481,6 +2489,8 @@ mod tests {
                         y: 10,
                         popup: true,
                         grabbed: false,
+                        dialog: false,
+                        modal: false,
                     },
                 ],
             };
@@ -2501,6 +2511,28 @@ mod tests {
     #[test]
     fn attach_reports_an_empty_session() {
         assert_eq!(render_windows(&[]), "no windows\n");
+    }
+
+    #[test]
+    fn render_windows_marks_modal_dialogs() {
+        let dialog = velink_ipc::WindowInfo {
+            id: 9,
+            launch: None,
+            title: "Save".into(),
+            width: 400,
+            height: 200,
+            generation: 2,
+            mapped: true,
+            parent: Some(3),
+            x: 0,
+            y: 0,
+            popup: false,
+            grabbed: false,
+            dialog: true,
+            modal: true,
+        };
+        let rendered = render_windows(&[dialog]);
+        assert!(rendered.contains("Save [dialog, modal]"), "{rendered}");
     }
 
     #[test]

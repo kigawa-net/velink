@@ -53,6 +53,11 @@ struct PopupInfo {
     grabbed: bool,
 }
 
+struct DialogInfo {
+    id: u64,
+    modal: bool,
+}
+
 struct ClosedTab {
     tab: Tab,
     workspace: WorkspaceId,
@@ -76,6 +81,13 @@ struct PopupView {
     size: (u32, u32),
 }
 
+struct DialogView {
+    texture: egui::TextureId,
+    size: (u32, u32),
+    modal: bool,
+    popups: Vec<PopupView>,
+}
+
 enum PaneContent {
     Internal {
         url: String,
@@ -86,6 +98,7 @@ enum PaneContent {
         size: (u32, u32),
         closed: bool,
         popups: Vec<PopupView>,
+        dialogs: Vec<DialogView>,
         browser: Option<BrowserKind>,
         environment_app: bool,
     },
@@ -121,6 +134,7 @@ pub struct Shell {
     last_resize: HashMap<TabId, (u32, u32)>,
     window_tabs: HashMap<u64, TabId>,
     popups: HashMap<u64, Vec<PopupInfo>>,
+    dialogs: HashMap<u64, Vec<DialogInfo>>,
     input_focus: Option<u64>,
     sent_modifiers: [bool; 4],
     /// An IME composition is in flight. While set, physical key events belong
@@ -200,6 +214,7 @@ impl Shell {
             last_resize: HashMap::new(),
             window_tabs: HashMap::new(),
             popups: HashMap::new(),
+            dialogs: HashMap::new(),
             input_focus: None,
             sent_modifiers: [false; 4],
             ime_composing: false,
@@ -438,6 +453,7 @@ impl Shell {
         self.last_resize.clear();
         self.window_tabs.clear();
         self.popups.clear();
+        self.dialogs.clear();
         self.input_focus = None;
         self.sent_modifiers = [false; 4];
         self.pointer_inside = false;
@@ -971,6 +987,7 @@ impl Shell {
         if let Some(window) = old_window {
             self.textures.remove(&window);
             self.popups.remove(&window);
+            self.dialogs.remove(&window);
         }
         self.window_tabs.retain(|_, tab| *tab != tab_id);
         if let Some(tab) = self
@@ -1080,6 +1097,7 @@ impl Shell {
         if let Some(window) = old_window {
             self.textures.remove(&window);
             self.popups.remove(&window);
+            self.dialogs.remove(&window);
         }
         self.window_tabs.retain(|_, tab| *tab != tab_id);
         if let Some(tab) = self
@@ -1952,9 +1970,9 @@ impl Shell {
         }
 
         // A browser can open additional toplevels (new windows, dialogs).
-        // Give each one a tab instead of dropping it.
+        // Give each ordinary window a tab; dialogs belong to their parent.
         for window in &windows {
-            if window.popup || !window.mapped || window.generation == 0 {
+            if window.popup || window.dialog || !window.mapped || window.generation == 0 {
                 continue;
             }
             if self.window_tabs.contains_key(&window.id) || window.launch.is_some() {
@@ -1985,8 +2003,7 @@ impl Shell {
             live.insert(window.id);
             if !window.popup {
                 continue;
-            }
-            // Flatten nested popups (submenus) onto the owning toplevel.
+            } // Flatten nested popups (submenus) onto the owning toplevel.
             let mut x = window.x;
             let mut y = window.y;
             let mut parent = window.parent;
@@ -2044,7 +2061,69 @@ impl Shell {
         self.textures.retain(|window, _| live.contains(window));
         self.popups = popups;
 
-        let desired = self.focused_tab().and_then(external_window_id);
+        // Dialogs are toplevels with a parent: they never get a tab and are
+        // drawn centered over the owning tab. Nested dialogs attach to the
+        // nearest ordinary toplevel.
+        let mut dialogs: HashMap<u64, Vec<DialogInfo>> = HashMap::new();
+        for window in &windows {
+            if !window.dialog || window.popup || window.generation == 0 {
+                continue;
+            }
+            let mut parent = window.parent;
+            let mut depth = 0;
+            while let Some(id) = parent {
+                let Some(info) = by_id.get(&id) else {
+                    parent = None;
+                    break;
+                };
+                if !info.popup && !info.dialog {
+                    break;
+                }
+                parent = info.parent;
+                depth += 1;
+                if depth > 16 {
+                    parent = None;
+                    break;
+                }
+            }
+            let Some(root) = parent else {
+                continue;
+            };
+            if !by_id
+                .get(&root)
+                .is_some_and(|info| !info.popup && !info.dialog)
+            {
+                continue;
+            }
+            if !visible_windows.contains(&root) {
+                continue;
+            }
+            dialogs.entry(root).or_default().push(DialogInfo {
+                id: window.id,
+                modal: window.modal,
+            });
+        }
+        for list in dialogs.values_mut() {
+            list.sort_by_key(|dialog| dialog.id);
+        }
+        for dialog in dialogs.values().flatten() {
+            let Some(window) = windows.iter().find(|window| window.id == dialog.id) else {
+                continue;
+            };
+            let current = self.textures.get(&window.id).map(|entry| entry.generation);
+            if current == Some(window.generation) {
+                continue;
+            }
+            if let Ok(Some(frame)) = session.client().frame(window.id) {
+                self.upload_frame(ctx, window.id, frame);
+            }
+        }
+        self.dialogs = dialogs;
+
+        let desired = self
+            .focused_tab()
+            .and_then(external_window_id)
+            .map(|base| self.keyboard_target(base));
         if desired != self.input_focus {
             if let Some(previous) = self.input_focus {
                 if self.ime_composing {
@@ -2250,11 +2329,25 @@ impl Shell {
     }
 
     fn keyboard_target(&self, base: u64) -> u64 {
-        self.popups
-            .get(&base)
-            .and_then(|popups| popups.iter().rev().find(|popup| popup.grabbed))
-            .map(|popup| popup.id)
-            .unwrap_or(base)
+        let mut window = base;
+        for _ in 0..16 {
+            if let Some(popup) = self
+                .popups
+                .get(&window)
+                .and_then(|popups| popups.iter().rev().find(|popup| popup.grabbed))
+            {
+                return popup.id;
+            }
+            let Some(dialog) = self
+                .dialogs
+                .get(&window)
+                .and_then(|dialogs| dialogs.iter().rev().find(|dialog| dialog.modal))
+            else {
+                break;
+            };
+            window = dialog.id;
+        }
+        window
     }
 
     fn pointer_target(
@@ -2264,34 +2357,92 @@ impl Shell {
         position: egui::Pos2,
     ) -> Option<(u64, f64, f64)> {
         let (image, scale) = self.window_layout(base, pane);
-        let popups = self.popups.get(&base);
-        if let Some(popups) = popups {
-            if let Some(grabbed) = popups.iter().rev().find(|popup| popup.grabbed) {
-                let rect = self.popup_rect(grabbed, image, scale);
-                return Some((
-                    grabbed.id,
-                    ((position.x - rect.left()) / scale) as f64,
-                    ((position.y - rect.top()) / scale) as f64,
-                ));
-            }
-            for popup in popups.iter().rev() {
-                let rect = self.popup_rect(popup, image, scale);
+        self.hit_window(base, image, scale, position, 0)
+    }
+
+    /// Resolve the window under `position`, honoring dialogs and menus.
+    /// Returns the window and surface-local coordinates.
+    fn hit_window(
+        &self,
+        window: u64,
+        image: Rect,
+        scale: f32,
+        position: egui::Pos2,
+        depth: usize,
+    ) -> Option<(u64, f64, f64)> {
+        if depth > 16 || scale <= 0.0 {
+            return None;
+        }
+        // Dialogs sit above their parent, and their menus above them.
+        if let Some(dialogs) = self.dialogs.get(&window) {
+            for dialog in dialogs.iter().rev() {
+                let (width, height) = self
+                    .textures
+                    .get(&dialog.id)
+                    .map(|entry| entry.size)
+                    .unwrap_or((0, 0));
+                if width == 0 || height == 0 {
+                    continue;
+                }
+                let rect = Rect::from_center_size(
+                    image.center(),
+                    vec2(width as f32 * scale, height as f32 * scale),
+                );
+                if let Some(hit) = self.hit_popup(dialog.id, rect, scale, position) {
+                    return Some(hit);
+                }
                 if rect.contains(position) {
                     return Some((
-                        popup.id,
+                        dialog.id,
                         ((position.x - rect.left()) / scale) as f64,
                         ((position.y - rect.top()) / scale) as f64,
                     ));
                 }
             }
+            // A modal dialog swallows input outside its own rectangle.
+            if dialogs.iter().any(|dialog| dialog.modal) {
+                return None;
+            }
+        }
+        if let Some(hit) = self.hit_popup(window, image, scale, position) {
+            return Some(hit);
         }
         image.contains(position).then(|| {
             (
-                base,
+                window,
                 ((position.x - image.left()) / scale) as f64,
                 ((position.y - image.top()) / scale) as f64,
             )
         })
+    }
+
+    fn hit_popup(
+        &self,
+        window: u64,
+        image: Rect,
+        scale: f32,
+        position: egui::Pos2,
+    ) -> Option<(u64, f64, f64)> {
+        let popups = self.popups.get(&window)?;
+        if let Some(grabbed) = popups.iter().rev().find(|popup| popup.grabbed) {
+            let rect = self.popup_rect(grabbed, image, scale);
+            return Some((
+                grabbed.id,
+                ((position.x - rect.left()) / scale) as f64,
+                ((position.y - rect.top()) / scale) as f64,
+            ));
+        }
+        for popup in popups.iter().rev() {
+            let rect = self.popup_rect(popup, image, scale);
+            if rect.contains(position) {
+                return Some((
+                    popup.id,
+                    ((position.x - rect.left()) / scale) as f64,
+                    ((position.y - rect.top()) / scale) as f64,
+                ));
+            }
+        }
+        None
     }
 
     fn queue_modifier_changes(
@@ -2550,6 +2701,26 @@ impl Shell {
             .unwrap_or_default()
     }
 
+    fn dialog_views(&self, window: u64) -> Vec<DialogView> {
+        self.dialogs
+            .get(&window)
+            .map(|dialogs| {
+                dialogs
+                    .iter()
+                    .filter_map(|dialog| {
+                        let entry = self.textures.get(&dialog.id)?;
+                        Some(DialogView {
+                            texture: entry.texture.id(),
+                            size: entry.size,
+                            modal: dialog.modal,
+                            popups: self.popup_views(dialog.id),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn panes(&self, area: Rect) -> Vec<PaneView> {
         let Some(layout) = self.active_browser().layout() else {
             return Vec::new();
@@ -2575,12 +2746,14 @@ impl Shell {
                         let window = window_id.map(|id| id.0);
                         let texture = window.and_then(|id| self.textures.get(&id));
                         let popups = window.map(|id| self.popup_views(id)).unwrap_or_default();
+                        let dialogs = window.map(|id| self.dialog_views(id)).unwrap_or_default();
                         PaneContent::External {
                             url: url.clone(),
                             texture: texture.map(|entry| entry.texture.id()),
                             size: texture.map(|entry| entry.size).unwrap_or((0, 0)),
                             closed: self.closed_tabs.contains(&tab.id),
                             popups,
+                            dialogs,
                             browser: *browser,
                             environment_app: environment_app.is_some(),
                         }
@@ -3568,8 +3741,9 @@ fn draw_page(
             size,
             closed: false,
             popups,
+            dialogs,
             ..
-        } => draw_texture_page(ui, rect, *texture, *size, popups),
+        } => draw_texture_page(ui, rect, *texture, *size, popups, dialogs),
         PaneContent::External {
             url,
             closed: true,
@@ -3612,6 +3786,7 @@ fn draw_texture_page(
     texture: egui::TextureId,
     size: (u32, u32),
     popups: &[PopupView],
+    dialogs: &[DialogView],
 ) {
     ui.painter()
         .rect_filled(rect, CornerRadius::ZERO, Color32::BLACK);
@@ -3627,6 +3802,32 @@ fn draw_texture_page(
     let image_rect = Rect::from_center_size(rect.center(), image_size);
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     ui.painter().image(texture, image_rect, uv, Color32::WHITE);
+    draw_popups(ui, image_rect, scale, popups);
+    for dialog in dialogs {
+        if dialog.size.0 == 0 || dialog.size.1 == 0 {
+            continue;
+        }
+        let dialog_rect = Rect::from_center_size(
+            image_rect.center(),
+            vec2(dialog.size.0 as f32 * scale, dialog.size.1 as f32 * scale),
+        );
+        if dialog.modal {
+            ui.painter().rect_filled(
+                image_rect,
+                CornerRadius::ZERO,
+                Color32::from_black_alpha(110),
+            );
+        }
+        ui.painter()
+            .rect_filled(dialog_rect, CornerRadius::ZERO, theme::panel());
+        ui.painter()
+            .image(dialog.texture, dialog_rect, uv, Color32::WHITE);
+        draw_popups(ui, dialog_rect, scale, &dialog.popups);
+    }
+}
+
+fn draw_popups(ui: &mut Ui, image_rect: Rect, scale: f32, popups: &[PopupView]) {
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     for popup in popups {
         if popup.size.0 == 0 || popup.size.1 == 0 {
             continue;

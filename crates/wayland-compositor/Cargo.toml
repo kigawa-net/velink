@@ -17,4 +17,4 @@ wayland-protocols = { version = "0.32", features = ["server"] }
 [dev-dependencies]
 tempfile = "=3.27.0"
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }

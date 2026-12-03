@@ -64,6 +64,13 @@ pub struct WindowInfo {
     pub popup: bool,
     /// An xdg_popup grab is active (menus take keyboard focus).
     pub grabbed: bool,
+    /// The toplevel is a dialog transient for `parent` (xdg-dialog aware apps
+    /// or any plain child toplevel). Dialogs are not tabs.
+    #[serde(default)]
+    pub dialog: bool,
+    /// The dialog asked to be modal: input goes to it until it closes.
+    #[serde(default)]
+    pub modal: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
@@ -706,6 +713,8 @@ mod tests {
                     y: 0,
                     popup: false,
                     grabbed: false,
+                    dialog: false,
+                    modal: false,
                 }],
             };
             write_message(&mut stream, &response, &[]).unwrap();
