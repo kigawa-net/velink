@@ -770,7 +770,7 @@ async fn protocol(
     url: String,
     credentials: Option<Credentials>,
     state: State,
-    mut input: mpsc::Receiver<Vec<u8>>,
+    input: mpsc::Receiver<Vec<u8>>,
     requests: mpsc::Sender<Vec<u8>>,
 ) -> Result<()> {
     let (mut stream, transport) = tokio::io::duplex(256 * 1024);
@@ -1387,7 +1387,7 @@ mod tests {
             server.write_all(&init).await.unwrap();
             let mut request = [0u8; 10];
             server.read_exact(&mut request).await.unwrap();
-            assert_eq!(&request, &update_request(1280, 720, false));
+            assert_eq!(request.as_slice(), update_request(1280, 720, false));
             // Close: the viewer must surface the disconnect.
         });
         let state = Arc::new(Mutex::new(Shared {
@@ -1419,7 +1419,10 @@ mod tests {
             server.read_exact(&mut version).await.unwrap();
             server.write_all(&[1, 2]).await.unwrap();
         });
-        let error = handshake(&mut client, None).await.unwrap_err();
+        let error = match handshake(&mut client, None).await {
+            Err(error) => error,
+            Ok(_) => panic!("handshake should fail without a VNC password"),
+        };
         assert!(error.to_string().contains("VELINK_VNC_PASSWORD"));
         fake.abort();
     }
