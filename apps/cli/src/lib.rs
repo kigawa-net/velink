@@ -125,6 +125,13 @@ pub enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Copy a file or directory between the host and an application storage mount.
+    Cp {
+        /// Host path, or `application:/mount/path`.
+        source: String,
+        /// Host path, or `application:/mount/path`.
+        destination: String,
+    },
     /// Restore a previous velink.lock from history.
     Rollback {
         /// History entry (file stem). Defaults to the newest.
@@ -307,6 +314,10 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
             all,
             dry_run,
         } => recreate(&cli.dir, application.as_deref(), all, dry_run),
+        Command::Cp {
+            source,
+            destination,
+        } => cp(&cli.dir, &source, &destination),
         Command::Rollback { to } => rollback(&cli.dir, to),
         Command::Export {
             file,
@@ -1129,6 +1140,186 @@ fn recreate_with(
         "recreate",
         &format!("recreated {}", targets.join(", ")),
     );
+    Ok(())
+}
+
+/// Copy a file or directory between the host and an application's declared
+/// storage mount. The container path is never interpreted as a host path, so
+/// `..` and symlinks cannot escape the mount.
+fn cp(dir: &Path, source: &str, destination: &str) -> Result<(), CliError> {
+    let environment = Environment::load(dir)?;
+    let source_app = split_app_path(&environment, source);
+    let destination_app = split_app_path(&environment, destination);
+    let (application, container, incoming) = match (source_app, destination_app) {
+        (Some((application, container)), None) => (application, container, false),
+        (None, Some((application, container))) => (application, container, true),
+        (Some(_), Some(_)) => {
+            return Err(CliError::Message(
+                "copying between applications is not supported".to_owned(),
+            ));
+        }
+        (None, None) => {
+            return Err(CliError::Message(
+                "one side must be application:/mount/path".to_owned(),
+            ));
+        }
+    };
+
+    let resolved = environment.resolve(&application)?;
+    let path = normalize_container_path(&container);
+    let mount = find_storage_mount(&resolved.mounts, &path)?;
+    let relative = storage_relative(mount, &path);
+    let app_path = join_within(&mount.host, relative)?;
+    reject_symlink_components(&mount.host, relative)?;
+
+    if incoming {
+        let host_path = PathBuf::from(source);
+        copy_path(&host_path, &app_path)?;
+        println!("copied {} -> {}:{}", host_path.display(), application, path);
+    } else {
+        let host_path = PathBuf::from(destination);
+        copy_path(&app_path, &host_path)?;
+        println!("copied {}:{} -> {}", application, path, host_path.display());
+    }
+    velink_env::audit_log(dir, "cp", &format!("{source} -> {destination}"));
+    Ok(())
+}
+
+/// `application:/mount/path` when the prefix names a workspace application.
+fn split_app_path(environment: &Environment, value: &str) -> Option<(String, String)> {
+    let (application, path) = value.split_once(':')?;
+    environment.application(application)?;
+    Some((application.to_owned(), path.to_owned()))
+}
+
+fn normalize_container_path(path: &str) -> String {
+    let mut parts = Vec::new();
+    for component in path.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            component => parts.push(component),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+fn find_storage_mount<'a>(
+    mounts: &'a [velink_env::MountPlan],
+    path: &str,
+) -> Result<&'a velink_env::MountPlan, CliError> {
+    mounts
+        .iter()
+        .filter(|mount| {
+            let base = mount.container.trim_end_matches('/');
+            !base.is_empty() && (path == base || path.starts_with(&format!("{base}/")))
+        })
+        .max_by_key(|mount| mount.container.len())
+        .ok_or_else(|| {
+            CliError::Message(format!(
+                "{path} is not inside a declared storage mount (mounts: {})",
+                mounts
+                    .iter()
+                    .map(|mount| mount.container.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        })
+}
+
+fn storage_relative<'a>(mount: &velink_env::MountPlan, path: &'a str) -> &'a str {
+    let base = mount.container.trim_end_matches('/');
+    path.strip_prefix(base)
+        .unwrap_or("")
+        .trim_start_matches('/')
+}
+
+fn join_within(base: &Path, relative: &str) -> Result<PathBuf, CliError> {
+    use std::path::Component;
+
+    let mut result = base.to_path_buf();
+    for component in Path::new(relative).components() {
+        match component {
+            Component::Normal(part) => result.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if result == base || !result.starts_with(base) {
+                    return Err(CliError::Message(
+                        "path escapes the storage mount".to_owned(),
+                    ));
+                }
+                result.pop();
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(CliError::Message(
+                    "path must be relative to the storage mount".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Refuse to traverse a symlink inside an application mount. This prevents a
+/// crafted layer from turning `app:/config/out` into a host path.
+fn reject_symlink_components(base: &Path, relative: &str) -> Result<(), CliError> {
+    use std::path::Component;
+
+    let mut current = base.to_path_buf();
+    for component in Path::new(relative).components() {
+        let Component::Normal(part) = component else {
+            continue;
+        };
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(CliError::Message(format!(
+                    "refusing to follow symlink {}",
+                    current.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(CliError::Io(error)),
+        }
+    }
+    Ok(())
+}
+
+fn copy_path(source: &Path, destination: &Path) -> Result<(), CliError> {
+    let metadata = std::fs::symlink_metadata(source)?;
+    if metadata.file_type().is_symlink() {
+        return Err(CliError::Message(format!(
+            "refusing to copy symlink {}",
+            source.display()
+        )));
+    }
+    if metadata.is_dir() {
+        std::fs::create_dir_all(destination)?;
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            copy_path(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+    } else if metadata.is_file() {
+        let destination = if destination.is_dir() {
+            destination.join(source.file_name().unwrap_or_default())
+        } else {
+            destination.to_path_buf()
+        };
+        if let Some(parent) = destination.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::copy(source, &destination)?;
+    } else {
+        return Err(CliError::Message(format!(
+            "unsupported file type: {}",
+            source.display()
+        )));
+    }
     Ok(())
 }
 
@@ -2471,6 +2662,115 @@ mod tests {
         lock(directory.path()).unwrap();
         let environment = Environment::load(directory.path()).unwrap();
         assert!(environment.signature_requirements().is_err());
+    }
+
+    #[test]
+    fn cp_parses_source_and_destination() {
+        let cli = Cli::try_parse_from(["velink", "cp", "note.txt", "editor:/workspace/note.txt"])
+            .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Cp {
+                source,
+                destination,
+            } if source == "note.txt" && destination == "editor:/workspace/note.txt"
+        ));
+    }
+
+    #[test]
+    fn cp_moves_files_between_host_and_app_storage() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("cp".to_owned())).unwrap();
+        apply(workspace.path(), false).unwrap();
+
+        let host = workspace.path().join("note.txt");
+        std::fs::write(&host, "hello").unwrap();
+        cp(
+            workspace.path(),
+            &host.to_string_lossy(),
+            "editor:/workspace/note.txt",
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("data/editor/workspace/note.txt"))
+                .unwrap(),
+            "hello"
+        );
+
+        let out = workspace.path().join("out.txt");
+        cp(
+            workspace.path(),
+            "editor:/workspace/note.txt",
+            &out.to_string_lossy(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(out).unwrap(), "hello");
+    }
+
+    #[test]
+    fn cp_copies_directory_trees() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("cp".to_owned())).unwrap();
+        apply(workspace.path(), false).unwrap();
+        let source = workspace.path().join("tree");
+        std::fs::create_dir_all(source.join("nested")).unwrap();
+        std::fs::write(source.join("nested/file.txt"), "deep").unwrap();
+
+        cp(
+            workspace.path(),
+            &source.to_string_lossy(),
+            "editor:/workspace/tree",
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(
+                workspace
+                    .path()
+                    .join("data/editor/workspace/tree/nested/file.txt")
+            )
+            .unwrap(),
+            "deep"
+        );
+    }
+
+    #[test]
+    fn cp_rejects_paths_outside_declared_mounts() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("cp".to_owned())).unwrap();
+        apply(workspace.path(), false).unwrap();
+        let error = cp(workspace.path(), "note.txt", "editor:/opt/note.txt").unwrap_err();
+        assert!(matches!(error, CliError::Message(_)), "{error:?}");
+    }
+
+    #[test]
+    fn cp_rejects_symlinks_inside_app_storage() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("cp".to_owned())).unwrap();
+        apply(workspace.path(), false).unwrap();
+        let link = workspace.path().join("data/editor/workspace/link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", &link).unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(&link, "not a symlink on this platform").unwrap();
+
+        let out = workspace.path().join("leak.txt");
+        let error = cp(
+            workspace.path(),
+            "editor:/workspace/link",
+            &out.to_string_lossy(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, CliError::Message(_)), "{error:?}");
+    }
+
+    #[test]
+    fn cp_rejects_unknown_applications() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("cp".to_owned())).unwrap();
+        apply(workspace.path(), false).unwrap();
+        // `missing:` is not an application, so both sides look like host paths.
+        let error = cp(workspace.path(), "note.txt", "missing:/workspace/x").unwrap_err();
+        assert!(matches!(error, CliError::Message(_)), "{error:?}");
     }
 
     #[test]

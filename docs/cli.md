@@ -186,6 +186,23 @@ spec:
 値を一切含みません。宣言の変更は `verify` の差分（`env`）として検出し、
 Level 2 の判定にも反映します。
 
+### 5c. ファイルの受け渡し
+
+```sh
+velink cp ./document.pdf editor:/workspace/document.pdf
+velink cp editor:/workspace/result.csv ./result.csv
+velink cp ./assets editor:/workspace/assets
+```
+
+ホストとアプリケーションの保存層の間でファイル・ディレクトリをコピーします（NA-11 の
+保存層部分）。コピー先・コピー元の `app:/mount/path` は、Manifest の `spec.storage` で
+宣言したマウントの中だけを指定できます。
+
+- ディレクトリは再帰的にコピーする。既存ディレクトリへは内容をマージする
+- ファイルのコピー先が既存ディレクトリなら、その中へ同じファイル名で置く
+- マウント外のパス、`..` による脱出、マウント内のシンボリックリンクは拒否する
+- コピーは監査ログに記録する
+
 ### 6. スナップショット
 
 ```sh
