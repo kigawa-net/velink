@@ -61,6 +61,10 @@ pub enum Command {
         /// Return immediately instead of waiting for the application.
         #[arg(long)]
         detach: bool,
+        /// Print what would launch without spawning anything. Environment
+        /// values are never displayed, only names and sources.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Stop running containers for an application.
     Stop {
@@ -278,7 +282,8 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
         Command::Run {
             application,
             detach,
-        } => run(&cli.dir, &application, detach),
+            dry_run,
+        } => run(&cli.dir, &application, detach, dry_run),
         Command::Stop {
             application,
             all,
@@ -696,8 +701,11 @@ fn apply(dir: &Path, dry_run: bool) -> Result<(), CliError> {
     Ok(())
 }
 
-fn run(dir: &Path, application: &str, detach: bool) -> Result<(), CliError> {
+fn run(dir: &Path, application: &str, detach: bool, dry_run: bool) -> Result<(), CliError> {
     let environment = Environment::load(dir)?;
+    if dry_run {
+        return run_dry(&environment, application);
+    }
     environment.apply()?;
     let resolved = environment.resolve(application)?;
 
@@ -763,6 +771,65 @@ fn run(dir: &Path, application: &str, detach: bool) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Print what `velink run` would launch without spawning anything,
+/// contacting any daemon, or creating directories. Environment values
+/// are never resolved or displayed, only names and sources (EC-12).
+fn run_dry(environment: &Environment, application: &str) -> Result<(), CliError> {
+    let resolved = environment.resolve(application)?;
+    let env = environment.env_declarations(application)?;
+    match resolved.runtime {
+        RuntimePlacement::LocalNative => {
+            if let Some(browser) = resolved.browser.as_deref() {
+                parse_browser(browser).ok_or_else(|| {
+                    CliError::Message(format!(
+                        "{application}: unknown browser {browser} (use firefox or chromium)"
+                    ))
+                })?;
+                println!("would run {application} (local-native browser {browser})");
+                println!("  url: {}", resolved.url);
+            } else if let Some(gui) = resolved.gui {
+                println!("would run {application} (local-native gui)");
+                println!("  program: {}", gui.program);
+                if !gui.args.is_empty() {
+                    println!("  args: {}", gui.args.join(" "));
+                }
+            } else {
+                return Err(CliError::Message(format!(
+                    "{application}: set spec.browser or spec.gui for local-native applications"
+                )));
+            }
+        }
+        RuntimePlacement::LocalContainer => {
+            let image = resolved.image.clone().ok_or_else(|| {
+                CliError::Message(format!(
+                    "{application}: image is not pinned; set spec.image.digest and run velink lock"
+                ))
+            })?;
+            println!("would run {application} (local-container)");
+            println!("  image: {image}");
+            if !resolved.command.is_empty() {
+                println!("  command: {}", resolved.command.join(" "));
+            }
+            for mount in &resolved.mounts {
+                println!("  mount: {} -> {}", mount.host.display(), mount.container);
+            }
+        }
+        RuntimePlacement::Remote => {
+            return Err(CliError::Unsupported(format!(
+                "{application}: remote placement requires exkes, which is not configured"
+            )));
+        }
+    }
+    if !env.is_empty() {
+        let rendered: Vec<String> = env
+            .iter()
+            .map(|(name, source)| format!("{name}={source}"))
+            .collect();
+        println!("  env: {}", rendered.join(", "));
+    }
+    println!("dry run: nothing was started");
+    Ok(())
+}
 /// Run a manifest-declared host GUI program on the running compositor.
 /// Values from `spec.env` are resolved here and travel with the IPC
 /// request; the audit entry records only the application name.
@@ -2436,9 +2503,57 @@ mod tests {
                 .replace("  url: https://example.com\n", ""),
         )
         .unwrap();
-        let error = run(workspace.path(), "browser", true).unwrap_err();
+        let error = run(workspace.path(), "browser", true, false).unwrap_err();
         assert!(
             matches!(&error, CliError::Message(message) if message.contains("spec.browser or spec.gui")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn run_dry_run_prints_the_plan_without_spawning() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("dry".to_owned())).unwrap();
+        // A gui app whose compositor is absent: a real run would fail
+        // here, so success proves dry run contacts nothing.
+        let browser = workspace.path().join("applications/browser.yaml");
+        let text = fs::read_to_string(&browser).unwrap();
+        fs::write(
+            &browser,
+            text.replace("  browser: firefox\n  url: https://example.com\n", "")
+                + "  gui:\n    program: weston-terminal\n    args: [\"--font-size=12\"]\n  env:\n    - name: LOG_LEVEL\n      value: debug\n",
+        )
+        .unwrap();
+        lock(workspace.path()).unwrap();
+        run(workspace.path(), "browser", false, true).unwrap();
+
+        // A container app without Podman: same proof, plus image check.
+        let editor = workspace.path().join("applications/editor.yaml");
+        let text = fs::read_to_string(&editor).unwrap();
+        fs::write(
+            &editor,
+            text.replace(
+                "# digest: sha256:<64 hex characters>",
+                "digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+        )
+        .unwrap();
+        lock(workspace.path()).unwrap();
+        run(workspace.path(), "editor", false, true).unwrap();
+
+        // Unpinned images are refused even in dry runs.
+        let text = fs::read_to_string(&editor).unwrap();
+        fs::write(
+            &editor,
+            text.replace(
+                "digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "# digest: sha256:<64 hex characters>",
+            ),
+        )
+        .unwrap();
+        let error = run(workspace.path(), "editor", false, true).unwrap_err();
+        assert!(
+            matches!(&error, CliError::Message(message) if message.contains("not pinned")),
             "{error:?}"
         );
     }

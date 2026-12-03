@@ -118,7 +118,12 @@ Cosign が無い環境では検証できずエラーになります（見逃さ�
 ```sh
 velink run editor
 velink run browser --detach
+velink run editor --dry-run
 ```
+
+`--dry-run` は何も起動せず、何を起動するかをだけ表示します
+（イメージ、プログラム、引数、マウント、環境変数の名と出所）。
+環境変数の値は解決も表示もしません。CI での定義チェックに使えます。
 
 `run` は Manifest の `runtime.placement` に応じてバックエンドを選びます。
 

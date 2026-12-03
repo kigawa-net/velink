@@ -774,6 +774,23 @@ impl Environment {
         })
     }
 
+    /// Environment declarations as `(name, source)` without resolving
+    /// values. Used by dry runs and status output; secrets never appear
+    /// because sources (`literal`, `env:VAR`, `file:path`) carry no values.
+    pub fn env_declarations(&self, name: &str) -> Result<Vec<(String, String)>, EnvError> {
+        let loaded = self
+            .applications
+            .get(name)
+            .ok_or_else(|| EnvError::NotFound(format!("unknown application {name}")))?;
+        Ok(loaded
+            .manifest
+            .spec
+            .env
+            .iter()
+            .map(|var| (var.name.clone(), env_source(var)))
+            .collect())
+    }
+
     /// Environment values for `velink run`, resolved on this machine.
     ///
     /// Inline `value`s are taken as-is. `valueFrom.env` reads a host
