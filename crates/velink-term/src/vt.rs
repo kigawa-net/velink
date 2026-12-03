@@ -9,6 +9,9 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Attributes {
     pub bold: bool,
+    pub underline: bool,
+    pub inverse: bool,
+    pub strikethrough: bool,
     pub fg: crate::screen::Color,
     pub bg: crate::screen::Color,
 }
@@ -354,7 +357,13 @@ fn sgr_attributes(params: &[u16]) -> Attributes {
         match params[index] {
             0 => attrs = Attributes::default(),
             1 => attrs.bold = true,
+            4 => attrs.underline = true,
+            7 => attrs.inverse = true,
+            9 => attrs.strikethrough = true,
             22 => attrs.bold = false,
+            24 => attrs.underline = false,
+            27 => attrs.inverse = false,
+            29 => attrs.strikethrough = false,
             30..=37 => attrs.fg = Color::Indexed((params[index] - 30) as u8),
             90..=97 => attrs.fg = Color::Indexed((params[index] - 90 + 8) as u8),
             38 => {
@@ -530,11 +539,49 @@ mod tests {
                 Op::SetAttributes(Attributes {
                     bold: true,
                     fg: Color::Indexed(1),
-                    bg: Color::Default
+                    bg: Color::Default,
+                    ..Attributes::default()
                 }),
                 Op::Text('X'),
                 Op::SetAttributes(Attributes::default()),
                 Op::Text('Y'),
+            ]
+        );
+    }
+
+    #[test]
+    fn sgr_modifiers_parse_and_clear() {
+        // 4 underline, 7 inverse, 9 strikethrough in one sequence.
+        let ops = parse(b"\x1b[4;7;9mX");
+        assert_eq!(
+            ops,
+            vec![
+                Op::SetAttributes(Attributes {
+                    underline: true,
+                    inverse: true,
+                    strikethrough: true,
+                    ..Attributes::default()
+                }),
+                Op::Text('X'),
+            ]
+        );
+        // Individual off codes clear only their own flag.
+        let ops = parse(b"\x1b[4;7;9;24;27;29mX");
+        assert_eq!(
+            ops,
+            vec![Op::SetAttributes(Attributes::default()), Op::Text('X'),]
+        );
+        // Reset clears everything including modifiers.
+        assert_eq!(
+            parse(b"\x1b[4;7;9m\x1b[0m"),
+            vec![
+                Op::SetAttributes(Attributes {
+                    underline: true,
+                    inverse: true,
+                    strikethrough: true,
+                    ..Attributes::default()
+                }),
+                Op::SetAttributes(Attributes::default()),
             ]
         );
     }
@@ -549,14 +596,16 @@ mod tests {
                 Op::SetAttributes(Attributes {
                     bold: false,
                     fg: Color::Indexed(200),
-                    bg: Color::Default
+                    bg: Color::Default,
+                    ..Attributes::default()
                 }),
                 Op::Text('X'),
                 // Each sequence carries complete state: fg resets here.
                 Op::SetAttributes(Attributes {
                     bold: false,
                     fg: Color::Default,
-                    bg: Color::Rgb(10, 20, 30)
+                    bg: Color::Rgb(10, 20, 30),
+                    ..Attributes::default()
                 }),
                 Op::Text('Y'),
                 Op::SetAttributes(Attributes::default()),
@@ -581,7 +630,8 @@ mod tests {
                 Op::SetAttributes(Attributes {
                     bold: false,
                     fg: Color::Indexed(200),
-                    bg: Color::Indexed(22)
+                    bg: Color::Indexed(22),
+                    ..Attributes::default()
                 }),
                 Op::Text('X'),
                 Op::SetAttributes(Attributes::default()),

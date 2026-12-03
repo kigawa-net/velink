@@ -25,6 +25,9 @@ pub enum Color {
 pub struct Cell {
     pub ch: char,
     pub bold: bool,
+    pub underline: bool,
+    pub inverse: bool,
+    pub strikethrough: bool,
     pub fg: Color,
     pub bg: Color,
 }
@@ -34,6 +37,9 @@ impl Default for Cell {
         Self {
             ch: ' ',
             bold: false,
+            underline: false,
+            inverse: false,
+            strikethrough: false,
             fg: Color::Default,
             bg: Color::Default,
         }
@@ -338,6 +344,9 @@ impl Screen {
         *cell = Cell {
             ch,
             bold: self.attrs.bold,
+            underline: self.attrs.underline,
+            inverse: self.attrs.inverse,
+            strikethrough: self.attrs.strikethrough,
             fg: self.attrs.fg,
             bg: self.attrs.bg,
         };
@@ -623,6 +632,14 @@ mod tests {
         assert_eq!(line[0].fg, Color::Indexed(1));
         assert_eq!(line[0].ch, 'R');
         assert_eq!(line[1].fg, Color::Default);
+    }
+
+    #[test]
+    fn sgr_modifiers_land_on_cells() {
+        let screen = run("\x1b[4;7;9mU\x1b[0mN", 10, 5);
+        let line = screen.line(0).unwrap();
+        assert!(line[0].underline && line[0].inverse && line[0].strikethrough);
+        assert!(!line[1].underline && !line[1].inverse && !line[1].strikethrough);
     }
 
     #[test]

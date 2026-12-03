@@ -2931,46 +2931,103 @@ impl Shell {
             let mut run_fg = TermColor::Default;
             let mut run_bg = TermColor::Default;
             let mut run_bold = false;
-            let flush_run =
-                |col: &mut usize, run: &mut String, fg: TermColor, bg: TermColor, bold: bool| {
-                    if run.is_empty() {
-                        return;
-                    }
-                    let width = run.chars().count();
-                    let at = pos2(
-                        origin.x + *col as f32 * char_width,
-                        origin.y + row as f32 * row_height,
+            let mut run_underline = false;
+            let mut run_inverse = false;
+            let mut run_strike = false;
+            let flush_run = |col: &mut usize,
+                             run: &mut String,
+                             fg: TermColor,
+                             bg: TermColor,
+                             bold: bool,
+                             underline: bool,
+                             inverse: bool,
+                             strike: bool| {
+                if run.is_empty() {
+                    return;
+                }
+                let width = run.chars().count();
+                let at = pos2(
+                    origin.x + *col as f32 * char_width,
+                    origin.y + row as f32 * row_height,
+                );
+                let (fg, bg) = resolve_inverse(fg, bg, inverse);
+                if bg != TermColor::Default {
+                    painter.rect_filled(
+                        Rect::from_min_size(at, vec2(width as f32 * char_width, row_height)),
+                        CornerRadius::ZERO,
+                        ansi_color(bg, false),
                     );
-                    if bg != TermColor::Default {
-                        painter.rect_filled(
-                            Rect::from_min_size(at, vec2(width as f32 * char_width, row_height)),
-                            CornerRadius::ZERO,
-                            ansi_color(bg, false),
-                        );
-                    }
-                    painter.text(
-                        at,
-                        Align2::LEFT_TOP,
-                        std::mem::take(run),
-                        font_id.clone(),
-                        ansi_color(fg, bold),
+                }
+                let text_color = ansi_color(fg, bold);
+                painter.text(
+                    at,
+                    Align2::LEFT_TOP,
+                    std::mem::take(run),
+                    font_id.clone(),
+                    text_color,
+                );
+                let span = width as f32 * char_width;
+                if underline {
+                    painter.line_segment(
+                        [
+                            pos2(at.x, at.y + row_height - 2.0),
+                            pos2(at.x + span, at.y + row_height - 2.0),
+                        ],
+                        Stroke::new(1.0_f32, text_color),
                     );
-                    *col += width;
-                };
+                }
+                if strike {
+                    painter.line_segment(
+                        [
+                            pos2(at.x, at.y + row_height * 0.55),
+                            pos2(at.x + span, at.y + row_height * 0.55),
+                        ],
+                        Stroke::new(1.0_f32, text_color),
+                    );
+                }
+                *col += width;
+            };
             for cell in line.iter() {
                 if cell.ch == '\0' {
                     col += 1;
                     continue;
                 }
-                if cell.fg != run_fg || cell.bg != run_bg || cell.bold != run_bold {
-                    flush_run(&mut col, &mut run, run_fg, run_bg, run_bold);
+                if cell.fg != run_fg
+                    || cell.bg != run_bg
+                    || cell.bold != run_bold
+                    || cell.underline != run_underline
+                    || cell.inverse != run_inverse
+                    || cell.strikethrough != run_strike
+                {
+                    flush_run(
+                        &mut col,
+                        &mut run,
+                        run_fg,
+                        run_bg,
+                        run_bold,
+                        run_underline,
+                        run_inverse,
+                        run_strike,
+                    );
                     run_fg = cell.fg;
                     run_bg = cell.bg;
                     run_bold = cell.bold;
+                    run_underline = cell.underline;
+                    run_inverse = cell.inverse;
+                    run_strike = cell.strikethrough;
                 }
                 run.push(cell.ch);
             }
-            flush_run(&mut col, &mut run, run_fg, run_bg, run_bold);
+            flush_run(
+                &mut col,
+                &mut run,
+                run_fg,
+                run_bg,
+                run_bold,
+                run_underline,
+                run_inverse,
+                run_strike,
+            );
         }
 
         if focused && state.screen.is_live() {
@@ -3552,6 +3609,12 @@ fn evdev_button(button: PointerButton) -> u32 {
 }
 
 /// Standard 16-color ANSI palette on a dark background.
+/// Swap foreground and background when the inverse (SGR 7) attribute is
+/// set, so selection-like highlighting renders without extra state.
+fn resolve_inverse(fg: TermColor, bg: TermColor, inverse: bool) -> (TermColor, TermColor) {
+    if inverse { (bg, fg) } else { (fg, bg) }
+}
+
 fn ansi_color(color: TermColor, bold: bool) -> Color32 {
     const NORMAL: [[u8; 3]; 8] = [
         [128, 128, 128], // black as gray so it stays readable
@@ -4452,6 +4515,23 @@ mod tests {
         assert!(!ime_composing(&egui::ImeEvent::Disabled, true));
         assert!(ime_composing(&egui::ImeEvent::Enabled, true));
         assert!(!ime_composing(&egui::ImeEvent::Enabled, false));
+    }
+
+    #[test]
+    fn inverse_swaps_foreground_and_background() {
+        use velink_term::Color as TermColor;
+        assert_eq!(
+            resolve_inverse(TermColor::Indexed(1), TermColor::Indexed(2), true),
+            (TermColor::Indexed(2), TermColor::Indexed(1))
+        );
+        assert_eq!(
+            resolve_inverse(TermColor::Indexed(1), TermColor::Indexed(2), false),
+            (TermColor::Indexed(1), TermColor::Indexed(2))
+        );
+        assert_eq!(
+            resolve_inverse(TermColor::Default, TermColor::Default, true),
+            (TermColor::Default, TermColor::Default)
+        );
     }
 
     #[test]
