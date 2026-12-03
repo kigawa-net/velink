@@ -281,6 +281,8 @@ velink repair --strays
   望ましい状態として `velink.lock` を更新する
 - イメージ未固定・コンテナ CLI 不在・Remote 配置など、修復できないものは
   `unresolved` として表示し、終了コード 1 を返す
+- ホスト GUI アプリ（`spec.gui`）は再起動の対象外だが、プログラムが
+  見つからない場合はタイポとして `unresolved` にする
 
 `--dry-run` はディレクトリ作成・コンテナ起動・stray 停止を行わず、変更内容だけを表示します。
 
