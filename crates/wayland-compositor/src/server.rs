@@ -3,7 +3,7 @@
 //! Each committed toplevel buffer is copied into the shared window table and
 //! served to the shell over the Unix socket protocol.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
@@ -121,7 +121,14 @@ struct State {
     /// Last host clipboard generation announced to XWayland.
     x11_clipboard_generation: u64,
     /// Frame callbacks waiting for the next display tick.
-    pending_frame_callbacks: Vec<(Instant, WlCallback)>,
+    pending_frame_callbacks: Vec<(Instant, Option<u64>, WlCallback)>,
+    /// Windows the shell is not showing. They keep their last frame but do
+    /// not get copied or receive frame callbacks until shown again.
+    hidden: HashSet<u64>,
+    /// Most recent buffer per window. Smithay takes the buffer out of the
+    /// surface state on commit, so keep a handle for deferred capture when a
+    /// hidden window is shown again.
+    last_buffers: HashMap<u64, wl_buffer::WlBuffer>,
 }
 
 impl State {
@@ -369,6 +376,20 @@ impl State {
         self.capture_current(&wl_surface, id);
     }
 
+    /// Copy a whole buffer into the window table.
+    fn capture_buffer(&mut self, window_id: u64, buffer: &wl_buffer::WlBuffer) {
+        if let Ok(Some(captured)) = with_buffer_contents(buffer, copy_shm) {
+            self.shared.push_frame(
+                window_id,
+                captured.width,
+                captured.height,
+                captured.stride,
+                captured.format,
+                captured.pixels,
+            );
+        }
+    }
+
     fn capture_current(&mut self, surface: &WlSurface, window_id: u64) {
         let buffer = with_states(surface, |states| {
             match states
@@ -403,19 +424,55 @@ impl State {
         let time = self.time();
         let mut index = 0;
         while index < self.pending_frame_callbacks.len() {
-            if self.pending_frame_callbacks[index].0 <= now {
-                let (_, callback) = self.pending_frame_callbacks.swap_remove(index);
-                if callback.is_alive() {
-                    callback.done(time);
-                }
-            } else {
+            let (due, window, _) = self.pending_frame_callbacks[index];
+            if due > now {
                 index += 1;
+                continue;
+            }
+            if window.is_some_and(|id| self.hidden.contains(&id))
+                && now.duration_since(due) < HIDDEN_FRAME_INTERVAL
+            {
+                // Throttle hidden clients to ~1 Hz instead of 60 Hz. Clients
+                // that wait for the callback stay idle; ones that ignore it
+                // cannot pile up an unbounded queue. Showing the window
+                // releases everything at once.
+                index += 1;
+                continue;
+            }
+            let (_, _, callback) = self.pending_frame_callbacks.swap_remove(index);
+            if callback.is_alive() {
+                callback.done(time);
+            }
+        }
+    }
+
+    /// Replace the visible set. Newly shown windows get their latest buffer
+    /// captured at once so the shell does not wait for the next client commit.
+    fn show_windows(&mut self, windows: &[u64]) {
+        let visible: HashSet<u64> = windows.iter().copied().collect();
+        let mut shown = Vec::new();
+        for id in &visible {
+            if self.hidden.remove(id) {
+                shown.push(*id);
+            }
+        }
+        self.hidden = self
+            .surfaces
+            .values()
+            .copied()
+            .filter(|id| !visible.contains(id))
+            .collect();
+        for id in shown {
+            let buffer = self.last_buffers.get(&id).cloned();
+            if let Some(buffer) = buffer {
+                self.capture_buffer(id, &buffer);
             }
         }
     }
 
     fn drop_windows(&mut self, removed: &[u64]) {
         self.surfaces.retain(|_, window| !removed.contains(window));
+        self.hidden.retain(|id| !removed.contains(id));
         for id in removed {
             self.toplevels.remove(id);
             self.children.remove(id);
@@ -423,6 +480,7 @@ impl State {
         }
         self.x11_windows
             .retain(|_, window| !removed.contains(window));
+        self.last_buffers.retain(|id, _| !removed.contains(id));
     }
 
     fn read_client_clipboard(&mut self) {
@@ -861,7 +919,14 @@ impl CompositorHandler for State {
             }
         }
         if let Some(window_id) = window_id {
+            if let BufferState::New(buffer) = &assignment {
+                self.last_buffers.insert(window_id, buffer.clone());
+            }
+            // A hidden window keeps its last frame; skip the copy until the
+            // shell shows it again (`show_windows` captures then).
+            let hidden = self.hidden.contains(&window_id) && self.shared.has_frame(window_id);
             match assignment {
+                BufferState::New(_) if hidden => {}
                 BufferState::New(buffer) => {
                     let size = buffer_size(&buffer);
                     let needs_full = size.is_none_or(|(width, height)| {
@@ -921,7 +986,8 @@ impl CompositorHandler for State {
                 .frame_callbacks
                 .drain(..)
             {
-                self.pending_frame_callbacks.push((due, callback));
+                self.pending_frame_callbacks
+                    .push((due, window_id, callback));
             }
         });
 
@@ -955,6 +1021,9 @@ enum BufferState {
 
 /// Display tick used to pace client frame callbacks (~60 Hz).
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Hidden windows still get frame callbacks, but only this often.
+const HIDDEN_FRAME_INTERVAL: Duration = Duration::from_millis(1000);
 
 struct CapturedFrame {
     /// Full surface size in pixels.
@@ -1296,6 +1365,8 @@ fn run(
         pending_x11_buffers: HashMap::new(),
         x11_clipboard_generation: 0,
         pending_frame_callbacks: Vec::new(),
+        hidden: HashSet::new(),
+        last_buffers: HashMap::new(),
     };
     let socket = match socket_name.as_deref() {
         Some(name) => ListeningSocket::bind(name),
@@ -1442,6 +1513,7 @@ fn run(
                     y,
                 } => state.touch(window, slot, phase, x, y),
                 CompositorCommand::PointerLeave { window } => state.pointer_leave(window),
+                CompositorCommand::SetVisible { windows } => state.show_windows(&windows),
             }
         }
 

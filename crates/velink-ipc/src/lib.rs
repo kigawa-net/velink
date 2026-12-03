@@ -215,6 +215,11 @@ pub enum Request {
         #[serde(default)]
         full: bool,
     },
+    /// Tell the compositor which windows are on screen. Hidden windows keep
+    /// their last frame but stop receiving frame callbacks and new copies.
+    SetVisible {
+        windows: Vec<u64>,
+    },
     Resize {
         window: u64,
         width: u32,
@@ -499,6 +504,13 @@ impl Client {
             }
             other => Err(unexpected(&other)),
         }
+    }
+
+    /// Replace the set of windows currently on screen.
+    pub fn set_visible(&mut self, windows: &[u64]) -> io::Result<()> {
+        expect_ok(self.request(&Request::SetVisible {
+            windows: windows.to_vec(),
+        })?)
     }
 
     pub fn resize(&mut self, window: u64, width: u32, height: u32) -> io::Result<()> {

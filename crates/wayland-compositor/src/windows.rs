@@ -71,6 +71,10 @@ pub enum CompositorCommand {
     PointerLeave {
         window: u64,
     },
+    /// Windows currently on screen. Others stay mapped but idle.
+    SetVisible {
+        windows: Vec<u64>,
+    },
 }
 
 struct WindowEntry {
@@ -315,6 +319,13 @@ impl WindowTable {
         }
         window.latest = Some(frame);
         Some(window.generation)
+    }
+
+    /// Whether any frame has been captured for `id`.
+    pub fn has_frame(&self, id: u64) -> bool {
+        self.windows
+            .get(&id)
+            .is_some_and(|window| window.latest.is_some())
     }
 
     /// Whether a frame for `id` needs to cover the whole surface: no frame
@@ -931,6 +942,17 @@ impl Shared {
             region_height,
             data,
         );
+    }
+
+    pub fn set_visible(&self, windows: Vec<u64>) {
+        self.commands
+            .lock()
+            .expect("commands")
+            .push_back(CompositorCommand::SetVisible { windows });
+    }
+
+    pub fn has_frame(&self, id: u64) -> bool {
+        self.table.lock().expect("window table").has_frame(id)
     }
 
     pub fn remove_window(&self, id: u64) -> Vec<u64> {

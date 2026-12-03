@@ -137,6 +137,12 @@ pub struct Shell {
     window_tabs: HashMap<u64, TabId>,
     popups: HashMap<u64, Vec<PopupInfo>>,
     dialogs: HashMap<u64, Vec<DialogInfo>>,
+    /// Windows last reported to the compositor as on screen. `None` forces
+    /// the first report even when nothing is visible.
+    visible_windows: Option<HashSet<u64>>,
+    /// The visible set is re-sent periodically so a restarted compositor
+    /// relearns which windows are hidden.
+    next_visibility_check: f64,
     input_focus: Option<u64>,
     sent_modifiers: [bool; 4],
     /// An IME composition is in flight. While set, physical key events belong
@@ -242,6 +248,8 @@ impl Shell {
             settings_theme,
             settings_search,
             fullscreen: false,
+            visible_windows: None,
+            next_visibility_check: 0.0,
             pending_launches: HashMap::new(),
             closed_history: Vec::new(),
             audit: AuditLog::new(),
@@ -456,6 +464,8 @@ impl Shell {
         self.window_tabs.clear();
         self.popups.clear();
         self.dialogs.clear();
+        self.visible_windows = None;
+        self.next_visibility_check = 0.0;
         self.input_focus = None;
         self.sent_modifiers = [false; 4];
         self.pointer_inside = false;
@@ -2180,6 +2190,24 @@ impl Shell {
             }
         }
         self.dialogs = dialogs;
+
+        // Hidden tabs should not keep animating. Report the window set that
+        // is actually drawn (visible tab roots plus their popups/dialogs).
+        let mut roots = visible_windows.clone();
+        for (tab, window) in &bound {
+            if visible.contains(tab) {
+                roots.insert(*window);
+            }
+        }
+        let shown = shown_windows(&windows, &roots);
+        if self.visible_windows.as_ref() != Some(&shown) || self.now >= self.next_visibility_check {
+            let mut ids: Vec<u64> = shown.iter().copied().collect();
+            ids.sort_unstable();
+            if session.client().set_visible(&ids).is_ok() {
+                self.visible_windows = Some(shown);
+                self.next_visibility_check = self.now + 2.0;
+            }
+        }
 
         let desired = self
             .focused_tab()
@@ -3973,6 +4001,34 @@ fn palette_input_label(mode: PaletteMode) -> &'static str {
 }
 
 /// Pick the pane edge nearest to the pointer for a tab drop.
+/// Every window drawn by showing `roots`: the roots themselves plus
+/// popups/dialogs whose parent chain reaches one of them.
+fn shown_windows(windows: &[velink_ipc::WindowInfo], roots: &HashSet<u64>) -> HashSet<u64> {
+    let parents: HashMap<u64, Option<u64>> = windows
+        .iter()
+        .map(|window| (window.id, window.parent))
+        .collect();
+    windows
+        .iter()
+        .filter(|window| {
+            let mut cursor = Some(window.id);
+            let mut steps = 0;
+            while let Some(id) = cursor {
+                if roots.contains(&id) {
+                    return true;
+                }
+                steps += 1;
+                if steps > 64 {
+                    break;
+                }
+                cursor = parents.get(&id).copied().flatten();
+            }
+            false
+        })
+        .map(|window| window.id)
+        .collect()
+}
+
 fn drop_zone(rect: Rect, position: egui::Pos2) -> (SplitAxis, bool) {
     let left = position.x - rect.left();
     let right = rect.right() - position.x;
@@ -4572,6 +4628,41 @@ fn draw_palette(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn window(id: u64, parent: Option<u64>) -> velink_ipc::WindowInfo {
+        velink_ipc::WindowInfo {
+            id,
+            launch: None,
+            title: String::new(),
+            width: 1,
+            height: 1,
+            generation: 1,
+            mapped: true,
+            parent,
+            x: 0,
+            y: 0,
+            popup: false,
+            grabbed: false,
+            dialog: false,
+            modal: false,
+        }
+    }
+
+    #[test]
+    fn shown_windows_follow_tab_roots_and_their_children() {
+        let windows = vec![
+            window(1, None),
+            window(2, None),
+            window(3, Some(1)),
+            window(4, Some(3)),
+            window(5, Some(2)),
+        ];
+        let roots = HashSet::from([1_u64]);
+        let shown = shown_windows(&windows, &roots);
+        assert_eq!(shown, HashSet::from([1, 3, 4]));
+        assert!(!shown.contains(&2));
+        assert!(!shown.contains(&5));
+    }
 
     #[test]
     fn tab_drop_zones_follow_the_nearest_pane_edge() {
