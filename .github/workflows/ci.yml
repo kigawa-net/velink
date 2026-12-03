@@ -14,8 +14,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
+      # macOS and Windows runners only exist on GitHub; Forgejo's runner would
+      # queue them forever.
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ github.server_url == 'https://github.com' && fromJSON('["ubuntu-latest", "windows-latest", "macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4

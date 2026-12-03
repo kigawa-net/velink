@@ -69,6 +69,8 @@ jobs:
 
   windows-installer:
     name: Windows installer
+    # Windows and macOS runners only exist on GitHub.
+    if: github.server_url == 'https://github.com'
     runs-on: windows-latest
     steps:
       - name: Check out source
@@ -111,6 +113,7 @@ jobs:
 
   macos-dmg:
     name: macOS dmg
+    if: github.server_url == 'https://github.com'
     runs-on: macos-latest
     steps:
       - name: Check out source
