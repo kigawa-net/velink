@@ -313,7 +313,7 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
             socket,
             application,
             command,
-        } => launch_host(socket.as_deref(), &application, &command),
+        } => launch_host(&cli.dir, socket.as_deref(), &application, &command),
         Command::Deploy { node } => Err(CliError::Unsupported(format!(
             "deploy --node {node} requires the exkes remote runtime, which is not configured"
         ))),
@@ -475,15 +475,23 @@ fn diff(dir: &Path) -> Result<(), CliError> {
 }
 
 fn launch_host(
+    dir: &Path,
     socket: Option<&Path>,
     application: &str,
     command: &[String],
 ) -> Result<(), CliError> {
     let socket = compositor_socket_path(socket)?;
-    launch_host_at(&socket, application, command)
+    launch_host_at(&socket, application, command, &[])?;
+    velink_env::audit_log(dir, "launch", &format!("launched {application}"));
+    Ok(())
 }
 
-fn launch_host_at(socket: &Path, application: &str, command: &[String]) -> Result<(), CliError> {
+fn launch_host_at(
+    socket: &Path,
+    application: &str,
+    command: &[String],
+    env: &[(String, String)],
+) -> Result<(), CliError> {
     let program = command
         .first()
         .ok_or_else(|| CliError::Message("launch requires a program".to_owned()))?;
@@ -494,7 +502,7 @@ fn launch_host_at(socket: &Path, application: &str, command: &[String]) -> Resul
         ))
     })?;
     let launch = client
-        .launch_host(application, program, &command[1..])
+        .launch_host(application, program, &command[1..], env)
         .map_err(|error| CliError::Message(format!("launch failed: {error}")))?;
     println!("launched {application} (launch {launch})");
     Ok(())
@@ -677,28 +685,35 @@ fn run(dir: &Path, application: &str, detach: bool) -> Result<(), CliError> {
 
     match resolved.runtime {
         RuntimePlacement::LocalNative => {
-            let browser = resolved
-                .browser
-                .as_deref()
-                .ok_or_else(|| CliError::Message(format!("{application}: browser is not set")))?;
-            let kind = parse_browser(browser).ok_or_else(|| {
-                CliError::Message(format!(
-                    "{application}: unknown browser {browser} (use firefox or chromium)"
-                ))
-            })?;
-            let mut spec = LaunchSpec::browser(kind, &resolved.url);
-            for (key, value) in environment.resolve_env(application)? {
-                spec = spec.with_env(key, value);
+            if let Some(browser) = resolved.browser.as_deref() {
+                let kind = parse_browser(browser).ok_or_else(|| {
+                    CliError::Message(format!(
+                        "{application}: unknown browser {browser} (use firefox or chromium)"
+                    ))
+                })?;
+                let mut spec = LaunchSpec::browser(kind, &resolved.url);
+                for (key, value) in environment.resolve_env(application)? {
+                    spec = spec.with_env(key, value);
+                }
+                let mut runtime = LocalNativeRuntime::new();
+                let process = runtime.create(&spec)?;
+                println!("started {application} (pid {})", process.id);
+                // The audit entry names the application only. Resolved
+                // environment values (secrets included) are never recorded.
+                velink_env::audit_log(dir, "run", &format!("started {application} (local-native)"));
+                if !detach {
+                    wait_for_exit(&mut runtime);
+                }
+                return Ok(());
             }
-            let mut runtime = LocalNativeRuntime::new();
-            let process = runtime.create(&spec)?;
-            println!("started {application} (pid {})", process.id);
-            // The audit entry names the application only. Resolved
-            // environment values (secrets included) are never recorded.
-            velink_env::audit_log(dir, "run", &format!("started {application} (local-native)"));
-            if !detach {
-                wait_for_exit(&mut runtime);
-            }
+            let Some(gui) = resolved.gui.clone() else {
+                return Err(CliError::Message(format!(
+                    "{application}: set spec.browser or spec.gui for local-native applications"
+                )));
+            };
+            // GUI programs run on the compositor's virtual display, so they
+            // go through IPC instead of a directly spawned process.
+            return run_gui(dir, application, &gui.program, &gui.args, None);
         }
         RuntimePlacement::LocalContainer => {
             let config = velink_runtime::ContainerConfig::from_env();
@@ -727,6 +742,31 @@ fn run(dir: &Path, application: &str, detach: bool) -> Result<(), CliError> {
             )));
         }
     }
+    Ok(())
+}
+
+/// Run a manifest-declared host GUI program on the running compositor.
+/// Values from `spec.env` are resolved here and travel with the IPC
+/// request; the audit entry records only the application name.
+fn run_gui(
+    dir: &Path,
+    application: &str,
+    program: &str,
+    args: &[String],
+    socket: Option<&Path>,
+) -> Result<(), CliError> {
+    let environment = Environment::load(dir)?;
+    let socket = compositor_socket_path(socket)?;
+    let env = environment.resolve_env(application)?;
+    launch_host_at(
+        &socket,
+        application,
+        &std::iter::once(program.to_owned())
+            .chain(args.iter().cloned())
+            .collect::<Vec<_>>(),
+        &env,
+    )?;
+    velink_env::audit_log(dir, "run", &format!("started {application} (gui)"));
     Ok(())
 }
 
@@ -1520,6 +1560,7 @@ fn assemble_report(
                 config_digest: None,
                 data_digest: None,
                 env: Vec::new(),
+                gui: None,
             });
         let running_names: Vec<String> = running
             .as_ref()
@@ -2069,6 +2110,7 @@ mod tests {
                     application: "terminal".into(),
                     program: "weston-terminal".into(),
                     args: vec!["--font-size=12".into()],
+                    env: vec![("LOG_LEVEL".into(), "debug".into())],
                 }
             );
             velink_ipc::write_message(&mut stream, &Response::Launched { launch: 7 }, &[]).unwrap();
@@ -2078,9 +2120,85 @@ mod tests {
             &socket,
             "terminal",
             &["weston-terminal".to_owned(), "--font-size=12".to_owned()],
+            &[("LOG_LEVEL".to_owned(), "debug".to_owned())],
         )
         .unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn run_gui_sends_program_args_and_env_through_ipc() {
+        use std::os::unix::net::UnixListener;
+        use velink_ipc::{Request, Response};
+
+        let workspace = tempfile::tempdir().unwrap();
+        fs::create_dir_all(workspace.path().join("applications")).unwrap();
+        fs::write(
+            workspace.path().join("workspace.yaml"),
+            "apiVersion: velink.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: gui\nspec:\n  applications:\n    - ref: applications/term.yaml\n",
+        )
+        .unwrap();
+        fs::write(
+            workspace.path().join("applications/term.yaml"),
+            "apiVersion: velink.io/v1alpha1\nkind: Application\nmetadata:\n  name: term\nspec:\n  runtime:\n    placement: local-native\n  gui:\n    program: weston-terminal\n    args: [\"--font-size=12\"]\n  env:\n    - name: LOG_LEVEL\n      value: debug\n",
+        )
+        .unwrap();
+        lock(workspace.path()).unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("test.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (request, payload): (Request, Vec<u8>) =
+                velink_ipc::read_message(&mut stream).unwrap();
+            assert!(payload.is_empty());
+            assert_eq!(
+                request,
+                Request::LaunchHost {
+                    application: "term".into(),
+                    program: "weston-terminal".into(),
+                    args: vec!["--font-size=12".into()],
+                    env: vec![("LOG_LEVEL".into(), "debug".into())],
+                }
+            );
+            velink_ipc::write_message(&mut stream, &Response::Launched { launch: 3 }, &[]).unwrap();
+        });
+
+        run_gui(
+            workspace.path(),
+            "term",
+            "weston-terminal",
+            &["--font-size=12".to_owned()],
+            Some(&socket),
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        // The audit entry names the application, never env values.
+        let audit = fs::read_to_string(workspace.path().join(".velink/audit.log")).unwrap();
+        assert!(audit.contains("\"event\":\"run\""));
+        assert!(audit.contains("started term (gui)"));
+    }
+
+    #[test]
+    fn run_rejects_local_native_without_browser_or_gui() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("plain".to_owned())).unwrap();
+        // The init template's browser app is stripped down to neither.
+        let browser = workspace.path().join("applications/browser.yaml");
+        let text = fs::read_to_string(&browser).unwrap();
+        fs::write(
+            &browser,
+            text.replace("  browser: firefox\n", "")
+                .replace("  url: https://example.com\n", ""),
+        )
+        .unwrap();
+        let error = run(workspace.path(), "browser", true).unwrap_err();
+        assert!(
+            matches!(&error, CliError::Message(message) if message.contains("spec.browser or spec.gui")),
+            "{error:?}"
+        );
     }
 
     #[test]

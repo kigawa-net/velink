@@ -121,11 +121,14 @@ pub enum Request {
     },
     /// Start a trusted host GUI command on the virtual display. The command
     /// runs with the compositor's WAYLAND_DISPLAY and appears as a normal
-    /// window/tab. This is not an isolation boundary.
+    /// window/tab. This is not an isolation boundary. Environment entries
+    /// travel with the request because the compositor spawns the process;
+    /// values are resolved by the sender (see spec.env).
     LaunchHost {
         application: String,
         program: String,
         args: Vec<String>,
+        env: Vec<(String, String)>,
     },
     /// IME composition result for a window. The compositor forwards it
     /// through the text-input protocol; windows without a text input
@@ -341,11 +344,13 @@ impl Client {
         application: &str,
         program: &str,
         args: &[String],
+        env: &[(String, String)],
     ) -> io::Result<u64> {
         match self.request(&Request::LaunchHost {
             application: application.to_owned(),
             program: program.to_owned(),
             args: args.to_vec(),
+            env: env.to_vec(),
         })? {
             Response::Launched { launch } => Ok(launch),
             Response::Error { message } => Err(io::Error::other(message)),
@@ -498,6 +503,7 @@ mod tests {
             application: "terminal".into(),
             program: "weston-terminal".into(),
             args: vec!["--font-size=12".into()],
+            env: vec![("LOG_LEVEL".into(), "debug".into())],
         };
         let mut bytes = Vec::new();
         write_message(&mut bytes, &request, &[]).unwrap();

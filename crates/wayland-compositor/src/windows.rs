@@ -496,11 +496,14 @@ impl Shared {
     /// Only `WAYLAND_DISPLAY` is pointed at the compositor; the rest of the
     /// process environment (including `XDG_RUNTIME_DIR`) is inherited. The
     /// command is not sandboxed, so callers must treat it as trusted.
+    /// Extra environment entries (for example resolved `spec.env`) are
+    /// applied after the display defaults.
     pub fn launch_host(
         &self,
         application: &str,
         program: &str,
         args: &[String],
+        env: &[(String, String)],
     ) -> io::Result<u64> {
         let display = self.wayland_display();
         if display.is_empty() {
@@ -510,12 +513,15 @@ impl Shared {
             let mut table = self.table.lock().expect("window table");
             table.request_launch()
         };
-        let spec = LaunchSpec::command(application, program, args.to_vec())
+        let mut spec = LaunchSpec::command(application, program, args.to_vec())
             .with_env("WAYLAND_DISPLAY", display)
             // Keep toolkits on the virtual display instead of silently
             // connecting to a host X11/Wayland session.
             .with_env("GDK_BACKEND", "wayland")
             .with_env("QT_QPA_PLATFORM", "wayland");
+        for (key, value) in env {
+            spec = spec.with_env(key, value);
+        }
         let created = self.runtime.lock().expect("runtime provider").create(&spec);
         match created {
             Ok(_) => {
@@ -779,12 +785,14 @@ mod tests {
     fn host_launches_run_with_the_virtual_display() {
         let directory = tempfile::tempdir().unwrap();
         let log = directory.path().join("display.txt");
+        let env_log = directory.path().join("env.txt");
         let stub = directory.path().join("app-stub");
         std::fs::write(
             &stub,
             format!(
-                "#!/bin/sh\nprintf '%s' \"$WAYLAND_DISPLAY\" > {}\n",
-                log.display()
+                "#!/bin/sh\nprintf '%s' \"$WAYLAND_DISPLAY\" > {}\nprintf '%s' \"$VELINK_TEST_GUI_ENV\" > {}\n",
+                log.display(),
+                env_log.display()
             ),
         )
         .unwrap();
@@ -797,7 +805,14 @@ mod tests {
         let shared = Shared::new();
         shared.set_wayland_display("wayland-99");
         let program = stub.to_string_lossy().into_owned();
-        let launch = shared.launch_host("terminal", &program, &[]).unwrap();
+        let launch = shared
+            .launch_host(
+                "terminal",
+                &program,
+                &[],
+                &[("VELINK_TEST_GUI_ENV".to_owned(), "from-ipc".to_owned())],
+            )
+            .unwrap();
         assert!(launch > 0);
 
         let mut reaped = 0;
@@ -815,6 +830,7 @@ mod tests {
         }
         assert_eq!(reaped, 1);
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "wayland-99");
+        assert_eq!(std::fs::read_to_string(&env_log).unwrap(), "from-ipc");
     }
 
     #[test]

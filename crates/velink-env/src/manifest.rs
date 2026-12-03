@@ -217,6 +217,17 @@ pub struct EnvVar {
     pub value_from: Option<EnvValueFrom>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuiSpec {
+    /// Trusted host program started on the compositor's virtual display.
+    /// Unlike containers this is not an isolation boundary; the program
+    /// runs with the user's privileges.
+    pub program: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApplicationSpec {
@@ -229,6 +240,11 @@ pub struct ApplicationSpec {
     /// Browser used by the `local-native` runtime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<String>,
+    /// Trusted host GUI program used by the `local-native` runtime when
+    /// `browser` is not set. Launched on the running compositor through
+    /// `velink run` (or ad hoc through `velink launch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gui: Option<GuiSpec>,
     /// Initial URL for a browser-backed application.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
@@ -457,6 +473,20 @@ pub fn load_application(
         }
     }
     validate_env(path, &manifest.spec)?;
+    if let Some(gui) = &manifest.spec.gui {
+        if gui.program.trim().is_empty() {
+            return Err(ManifestError::Invalid(format!(
+                "{}: spec.gui.program must not be empty",
+                path.display()
+            )));
+        }
+        if manifest.spec.browser.is_some() {
+            return Err(ManifestError::Invalid(format!(
+                "{}: set exactly one of spec.browser or spec.gui",
+                path.display()
+            )));
+        }
+    }
     Ok(manifest)
 }
 

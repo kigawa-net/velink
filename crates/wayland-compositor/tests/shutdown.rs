@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use velink_ipc::{Client, Request, Response};
 
-const IMAGE: &str = "example.com/editor@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const IMAGE: &str =
+    "example.com/editor@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 struct Compositor {
     child: Child,
@@ -58,10 +59,7 @@ impl Compositor {
                     return;
                 }
                 None => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "compositor exits after shutdown"
-                    );
+                    assert!(Instant::now() < deadline, "compositor exits after shutdown");
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
