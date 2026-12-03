@@ -405,9 +405,11 @@ compositor の起動方法を示して終了します。
 
 ## デスクトップアプリからの利用
 
-`velink-desktop containers [DIR]` でコンテナ実行基盤の GUI が開きます。
+`velink-desktop containers [DIR]` でブラウザ風ウィンドウのコンテナタブが開きます。
 ターミナルや CLI の別途インストールは不要で、デスクトップ版単体で使えます
-（配布物に CLI 機能を内蔵）。Workspace ディレクトリの入力・更新、
+（配布物に CLI 機能を内蔵）。フォルダ欄（アドレスバー）に Workspace ディレクトリを入れ、
+**Browse…**（macOS / Windows は OS 標準ダイアログ、Linux は zenity / kdialog が
+あれば利用可）でも選択できます。Workspace でないフォルダでは案内が表示されます。
 アプリケーションの一覧と状態表示、`Lock` / `Apply`、`Run` / `Stop` / `Logs` を
 備えます。実行・停止・ログ取得などの重い処理はワーカースレッドで行い、
 ウィンドウは固まりません。Workspace ディレクトリは設定ファイルの

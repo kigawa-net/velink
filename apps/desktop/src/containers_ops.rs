@@ -142,11 +142,7 @@ pub fn run_detached(dir: &Path, application: &str) -> OpsResult<String> {
                 }
                 let mut runtime = LocalNativeRuntime::new();
                 let process = runtime.create(&spec).map_err(message)?;
-                velink_env::audit_log(
-                    dir,
-                    "run",
-                    &format!("started {application} (local-native)"),
-                );
+                velink_env::audit_log(dir, "run", &format!("started {application} (local-native)"));
                 Ok(format!("started {application} (pid {})", process.id))
             } else if resolved.gui.is_some() {
                 Err(format!(

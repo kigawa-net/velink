@@ -1,11 +1,10 @@
 mod auth;
-mod containers_gui;
+mod browser_gui;
 mod containers_ops;
 mod endpoint;
-mod launcher_gui;
 mod platform;
 mod remote_client;
-mod settings_gui;
+mod theme;
 
 use velink_core::{BrowserKind, BrowserLaunch, launch_local_browser};
 
@@ -17,22 +16,17 @@ pub fn run() -> Result<(), String> {
         if args.next().is_some() {
             return Err("unexpected extra arguments".into());
         }
-        return open_settings();
+        return open_browser(browser_gui::BrowserPage::Settings, None);
     }
     if first.as_deref() == Some("containers") {
         let dir = args.next();
         if args.next().is_some() {
             return Err("unexpected extra arguments".into());
         }
-        return open_containers(dir);
+        return open_browser(browser_gui::BrowserPage::Containers, dir);
     }
     if first.is_none() {
-        return match launcher_gui::open()? {
-            Some(launcher_gui::LauncherChoice::Remote) => run_remote(None),
-            Some(launcher_gui::LauncherChoice::Containers) => open_containers(None),
-            Some(launcher_gui::LauncherChoice::Settings) => run_settings_then_connect(),
-            None => Ok(()),
-        };
+        return open_browser(browser_gui::BrowserPage::Remote, None);
     }
     if first.as_deref() == Some("remote") {
         let cli = args.next();
@@ -80,33 +74,26 @@ pub fn run() -> Result<(), String> {
 }
 
 /// Connect to a remote endpoint: explicit URL, else the saved endpoint,
-/// else the settings window (which connects on Save).
+/// else the browser window (which connects on Connect).
 fn run_remote(cli: Option<String>) -> Result<(), String> {
     let config = endpoint::default_config_path();
     let url = match endpoint::configured_endpoint(cli, config.as_deref())? {
         Some(url) => url,
-        None => match settings_gui::open(config.clone()) {
-            Ok(Some(url)) => url,
-            Ok(None) => return Ok(()),
-            Err(error) => {
-                eprintln!("velink: could not open settings: {error}");
-                endpoint::prompt(
-                    config.as_deref(),
-                    &mut std::io::stdin().lock(),
-                    &mut std::io::stdout(),
-                )?
-            }
+        None => match browser_gui::open(config.clone(), browser_gui::BrowserPage::Remote, None)? {
+            browser_gui::BrowserExit::Connect(url) => url,
+            browser_gui::BrowserExit::Closed => return Ok(()),
         },
     };
     connect_remote(&url, &config)
 }
 
-/// Always show the settings window; connect when it saves an endpoint.
-fn run_settings_then_connect() -> Result<(), String> {
+/// Open the browser window. When the user presses Connect, connect to the
+/// chosen endpoint with the remote viewer.
+fn open_browser(page: browser_gui::BrowserPage, dir: Option<String>) -> Result<(), String> {
     let config = endpoint::default_config_path();
-    match settings_gui::open(config.clone())? {
-        Some(url) => connect_remote(&url, &config),
-        None => Ok(()),
+    match browser_gui::open(config.clone(), page, dir)? {
+        browser_gui::BrowserExit::Connect(url) => connect_remote(&url, &config),
+        browser_gui::BrowserExit::Closed => Ok(()),
     }
 }
 
@@ -116,8 +103,7 @@ fn connect_remote(url: &str, config: &Option<std::path::PathBuf>) -> Result<(), 
         let cfg = auth::AuthConfig::from_environment(config.as_deref());
         let token_path = auth::token_path_from(config.clone())
             .ok_or("cannot determine the config directory for token.json")?;
-        let access_token =
-            auth::obtain_access_token(&cfg, &token_path, &mut std::io::stdout())?;
+        let access_token = auth::obtain_access_token(&cfg, &token_path, &mut std::io::stdout())?;
         Some(remote_client::Credentials {
             access_token,
             token_path: Some(token_path),
@@ -148,14 +134,14 @@ fn vnc_password_from(config: Option<&std::path::Path>) -> Option<String> {
     (!password.is_empty()).then_some(password)
 }
 
-/// Open the container platform window.
+/// Open the browser on the container platform tab.
 pub fn open_containers(dir: Option<String>) -> Result<(), String> {
     platform::enable_dpi_awareness();
-    containers_gui::open(endpoint::default_config_path(), dir).map(|_| ())
+    open_browser(browser_gui::BrowserPage::Containers, dir)
 }
 
-/// Open settings without starting a remote session.
+/// Open the browser on the settings tab.
 pub fn open_settings() -> Result<(), String> {
     platform::enable_dpi_awareness();
-    settings_gui::open(endpoint::default_config_path()).map(|_| ())
+    open_browser(browser_gui::BrowserPage::Settings, None)
 }
