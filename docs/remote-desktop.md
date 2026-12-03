@@ -166,12 +166,14 @@ GitHub Release の最新版から `velink_*.dmg` をダウンロードして開�
 成果物 `velink-macos-dmg` から取得できる。
 
 インストーラーは署名されていないため、初回起動時は Gatekeeper にブロックされる。
-`velink.app` を右クリック（または Control キーを押しながらクリック）→「開く」で起動する。
-またはターミナルで検疫属性を外す:
+署名なしアプリは macOS のバージョンによっては右クリック→「開く」でも
+「壊れているため開けません」と表示される。その場合はターミナルで検疫属性を外す:
 
 ```sh
-xattr -d com.apple.quarantine /Applications/velink.app
+xattr -cr /Applications/velink.app
 ```
+
+外した後に `velink.app` をダブルクリックで起動する。
 
 ### 接続先の設定
 
