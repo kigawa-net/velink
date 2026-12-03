@@ -119,6 +119,14 @@ pub enum Request {
         image: String,
         command: Vec<String>,
     },
+    /// Start a trusted host GUI command on the virtual display. The command
+    /// runs with the compositor's WAYLAND_DISPLAY and appears as a normal
+    /// window/tab. This is not an isolation boundary.
+    LaunchHost {
+        application: String,
+        program: String,
+        args: Vec<String>,
+    },
     /// IME composition result for a window. The compositor forwards it
     /// through the text-input protocol; windows without a text input
     /// ignore it.
@@ -327,6 +335,24 @@ impl Client {
         }
     }
 
+    /// Start a host GUI command on the compositor's virtual display.
+    pub fn launch_host(
+        &mut self,
+        application: &str,
+        program: &str,
+        args: &[String],
+    ) -> io::Result<u64> {
+        match self.request(&Request::LaunchHost {
+            application: application.to_owned(),
+            program: program.to_owned(),
+            args: args.to_vec(),
+        })? {
+            Response::Launched { launch } => Ok(launch),
+            Response::Error { message } => Err(io::Error::other(message)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     /// Fetch the latest committed frame, or `None` if the window is gone.
     pub fn frame(&mut self, window: u64) -> io::Result<Option<Frame>> {
         let (response, payload) = self.request_with_payload(&Request::GetFrame { window })?;
@@ -458,6 +484,20 @@ mod tests {
             application: "editor".into(),
             image: "example.com/editor@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
             command: vec!["/bin/editor".into()],
+        };
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, &request, &[]).unwrap();
+        let (decoded, payload): (Request, Vec<u8>) = read_message(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(decoded, request);
+        assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn host_launches_round_trip() {
+        let request = Request::LaunchHost {
+            application: "terminal".into(),
+            program: "weston-terminal".into(),
+            args: vec!["--font-size=12".into()],
         };
         let mut bytes = Vec::new();
         write_message(&mut bytes, &request, &[]).unwrap();

@@ -491,6 +491,47 @@ impl Shared {
         }
     }
 
+    /// Start a trusted host GUI command on the virtual display.
+    ///
+    /// Only `WAYLAND_DISPLAY` is pointed at the compositor; the rest of the
+    /// process environment (including `XDG_RUNTIME_DIR`) is inherited. The
+    /// command is not sandboxed, so callers must treat it as trusted.
+    pub fn launch_host(
+        &self,
+        application: &str,
+        program: &str,
+        args: &[String],
+    ) -> io::Result<u64> {
+        let display = self.wayland_display();
+        if display.is_empty() {
+            return Err(io::Error::other("Wayland display is not ready"));
+        }
+        let launch = {
+            let mut table = self.table.lock().expect("window table");
+            table.request_launch()
+        };
+        let spec = LaunchSpec::command(application, program, args.to_vec())
+            .with_env("WAYLAND_DISPLAY", display)
+            // Keep toolkits on the virtual display instead of silently
+            // connecting to a host X11/Wayland session.
+            .with_env("GDK_BACKEND", "wayland")
+            .with_env("QT_QPA_PLATFORM", "wayland");
+        let created = self.runtime.lock().expect("runtime provider").create(&spec);
+        match created {
+            Ok(_) => {
+                self.reap();
+                Ok(launch)
+            }
+            Err(error) => {
+                self.table
+                    .lock()
+                    .expect("window table")
+                    .cancel_launch(launch);
+                Err(io::Error::other(error.to_string()))
+            }
+        }
+    }
+
     pub fn open_window(&self) -> u64 {
         self.table.lock().expect("window table").open_window()
     }
@@ -732,6 +773,48 @@ mod tests {
             std::fs::File::open(&stub).unwrap().sync_all().unwrap()
         }
         stub
+    }
+
+    #[test]
+    fn host_launches_run_with_the_virtual_display() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("display.txt");
+        let stub = directory.path().join("app-stub");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$WAYLAND_DISPLAY\" > {}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::File::open(&stub).unwrap().sync_all().unwrap()
+        }
+        let shared = Shared::new();
+        shared.set_wayland_display("wayland-99");
+        let program = stub.to_string_lossy().into_owned();
+        let launch = shared.launch_host("terminal", &program, &[]).unwrap();
+        assert!(launch > 0);
+
+        let mut reaped = 0;
+        for _ in 0..100 {
+            reaped += shared
+                .runtime
+                .lock()
+                .expect("runtime provider")
+                .reap()
+                .len();
+            if reaped > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(reaped, 1);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "wayland-99");
     }
 
     #[test]

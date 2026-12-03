@@ -165,6 +165,16 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> 
                     message: error.to_string(),
                 },
             },
+            Request::LaunchHost {
+                application,
+                program,
+                args,
+            } => match shared.launch_host(&application, &program, &args) {
+                Ok(launch) => Response::Launched { launch },
+                Err(error) => Response::Error {
+                    message: error.to_string(),
+                },
+            },
             Request::Resize {
                 window,
                 width,

@@ -286,15 +286,24 @@ velink resume editor
 ファイルシステム状態は保持）・再開します（SS-04 / SS-05 の CLI 対応）。
 `stop` と同じ対象指定（`<app>` / `--all` / `--stray`）が使えます。
 
-## まだ実装していないコマンド
+### 13. ホストGUIアプリの起動
 
-| コマンド | 理由 |
-| --- | --- |
-| `velink deploy --node` | exkes / Kubernetes 連携が未実装 |
+```sh
+velink launch gtk4-demo
+velink launch --application terminal weston-terminal --font-size=12
+velink launch --socket /path/to/velink.sock weston-terminal
+```
 
-終了コード 2 で、未対応であることを明示します。
+稼働中の compositor の仮想 Wayland Display 上で、ホストの GUI プログラムを起動します。
+最初に作られたトップレベルウィンドウが Shell のタブとして表示されます（NA-01 / NA-02）。
 
-### 13. セッションへの接続
+- 信頼済みアプリ専用です。コンテナ隔離はなく、ホストのユーザー権限で動作します
+- `WAYLAND_DISPLAY`、`GDK_BACKEND=wayland`、`QT_QPA_PLATFORM=wayland` を設定して起動します
+- XWayland は提供しないため、Wayland 非対応のアプリは表示できません
+- 起動するには `velink-shell` か `velink-compositor` が動いている必要があります
+- 失敗時のログは `VELINK_HOST_LOG=1` で表示されます
+
+### 14. セッションへの接続
 
 ```sh
 velink attach [--socket PATH] [--watch]
@@ -315,6 +324,14 @@ VELINK_COMPOSITOR_SOCKET=$XDG_RUNTIME_DIR/velink-compositor.sock velink-shell
 ソケットの決定順序は `--socket`、`VELINK_COMPOSITOR_SOCKET`、
 `$XDG_RUNTIME_DIR/velink-compositor.sock` です。接続先が無い場合は
 compositor の起動方法を示して終了します。
+
+## まだ実装していないコマンド
+
+| コマンド | 理由 |
+| --- | --- |
+| `velink deploy --node` | exkes / Kubernetes 連携が未実装 |
+
+終了コード 2 で、未対応であることを明示します。
 
 ## 環境変数
 

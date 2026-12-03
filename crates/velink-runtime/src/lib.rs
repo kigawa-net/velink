@@ -93,8 +93,19 @@ pub enum NetworkPolicy {
 /// What the backend should start.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LaunchTarget {
-    Browser { kind: BrowserKind, url: String },
-    Oci { image: String, command: Vec<String> },
+    Browser {
+        kind: BrowserKind,
+        url: String,
+    },
+    Oci {
+        image: String,
+        command: Vec<String>,
+    },
+    /// A trusted host GUI command, run on the compositor's virtual display.
+    Command {
+        program: String,
+        args: Vec<String>,
+    },
 }
 
 /// A request to start one application.
@@ -142,6 +153,27 @@ impl LaunchSpec {
             args: Vec::new(),
             mounts: Vec::new(),
             read_only_root: true,
+            network: NetworkPolicy::None,
+        }
+    }
+
+    /// A host command (not isolated). The compositor points it at its
+    /// virtual Wayland display through the environment.
+    pub fn command(
+        application: impl Into<String>,
+        program: impl Into<String>,
+        args: Vec<String>,
+    ) -> Self {
+        Self {
+            application: application.into(),
+            target: LaunchTarget::Command {
+                program: program.into(),
+                args,
+            },
+            env: Vec::new(),
+            args: Vec::new(),
+            mounts: Vec::new(),
+            read_only_root: false,
             network: NetworkPolicy::None,
         }
     }
@@ -236,9 +268,39 @@ pub trait RuntimeProvider: Send {
 /// Host-process backend used by the current MVP.
 ///
 /// This adapter intentionally does not claim isolation or reproducibility.
+/// It launches trusted browsers and, for the compositor, trusted host GUI
+/// commands.
 #[derive(Default)]
 pub struct LocalNativeRuntime {
-    children: Vec<BrowserProcess>,
+    children: Vec<NativeProcess>,
+}
+
+enum NativeProcess {
+    Browser(BrowserProcess),
+    Command(std::process::Child),
+}
+
+impl NativeProcess {
+    fn id(&self) -> u32 {
+        match self {
+            Self::Browser(process) => process.id(),
+            Self::Command(process) => process.id(),
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self {
+            Self::Browser(process) => process.try_wait(),
+            Self::Command(process) => process.try_wait(),
+        }
+    }
+
+    fn terminate(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Browser(process) => process.terminate(),
+            Self::Command(process) => process.kill(),
+        }
+    }
 }
 
 impl LocalNativeRuntime {
@@ -253,7 +315,9 @@ impl LocalNativeRuntime {
 
     fn launch_request(target: &LaunchTarget) -> Result<BrowserLaunch, RuntimeError> {
         let LaunchTarget::Browser { kind, url } = target else {
-            return Err(RuntimeError::Unsupported("OCI container launches"));
+            return Err(RuntimeError::Unsupported(
+                "non-browser launches through this path",
+            ));
         };
         let request = BrowserLaunch {
             kind: *kind,
@@ -263,6 +327,36 @@ impl LocalNativeRuntime {
             .validate()
             .map_err(|error| RuntimeError::InvalidRequest(format!("{error:?}")))?;
         Ok(request)
+    }
+
+    fn launch_command(spec: &LaunchSpec) -> Result<NativeProcess, RuntimeError> {
+        let LaunchTarget::Command { program, args } = &spec.target else {
+            return Err(RuntimeError::Unsupported("non-command launches"));
+        };
+        if program.trim().is_empty() {
+            return Err(RuntimeError::InvalidRequest(
+                "program must not be empty".to_owned(),
+            ));
+        }
+        let mut command = std::process::Command::new(program);
+        command.args(args);
+        command.args(&spec.args);
+        for (key, value) in &spec.env {
+            command.env(key, value);
+        }
+        let stderr = if std::env::var_os("VELINK_HOST_LOG").is_some() {
+            std::process::Stdio::inherit()
+        } else {
+            std::process::Stdio::null()
+        };
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(stderr);
+        let child = command.spawn().map_err(|error| {
+            RuntimeError::Backend(format!("could not start {program}: {error}"))
+        })?;
+        Ok(NativeProcess::Command(child))
     }
 }
 
@@ -276,15 +370,24 @@ impl RuntimeProvider for LocalNativeRuntime {
     }
 
     fn create(&mut self, spec: &LaunchSpec) -> Result<RuntimeProcess, RuntimeError> {
-        let request = Self::launch_request(&spec.target)?;
-        let envs: Vec<(&str, &str)> = spec
-            .env
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
-            .collect();
-        let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();
-        let process = launch_local_browser_with(&request, &envs, &args)
-            .map_err(|error| RuntimeError::Backend(error.to_string()))?;
+        let process = match &spec.target {
+            LaunchTarget::Browser { .. } => {
+                let request = Self::launch_request(&spec.target)?;
+                let envs: Vec<(&str, &str)> = spec
+                    .env
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str()))
+                    .collect();
+                let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();
+                let process = launch_local_browser_with(&request, &envs, &args)
+                    .map_err(|error| RuntimeError::Backend(error.to_string()))?;
+                NativeProcess::Browser(process)
+            }
+            LaunchTarget::Command { .. } => Self::launch_command(spec)?,
+            LaunchTarget::Oci { .. } => {
+                return Err(RuntimeError::Unsupported("OCI container launches"));
+            }
+        };
         let id = process.id();
         self.children.push(process);
         Ok(RuntimeProcess { id })
@@ -394,6 +497,36 @@ mod tests {
         let mut runtime = LocalNativeRuntime::new();
         runtime.stop_all();
         runtime.stop_all();
+        assert_eq!(runtime.running(), 0);
+    }
+
+    #[test]
+    fn host_commands_are_launched_and_reaped() {
+        let mut runtime = LocalNativeRuntime::new();
+        let spec = LaunchSpec::command("test", "/bin/true", Vec::new());
+        let process = runtime.create(&spec).unwrap();
+        assert_eq!(runtime.running(), 1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let exits = runtime.reap();
+            if !exits.is_empty() {
+                assert_eq!(exits[0].process, process);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "process did not exit");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(runtime.running(), 0);
+    }
+
+    #[test]
+    fn empty_host_command_is_rejected() {
+        let mut runtime = LocalNativeRuntime::new();
+        let spec = LaunchSpec::command("test", "  ", Vec::new());
+        assert!(matches!(
+            runtime.create(&spec),
+            Err(RuntimeError::InvalidRequest(_))
+        ));
         assert_eq!(runtime.running(), 0);
     }
 }

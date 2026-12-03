@@ -154,6 +154,20 @@ pub enum Command {
         #[arg(long)]
         watch: bool,
     },
+    /// Start a trusted host GUI program on the running compositor's display.
+    #[command(name = "launch")]
+    LaunchHost {
+        /// Compositor socket. Defaults to $VELINK_COMPOSITOR_SOCKET or
+        /// $XDG_RUNTIME_DIR/velink-compositor.sock.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Label used in diagnostics (default: native).
+        #[arg(long, default_value = "native")]
+        application: String,
+        /// Program and arguments. Put program options after `--`.
+        #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
     /// Place the environment on another node (requires exkes).
     Deploy {
         #[arg(long)]
@@ -295,6 +309,11 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
         } => export(&cli.dir, &file, with_snapshots),
         Command::Import { file, force } => import(&cli.dir, &file, force),
         Command::Attach { socket, watch } => attach(socket.as_deref(), watch),
+        Command::LaunchHost {
+            socket,
+            application,
+            command,
+        } => launch_host(socket.as_deref(), &application, &command),
         Command::Deploy { node } => Err(CliError::Unsupported(format!(
             "deploy --node {node} requires the exkes remote runtime, which is not configured"
         ))),
@@ -452,6 +471,32 @@ fn diff(dir: &Path) -> Result<(), CliError> {
         return Ok(());
     }
     render_differences(&differences);
+    Ok(())
+}
+
+fn launch_host(
+    socket: Option<&Path>,
+    application: &str,
+    command: &[String],
+) -> Result<(), CliError> {
+    let socket = compositor_socket_path(socket)?;
+    launch_host_at(&socket, application, command)
+}
+
+fn launch_host_at(socket: &Path, application: &str, command: &[String]) -> Result<(), CliError> {
+    let program = command
+        .first()
+        .ok_or_else(|| CliError::Message("launch requires a program".to_owned()))?;
+    let mut client = velink_ipc::Client::connect(socket).map_err(|error| {
+        CliError::Message(format!(
+            "cannot launch on {}: {error} (start velink-shell or velink-compositor first)",
+            socket.display()
+        ))
+    })?;
+    let launch = client
+        .launch_host(application, program, &command[1..])
+        .map_err(|error| CliError::Message(format!("launch failed: {error}")))?;
+    println!("launched {application} (launch {launch})");
     Ok(())
 }
 
@@ -2003,6 +2048,61 @@ mod tests {
     #[test]
     fn attach_reports_an_empty_session() {
         assert_eq!(render_windows(&[]), "no windows\n");
+    }
+
+    #[test]
+    fn launch_host_sends_the_program_and_arguments() {
+        use std::os::unix::net::UnixListener;
+        use velink_ipc::{Request, Response};
+
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("test.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (request, payload): (Request, Vec<u8>) =
+                velink_ipc::read_message(&mut stream).unwrap();
+            assert!(payload.is_empty());
+            assert_eq!(
+                request,
+                Request::LaunchHost {
+                    application: "terminal".into(),
+                    program: "weston-terminal".into(),
+                    args: vec!["--font-size=12".into()],
+                }
+            );
+            velink_ipc::write_message(&mut stream, &Response::Launched { launch: 7 }, &[]).unwrap();
+        });
+
+        launch_host_at(
+            &socket,
+            "terminal",
+            &["weston-terminal".to_owned(), "--font-size=12".to_owned()],
+        )
+        .unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn launch_host_parses_a_program_and_arguments() {
+        let cli = Cli::try_parse_from([
+            "velink",
+            "launch",
+            "--application",
+            "term",
+            "weston-terminal",
+            "--font-size=12",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::LaunchHost {
+                application,
+                command,
+                ..
+            } if application == "term"
+                && command == vec!["weston-terminal".to_owned(), "--font-size=12".to_owned()]
+        ));
     }
 
     #[test]

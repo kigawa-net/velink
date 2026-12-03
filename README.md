@@ -102,6 +102,18 @@ cargo run -p velink-shell
 - Chromium は SHM 経路を使うため `--disable-gpu` で起動する
 - ブラウザの標準エラーを確認するには `VELINK_BROWSER_LOG=1` を設定する
 
+### ホストの GUI アプリ
+
+```sh
+velink launch weston-terminal
+velink launch --application demo gtk4-demo
+```
+
+稼働中の compositor の仮想 Wayland Display 上でホストの GUI プログラムを起動し、
+最初のウィンドウをタブとして表示します。コンテナ隔離はなく、信頼済みアプリ専用です。
+XWayland は無いため Wayland 対応アプリに限ります。詳細は
+[CLI マニュアル](docs/cli.md#13-ホストguiアプリの起動) を参照してください。
+
 ## Remote Desktop
 
 Kubernetes 上の VNC サーバー（Xvfb + XFCE + TigerVNC）を WebSocket 経由で操作します。
@@ -121,7 +133,7 @@ cargo run -p velink-desktop -- remote ws://接続先:8080/vnc
 | velink-ipc | Shell とコンポジター間の Unix socket プロトコル |
 | velink-runtime | 実行バックエンド（Local Native / Rootless Podman）と共通インターフェース |
 | velink-env | 環境定義（Application / Workspace Manifest、Lockfile、Digest 検証、スナップショット） |
-| velink-cli | `velink` CLI（init / lock / apply / diff / verify / run / stop / status / repair / recreate / snapshot / rollback / export / import）。使い方は [CLI マニュアル](docs/cli.md) |
+| velink-cli | `velink` CLI（init / lock / apply / diff / verify / run / stop / status / repair / recreate / launch / snapshot / rollback / export / import）。使い方は [CLI マニュアル](docs/cli.md) |
 | velink-shell | Phase 1/2 のブラウザシェル（egui）。`VELINK_COMPOSITOR_SOCKET` が指す
 稼働中のコンポジターがあればそこに接続し（再起動後の再合流）、なければ専用に起動する |
 | velink-remote | VNC サーバー、WebSocket ブリッジ、Dockerfile |
