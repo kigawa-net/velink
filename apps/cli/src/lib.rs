@@ -1691,6 +1691,9 @@ fn status(dir: &Path, json: bool) -> Result<(), CliError> {
         if !application.env.is_empty() {
             println!("  env: {}", application.env.join(", "));
         }
+        if let Some(gui) = &application.gui {
+            println!("  gui: {gui}");
+        }
         if application.running_known {
             if application.running.is_empty() {
                 println!("  running: none observed");
@@ -1811,6 +1814,16 @@ fn assemble_report(
                 .iter()
                 .map(|entry| format!("{}={}", entry.name, entry.source))
                 .collect(),
+            // Declared host GUI program, if any. Program paths are not
+            // secrets (values never appear here), so render directly.
+            gui: locked.gui.as_ref().map(|gui| {
+                let mut rendered = gui.program.clone();
+                for arg in &gui.args {
+                    rendered.push(' ');
+                    rendered.push_str(arg);
+                }
+                rendered
+            }),
         });
     }
     applications.sort_by(|left, right| left.name.cmp(&right.name));
@@ -1901,6 +1914,14 @@ fn render_status_json(report: &StatusReport) -> String {
         }
         output.push_str("],\n");
         output.push_str(&format!(
+            "      \"gui\": {},\n",
+            application
+                .gui
+                .as_deref()
+                .map(|gui| format!("\"{}\"", escape_json(gui)))
+                .unwrap_or_else(|| "null".to_owned())
+        ));
+        output.push_str(&format!(
             "      \"running_known\": {},\n",
             application.running_known
         ));
@@ -1938,6 +1959,8 @@ struct StatusApp {
     running_known: bool,
     /// Environment declarations as `NAME=source`. Never values (EC-12).
     env: Vec<String>,
+    /// Declared host GUI program as `program args...`, when present.
+    gui: Option<String>,
 }
 
 fn short_digest(digest: &str) -> String {
@@ -3499,5 +3522,44 @@ mod tests {
             "\"env\": [\"LOG_LEVEL=literal\", \"API_TOKEN=env:TEST_VELINK_STATUS_TOKEN\"]"
         ));
         assert!(!rendered.contains("tok-"), "{rendered}");
+    }
+
+    #[test]
+    fn status_reports_gui_declarations() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("st".to_owned())).unwrap();
+        let browser = workspace.path().join("applications/browser.yaml");
+        let text = fs::read_to_string(&browser).unwrap();
+        fs::write(
+            &browser,
+            text.replace("  browser: firefox\n  url: https://example.com\n", "")
+                + "  gui:\n    program: weston-terminal\n    args: [\"--font-size=12\"]\n",
+        )
+        .unwrap();
+        lock(workspace.path()).unwrap();
+        let environment = Environment::load(workspace.path()).unwrap();
+        let report = assemble_report(&environment, canned_running(false)).unwrap();
+        let browser = report
+            .applications
+            .iter()
+            .find(|application| application.name == "browser")
+            .unwrap();
+        assert_eq!(
+            browser.gui.as_deref(),
+            Some("weston-terminal --font-size=12")
+        );
+        // Apps without gui report null, not an empty string.
+        let editor = report
+            .applications
+            .iter()
+            .find(|application| application.name == "editor")
+            .unwrap();
+        assert_eq!(editor.gui, None);
+        let rendered = render_status_json(&report);
+        assert!(
+            rendered.contains("\"gui\": \"weston-terminal --font-size=12\""),
+            "{rendered}"
+        );
+        assert!(rendered.contains("\"gui\": null"), "{rendered}");
     }
 }
