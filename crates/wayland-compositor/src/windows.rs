@@ -86,6 +86,8 @@ struct WindowEntry {
     y: i32,
     popup: bool,
     grabbed: bool,
+    dialog: bool,
+    modal: bool,
 }
 
 #[derive(Default)]
@@ -126,6 +128,8 @@ impl WindowTable {
                 y: 0,
                 popup: false,
                 grabbed: false,
+                dialog: false,
+                modal: false,
             },
         );
         id
@@ -153,6 +157,8 @@ impl WindowTable {
                 y,
                 popup: true,
                 grabbed: false,
+                dialog: false,
+                modal: false,
             },
         );
         Some(id)
@@ -177,6 +183,37 @@ impl WindowTable {
         match self.windows.get_mut(&id) {
             Some(window) if window.popup => {
                 window.grabbed = grabbed;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Record that a toplevel is a dialog transient for `parent`. `None`
+    /// clears the dialog role (the toplevel became an ordinary window).
+    pub fn set_dialog_parent(&mut self, id: u64, parent: Option<u64>) -> bool {
+        let parent = parent.filter(|parent| {
+            self.windows
+                .get(parent)
+                .is_some_and(|window| !window.popup && *parent != id)
+        });
+        match self.windows.get_mut(&id) {
+            Some(window) if !window.popup => {
+                window.dialog = parent.is_some();
+                window.parent = parent;
+                if parent.is_none() {
+                    window.modal = false;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn set_modal(&mut self, id: u64, modal: bool) -> bool {
+        match self.windows.get_mut(&id) {
+            Some(window) if window.dialog => {
+                window.modal = modal;
                 true
             }
             _ => false,
@@ -258,6 +295,8 @@ impl WindowTable {
                 y: window.y,
                 popup: window.popup,
                 grabbed: window.grabbed,
+                dialog: window.dialog,
+                modal: window.modal,
             })
             .collect()
     }
@@ -735,6 +774,20 @@ impl Shared {
             .lock()
             .expect("window table")
             .set_grabbed(id, grabbed);
+    }
+
+    pub fn set_dialog_parent(&self, id: u64, parent: Option<u64>) {
+        self.table
+            .lock()
+            .expect("window table")
+            .set_dialog_parent(id, parent);
+    }
+
+    pub fn set_modal(&self, id: u64, modal: bool) {
+        self.table
+            .lock()
+            .expect("window table")
+            .set_modal(id, modal);
     }
 
     pub fn parent_of(&self, id: u64) -> Option<u64> {

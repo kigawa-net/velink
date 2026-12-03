@@ -35,7 +35,7 @@ use smithay::{
 };
 use smithay::{
     delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
-    delegate_text_input_manager, delegate_xdg_shell,
+    delegate_text_input_manager, delegate_xdg_dialog, delegate_xdg_shell,
     reexports::wayland_server::{
         Client, Display, DisplayHandle, ListeningSocket,
         backend::{ClientData, ClientId, DisconnectReason},
@@ -58,6 +58,7 @@ use smithay::{
         shell::xdg::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
             XdgToplevelSurfaceData,
+            dialog::{XdgDialogHandler, XdgDialogState},
         },
         shm::{BufferData, ShmHandler, ShmState, with_buffer_contents},
         text_input::{TextInputManagerState, TextInputSeat},
@@ -505,10 +506,27 @@ impl XdgShellHandler for State {
         }
     }
 
+    fn parent_changed(&mut self, surface: ToplevelSurface) {
+        let Some(id) = self.surfaces.get(surface.wl_surface()).copied() else {
+            return;
+        };
+        let parent = surface
+            .parent()
+            .and_then(|parent| self.surfaces.get(&parent).copied());
+        self.shared.set_dialog_parent(id, parent);
+    }
+
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         if let Some(id) = self.surfaces.get(surface.wl_surface()).copied() {
             let removed = self.shared.remove_window(id);
             self.drop_windows(&removed);
+        }
+    }
+}
+impl XdgDialogHandler for State {
+    fn modal_changed(&mut self, toplevel: ToplevelSurface, is_modal: bool) {
+        if let Some(id) = self.surfaces.get(toplevel.wl_surface()).copied() {
+            self.shared.set_modal(id, is_modal);
         }
     }
 }
@@ -681,6 +699,7 @@ delegate_compositor!(State);
 delegate_seat!(State);
 delegate_text_input_manager!(State);
 delegate_xdg_shell!(State);
+delegate_xdg_dialog!(State);
 delegate_shm!(State);
 delegate_output!(State);
 delegate_data_device!(State);
@@ -756,6 +775,7 @@ fn run(
     output.set_preferred(mode);
     let output_manager = OutputManagerState::new_with_xdg_output::<State>(&handle);
     let data_device = DataDeviceState::new::<State>(&handle);
+    XdgDialogState::new::<State>(&handle);
     let clipboard = Arc::new(Mutex::new(String::new()));
     let mut state = State {
         compositor: CompositorState::new::<State>(&handle),
@@ -1034,6 +1054,163 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// Child toplevels become parented dialogs, and xdg-dialog modal state is
+    /// tracked. Ignored by default because it creates a real Wayland client.
+    #[test]
+    #[ignore = "requires XDG_RUNTIME_DIR"]
+    fn marks_child_toplevels_as_modal_dialogs() {
+        use std::os::unix::net::UnixStream;
+        use wayland_client::{
+            Connection, Dispatch, Proxy, QueueHandle,
+            globals::{GlobalListContents, registry_queue_init},
+            protocol::{wl_compositor, wl_registry, wl_surface},
+        };
+        use wayland_protocols::xdg::dialog::v1::client::{xdg_dialog_v1, xdg_wm_dialog_v1};
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+            return;
+        }
+
+        #[derive(Default)]
+        struct DialogClient {
+            configure: Option<u32>,
+        }
+
+        macro_rules! impl_empty {
+            ($iface:ty) => {
+                impl Dispatch<$iface, ()> for DialogClient {
+                    fn event(
+                        _: &mut Self,
+                        _: &$iface,
+                        _: <$iface as Proxy>::Event,
+                        _: &(),
+                        _: &Connection,
+                        _: &QueueHandle<Self>,
+                    ) {
+                    }
+                }
+            };
+        }
+
+        impl_empty!(wl_compositor::WlCompositor);
+        impl_empty!(wl_surface::WlSurface);
+        impl_empty!(xdg_toplevel::XdgToplevel);
+        impl_empty!(xdg_wm_dialog_v1::XdgWmDialogV1);
+        impl_empty!(xdg_dialog_v1::XdgDialogV1);
+
+        impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for DialogClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_registry::WlRegistry,
+                _: wl_registry::Event,
+                _: &GlobalListContents,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for DialogClient {
+            fn event(
+                _: &mut Self,
+                proxy: &xdg_wm_base::XdgWmBase,
+                event: xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    proxy.pong(serial);
+                }
+            }
+        }
+
+        impl Dispatch<xdg_surface::XdgSurface, ()> for DialogClient {
+            fn event(
+                state: &mut Self,
+                _: &xdg_surface::XdgSurface,
+                event: xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    state.configure = Some(serial);
+                }
+            }
+        }
+
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
+        let shared = Arc::new(Shared::new());
+        let display = spawn(std::sync::Arc::clone(&shared), None).expect("display starts");
+        let stream = UnixStream::connect(std::path::Path::new(&runtime).join(&display)).unwrap();
+        let connection = Connection::from_socket(stream).unwrap();
+        let (globals, mut queue) = registry_queue_init::<DialogClient>(&connection).unwrap();
+        let qh = queue.handle();
+
+        let compositor = globals
+            .bind::<wl_compositor::WlCompositor, _, _>(&qh, 4..=4, ())
+            .unwrap();
+        let xdg = globals
+            .bind::<xdg_wm_base::XdgWmBase, _, _>(&qh, 1..=1, ())
+            .unwrap();
+        let dialogs = globals
+            .bind::<xdg_wm_dialog_v1::XdgWmDialogV1, _, _>(&qh, 1..=1, ())
+            .unwrap();
+
+        let mut state = DialogClient::default();
+        let parent_surface = compositor.create_surface(&qh, ());
+        let parent_xdg = xdg.get_xdg_surface(&parent_surface, &qh, ());
+        let parent_toplevel = parent_xdg.get_toplevel(&qh, ());
+        parent_toplevel.set_title("Parent".into());
+        parent_surface.commit();
+        queue.roundtrip(&mut state).unwrap();
+        let serial = state.configure.take().expect("parent configure");
+        parent_xdg.ack_configure(serial);
+        parent_surface.commit();
+        queue.roundtrip(&mut state).unwrap();
+
+        let child_surface = compositor.create_surface(&qh, ());
+        let child_xdg = xdg.get_xdg_surface(&child_surface, &qh, ());
+        let child_toplevel = child_xdg.get_toplevel(&qh, ());
+        child_toplevel.set_title("Dialog".into());
+        child_toplevel.set_parent(Some(&parent_toplevel));
+        let dialog = dialogs.get_xdg_dialog(&child_toplevel, &qh, ());
+        dialog.set_modal();
+        child_surface.commit();
+        queue.roundtrip(&mut state).unwrap();
+        let serial = state.configure.take().expect("child configure");
+        child_xdg.ack_configure(serial);
+        child_surface.commit();
+        queue.roundtrip(&mut state).unwrap();
+
+        let windows = shared.list_windows();
+        let parent = windows
+            .iter()
+            .find(|window| window.title == "Parent")
+            .expect("parent window");
+        let child = windows
+            .iter()
+            .find(|window| window.title == "Dialog")
+            .expect("dialog window");
+        assert_eq!(child.parent, Some(parent.id));
+        assert!(child.dialog, "child toplevel must be a dialog");
+        assert!(child.modal, "xdg-dialog modal hint must be tracked");
+        assert!(!parent.dialog);
+
+        dialog.unset_modal();
+        child_surface.commit();
+        queue.roundtrip(&mut state).unwrap();
+        let child = shared
+            .list_windows()
+            .into_iter()
+            .find(|window| window.id == child.id)
+            .expect("dialog window");
+        assert!(!child.modal, "unset_modal must clear the hint");
+        assert!(child.dialog);
     }
 
     /// IME delivery through the text-input protocol. Ignored by default
