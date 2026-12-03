@@ -19,7 +19,6 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.85"
 
 [workspace.dependencies]
-velink-cli = { path = "apps/cli" }
 velink-core = { path = "crates/velink-core" }
 velink-ipc = { path = "crates/velink-ipc" }
 velink-runtime = { path = "crates/velink-runtime" }

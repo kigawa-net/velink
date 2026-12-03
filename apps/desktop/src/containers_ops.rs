@@ -1,0 +1,336 @@
+//! Headless container-platform operations backing the desktop Containers window.
+//!
+//! The behavior mirrors the `velink` CLI (same environments, same audit
+//! trail) but only depends on `velink-env` and `velink-runtime`. Depending on
+//! the CLI crate is not an option: it pulls in the Unix-socket IPC crate,
+//! which does not build on Windows.
+use std::path::{Path, PathBuf};
+
+use velink_env::{Environment, RuntimePlacement};
+use velink_runtime::{
+    ContainerConfig, ContainerRuntime, LaunchSpec, LocalNativeRuntime, MountSpec, NetworkPolicy,
+    RuntimeProvider,
+};
+
+pub type OpsResult<T> = Result<T, String>;
+
+fn message(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppStatus {
+    pub name: String,
+    pub runtime: String,
+    pub drifted: bool,
+    pub running: Vec<String>,
+    pub running_known: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContainersStatus {
+    pub workspace: String,
+    pub locked: bool,
+    pub applications: Vec<AppStatus>,
+    pub stray: Vec<String>,
+}
+
+/// Desired state, lockfile state and running containers side by side.
+pub fn load_status(dir: &Path) -> OpsResult<ContainersStatus> {
+    let environment = Environment::load(dir).map_err(message)?;
+    let config = ContainerConfig::from_env();
+    let running = if velink_runtime::container::cli_available(&config) {
+        ContainerRuntime::new(config).list().ok()
+    } else {
+        None
+    };
+    let committed = environment.read_lock().ok();
+    let drifted: std::collections::HashSet<&str> = committed
+        .as_ref()
+        .map(|lock| environment.verify(lock, false))
+        .transpose()
+        .map_err(message)?
+        .as_ref()
+        .map(|items| items.iter().map(|item| item.application.as_str()).collect())
+        .unwrap_or_default();
+    let mut applications = Vec::new();
+    for name in environment.application_names() {
+        let resolved = environment.resolve(name).map_err(message)?;
+        let running_names: Vec<String> = running
+            .as_ref()
+            .map(|containers| {
+                containers
+                    .iter()
+                    .filter(|container| container.application == name)
+                    .map(|container| format!("{} ({})", container.name, container.id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        applications.push(AppStatus {
+            name: name.to_owned(),
+            runtime: resolved.runtime.as_str().to_owned(),
+            drifted: drifted.contains(name),
+            running: running_names,
+            running_known: running.is_some(),
+        });
+    }
+    applications.sort_by(|left, right| left.name.cmp(&right.name));
+    let mut stray: Vec<String> = running
+        .as_ref()
+        .map(|containers| {
+            containers
+                .iter()
+                .filter(|container| environment.application(&container.application).is_none())
+                .map(|container| format!("{} ({})", container.name, container.application))
+                .collect()
+        })
+        .unwrap_or_default();
+    stray.sort();
+    let workspace = environment.workspace().metadata.name.clone();
+    Ok(ContainersStatus {
+        workspace,
+        locked: committed.is_some(),
+        applications,
+        stray,
+    })
+}
+
+/// Resolve manifests and write velink.lock.
+pub fn lock(dir: &Path) -> OpsResult<String> {
+    let environment = Environment::load(dir).map_err(message)?;
+    let lock = environment.computed_lock().map_err(message)?;
+    let count = lock.applications.len();
+    let path = environment.write_lock(&lock).map_err(message)?;
+    velink_env::audit_log(dir, "lock", &format!("locked {count} application(s)"));
+    Ok(format!(
+        "locked {count} application(s) -> {}",
+        path.display()
+    ))
+}
+
+/// Create the environment directories.
+pub fn apply(dir: &Path) -> OpsResult<String> {
+    let environment = Environment::load(dir).map_err(message)?;
+    let plan = environment.apply().map_err(message)?;
+    velink_env::audit_log(
+        dir,
+        "apply",
+        &format!("applied {} application(s)", plan.applications.len()),
+    );
+    Ok(format!(
+        "environment is ready ({} application(s))",
+        plan.applications.len()
+    ))
+}
+
+/// Run an application without waiting for it, so the GUI stays responsive.
+/// The container keeps running server-side after the call returns.
+pub fn run_detached(dir: &Path, application: &str) -> OpsResult<String> {
+    let environment = Environment::load(dir).map_err(message)?;
+    environment.apply().map_err(message)?;
+    let resolved = environment.resolve(application).map_err(message)?;
+    match resolved.runtime {
+        RuntimePlacement::LocalNative => {
+            if let Some(browser) = resolved.browser.as_deref() {
+                let kind = parse_browser(browser).ok_or_else(|| {
+                    format!("{application}: unknown browser {browser} (use firefox or chromium)")
+                })?;
+                let mut spec = LaunchSpec::browser(kind, &resolved.url);
+                for (key, value) in environment.resolve_env(application).map_err(message)? {
+                    spec = spec.with_env(key, value);
+                }
+                let mut runtime = LocalNativeRuntime::new();
+                let process = runtime.create(&spec).map_err(message)?;
+                velink_env::audit_log(
+                    dir,
+                    "run",
+                    &format!("started {application} (local-native)"),
+                );
+                Ok(format!("started {application} (pid {})", process.id))
+            } else if resolved.gui.is_some() {
+                Err(format!(
+                    "{application}: host GUI needs the compositor; run it from velink-shell"
+                ))
+            } else {
+                Err(format!(
+                    "{application}: set spec.browser or spec.gui for local-native applications"
+                ))
+            }
+        }
+        RuntimePlacement::LocalContainer => {
+            let config = ContainerConfig::from_env();
+            if !velink_runtime::container::cli_available(&config) {
+                return Err(format!(
+                    "{} is not installed; set VELINK_CONTAINER_BIN or install Rootless Podman",
+                    config.binary
+                ));
+            }
+            let spec = container_spec(&environment, application)?;
+            let mut runtime = ContainerRuntime::new(config);
+            let process = runtime.create(&spec).map_err(message)?;
+            velink_env::audit_log(
+                dir,
+                "run",
+                &format!("started {application} (local-container)"),
+            );
+            Ok(format!("started {application} (pid {})", process.id))
+        }
+        RuntimePlacement::Remote => Err(format!(
+            "{application}: remote placement requires exkes, which is not configured"
+        )),
+    }
+}
+
+/// Stop every running container of an application.
+pub fn stop_application(dir: &Path, application: &str) -> OpsResult<String> {
+    let environment = Environment::load(dir).map_err(message)?;
+    let resolved = environment.resolve(application).map_err(message)?;
+    if !matches!(resolved.runtime, RuntimePlacement::LocalContainer) {
+        return Err(format!("{application} does not use the container runtime"));
+    }
+    let runtime = ContainerRuntime::from_env();
+    if !runtime.cli_available() {
+        return Err(format!(
+            "{} is not installed; set VELINK_CONTAINER_BIN or install Rootless Podman",
+            runtime.binary_name()
+        ));
+    }
+    let stopped = runtime
+        .remove_by_application(application)
+        .map_err(message)?;
+    velink_env::audit_log(
+        dir,
+        "stop",
+        &format!("stopped {} container(s): {application}", stopped.len()),
+    );
+    if stopped.is_empty() {
+        Ok(format!("no running containers for {application}"))
+    } else {
+        Ok(format!("stopped {}", stopped.join(", ")))
+    }
+}
+
+/// Fetch `logs` output for an application's running containers.
+pub fn fetch_logs(dir: &Path, application: &str, tail: usize) -> OpsResult<String> {
+    let environment = Environment::load(dir).map_err(message)?;
+    let resolved = environment.resolve(application).map_err(message)?;
+    if !matches!(resolved.runtime, RuntimePlacement::LocalContainer) {
+        return Err(format!("{application} does not use the container runtime"));
+    }
+    let runtime = ContainerRuntime::from_env();
+    if !runtime.cli_available() {
+        return Err(format!(
+            "{} is not installed; set VELINK_CONTAINER_BIN or install Rootless Podman",
+            runtime.binary_name()
+        ));
+    }
+    let entries = runtime
+        .logs_by_application(application, Some(tail))
+        .map_err(message)?;
+    if entries.is_empty() {
+        return Ok(format!("no running containers for {application}"));
+    }
+    Ok(entries
+        .iter()
+        .map(|(name, output)| format!("== {name} ==\n{output}"))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+fn parse_browser(value: &str) -> Option<velink_core::BrowserKind> {
+    match value.to_ascii_lowercase().as_str() {
+        "firefox" => Some(velink_core::BrowserKind::Firefox),
+        "chromium" | "chrome" => Some(velink_core::BrowserKind::Chromium),
+        _ => None,
+    }
+}
+
+fn with_wayland(spec: LaunchSpec) -> LaunchSpec {
+    let (Ok(runtime_dir), Ok(display)) = (
+        std::env::var("XDG_RUNTIME_DIR"),
+        std::env::var("WAYLAND_DISPLAY"),
+    ) else {
+        return spec;
+    };
+    let socket = PathBuf::from(runtime_dir).join(&display);
+    if !socket.exists() {
+        return spec;
+    }
+    let target = PathBuf::from(format!("/run/velink/{display}"));
+    spec.with_env("WAYLAND_DISPLAY", &display)
+        .with_env("XDG_RUNTIME_DIR", "/run/velink")
+        .with_mount(MountSpec::new(socket, target).read_only(false))
+}
+
+/// Build the container launch described by an application manifest.
+fn container_spec(environment: &Environment, application: &str) -> OpsResult<LaunchSpec> {
+    let resolved = environment.resolve(application).map_err(message)?;
+    let image = resolved.image.clone().ok_or_else(|| {
+        format!("{application}: image is not pinned; set spec.image.digest and run velink lock")
+    })?;
+    let mut spec = LaunchSpec::oci(application, image, resolved.command.clone())
+        .with_read_only_root(resolved.read_only_root)
+        .with_network(if resolved.network == "restricted" {
+            NetworkPolicy::None
+        } else {
+            NetworkPolicy::Host
+        });
+    for mount in &resolved.mounts {
+        spec = spec.with_mount(MountSpec::new(&mount.host, &mount.container));
+    }
+    for (key, value) in environment.resolve_env(application).map_err(message)? {
+        spec = spec.with_env(key, value);
+    }
+    Ok(with_wayland(spec))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workspace_with_term(root: &Path) {
+        std::fs::create_dir_all(root.join("applications")).unwrap();
+        std::fs::write(
+            root.join("workspace.yaml"),
+            "apiVersion: velink.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ops\nspec:\n  applications:\n    - ref: applications/term.yaml\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("applications/term.yaml"),
+            "apiVersion: velink.io/v1alpha1\nkind: Application\nmetadata:\n  name: term\nspec:\n  runtime:\n    placement: local-native\n  browser: firefox\n  url: https://example.com\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn status_reflects_lock_and_missing_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        workspace_with_term(dir.path());
+        let status = load_status(dir.path()).unwrap();
+        assert_eq!(status.workspace, "ops");
+        assert!(!status.locked);
+        assert_eq!(status.applications.len(), 1);
+        assert_eq!(status.applications[0].runtime, "local-native");
+        assert!(!status.applications[0].drifted);
+        lock(dir.path()).unwrap();
+        let status = load_status(dir.path()).unwrap();
+        assert!(status.locked);
+    }
+
+    #[test]
+    fn container_actions_need_a_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        workspace_with_term(dir.path());
+        // A native app is not a container app.
+        let error = stop_application(dir.path(), "term").unwrap_err();
+        assert!(error.contains("does not use the container runtime"));
+        let error = fetch_logs(dir.path(), "term", 50).unwrap_err();
+        assert!(error.contains("does not use the container runtime"));
+    }
+
+    #[test]
+    fn missing_workspace_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_status(&dir.path().join("missing")).is_err());
+    }
+}

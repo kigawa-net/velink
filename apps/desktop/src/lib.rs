@@ -1,5 +1,6 @@
 mod auth;
 mod containers_gui;
+mod containers_ops;
 mod endpoint;
 mod platform;
 mod remote_client;

@@ -7,9 +7,8 @@
 use std::{path::PathBuf, sync::mpsc, thread};
 
 use eframe::egui;
-use velink_cli::{StatusApp, StatusReport};
-use velink_runtime::ContainerRuntime;
 
+use super::containers_ops::{self, AppStatus, ContainersStatus};
 use crate::endpoint;
 
 /// One worker job. Results come back as [`Outcome`] on the next frame.
@@ -34,7 +33,6 @@ enum Outcome {
 struct StatusSnapshot {
     workspace: String,
     locked: bool,
-    reproducibility: Option<usize>,
     applications: Vec<AppRow>,
     stray: Vec<String>,
 }
@@ -50,25 +48,16 @@ struct AppRow {
 
 /// Mirror the CLI status states: drifted wins, then container
 /// running/stopped/unknown, anything else is ok.
-fn summarize(report: &StatusReport) -> StatusSnapshot {
-    use velink_env::{LevelState, ReproducibilityLevel};
-
-    fn achieved(levels: &[ReproducibilityLevel]) -> usize {
-        levels
-            .iter()
-            .take_while(|level| level.state == LevelState::Pass)
-            .count()
-    }
+fn summarize(status: &ContainersStatus) -> StatusSnapshot {
     StatusSnapshot {
-        workspace: report.workspace.clone(),
-        locked: report.locked,
-        reproducibility: report.levels.as_ref().map(|levels| achieved(levels)),
-        applications: report
+        workspace: status.workspace.clone(),
+        locked: status.locked,
+        applications: status
             .applications
             .iter()
             .map(|application| {
                 let is_container = application.runtime == "local-container";
-                let state = if !application.verified {
+                let state = if application.drifted {
                     "drifted".to_owned()
                 } else if is_container {
                     if !application.running_known {
@@ -90,62 +79,35 @@ fn summarize(report: &StatusReport) -> StatusSnapshot {
                 }
             })
             .collect(),
-        stray: report.stray.clone(),
+        stray: status.stray.clone(),
     }
 }
 
 fn spawn_job(dir: PathBuf, job: Job, sender: mpsc::Sender<Outcome>) {
     thread::spawn(move || {
         let outcome = match job {
-            Job::Refresh => match velink_cli::collect_status(&dir) {
-                Ok(report) => Outcome::Status(Ok(summarize(&report))),
-                Err(error) => Outcome::Status(Err(error.to_string())),
+            Job::Refresh => match containers_ops::load_status(&dir) {
+                Ok(status) => Outcome::Status(Ok(summarize(&status))),
+                Err(error) => Outcome::Status(Err(error)),
             },
             Job::Lock => Outcome::Done(
                 "lock".into(),
-                velink_cli::lock(&dir)
-                    .map(|()| "locked".into())
-                    .map_err(|error| error.to_string()),
+                containers_ops::lock(&dir),
             ),
             Job::Apply => Outcome::Done(
                 "apply".into(),
-                velink_cli::apply(&dir, false)
-                    .map(|()| "environment is ready".into())
-                    .map_err(|error| error.to_string()),
+                containers_ops::apply(&dir),
             ),
             Job::Run(application) => {
                 let label = format!("run {application}");
-                Outcome::Done(
-                    label,
-                    velink_cli::run(&dir, &application, true, false)
-                        .map(|()| format!("started {application}"))
-                        .map_err(|error| error.to_string()),
-                )
+                Outcome::Done(label, containers_ops::run_detached(&dir, &application))
             }
             Job::Stop(application) => {
                 let label = format!("stop {application}");
-                Outcome::Done(
-                    label,
-                    velink_cli::stop(&dir, Some(&application), false, false)
-                        .map(|()| format!("stopped {application}"))
-                        .map_err(|error| error.to_string()),
-                )
+                Outcome::Done(label, containers_ops::stop_application(&dir, &application))
             }
             Job::Logs(application) => {
-                let text = velink_cli::logs_with(
-                    &dir,
-                    &application,
-                    Some(200),
-                    &ContainerRuntime::from_env(),
-                )
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .map(|(name, output)| format!("== {name} ==\n{output}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .map_err(|error| error.to_string());
+                let text = containers_ops::fetch_logs(&dir, &application, 200);
                 Outcome::Logs(application, text)
             }
         };
@@ -261,9 +223,6 @@ impl eframe::App for ContainersWindow {
                         "unlocked (run Lock)"
                     }
                 ));
-                if let Some(level) = snapshot.reproducibility {
-                    ui.label(format!("reproducibility: Level {level}"));
-                }
                 egui::Grid::new("containers_grid")
                     .spacing([12.0, 6.0])
                     .show(ui, |ui| {
@@ -365,38 +324,33 @@ pub fn open(config: Option<PathBuf>, initial_dir: Option<String>) -> Result<Opti
 mod tests {
     use super::*;
 
-    fn app(name: &str, runtime: &str, verified: bool, running: Vec<String>, known: bool) -> StatusApp {
-        StatusApp {
+    fn app(name: &str, runtime: &str, drifted: bool, running: Vec<String>, known: bool) -> AppStatus {
+        AppStatus {
             name: name.into(),
             runtime: runtime.into(),
-            manifest_digest: String::new(),
-            image_digest: None,
-            verified,
+            drifted,
             running,
             running_known: known,
-            env: Vec::new(),
-            gui: None,
         }
     }
 
-    fn report(apps: Vec<StatusApp>) -> StatusReport {
-        StatusReport {
+    fn status(apps: Vec<AppStatus>) -> ContainersStatus {
+        ContainersStatus {
             workspace: "ws".into(),
             locked: true,
             applications: apps,
             stray: Vec::new(),
-            levels: None,
         }
     }
 
     #[test]
     fn summarize_mirrors_cli_status_states() {
-        let snapshot = summarize(&report(vec![
-            app("editor", "local-container", true, vec!["velink-editor-1 (abc)".into()], true),
-            app("idle", "local-container", true, Vec::new(), true),
-            app("browser", "local-native", true, Vec::new(), true),
-            app("drifted", "local-container", false, Vec::new(), true),
-            app("nocli", "local-container", true, Vec::new(), false),
+        let snapshot = summarize(&status(vec![
+            app("editor", "local-container", false, vec!["velink-editor-1 (abc)".into()], true),
+            app("idle", "local-container", false, Vec::new(), true),
+            app("browser", "local-native", false, Vec::new(), true),
+            app("drifted", "local-container", true, Vec::new(), true),
+            app("nocli", "local-container", false, Vec::new(), false),
         ]));
         let state = |name: &str| {
             snapshot
@@ -429,13 +383,13 @@ mod tests {
             "apiVersion: velink.io/v1alpha1\nkind: Application\nmetadata:\n  name: term\nspec:\n  runtime:\n    placement: local-native\n  browser: firefox\n  url: https://example.com\n",
         )
         .unwrap();
-        let snapshot = summarize(&velink_cli::collect_status(root).unwrap());
+        let snapshot = summarize(&containers_ops::load_status(root).unwrap());
         assert_eq!(snapshot.workspace, "gui");
         assert!(!snapshot.locked);
         assert_eq!(snapshot.applications.len(), 1);
         assert_eq!(snapshot.applications[0].state, "ok");
-        velink_cli::lock(root).unwrap();
-        let snapshot = summarize(&velink_cli::collect_status(root).unwrap());
+        containers_ops::lock(root).unwrap();
+        let snapshot = summarize(&containers_ops::load_status(root).unwrap());
         assert!(snapshot.locked);
     }
 }

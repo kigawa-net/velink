@@ -389,8 +389,7 @@ fn init(dir: &Path, name: Option<String>) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Resolve manifests and write velink.lock. Shared with the desktop GUI.
-pub fn lock(dir: &Path) -> Result<(), CliError> {
+fn lock(dir: &Path) -> Result<(), CliError> {
     let environment = Environment::load(dir)?;
     let lock = environment.computed_lock()?;
     let path = environment.write_lock(&lock)?;
@@ -679,9 +678,7 @@ fn render_differences(differences: &[Difference]) {
     }
 }
 
-/// Create the environment directories and show the plan.
-/// Shared with the desktop GUI.
-pub fn apply(dir: &Path, dry_run: bool) -> Result<(), CliError> {
+fn apply(dir: &Path, dry_run: bool) -> Result<(), CliError> {
     let environment = Environment::load(dir)?;
     let plan = if dry_run {
         environment.plan()?
@@ -712,9 +709,7 @@ pub fn apply(dir: &Path, dry_run: bool) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Run an application. The desktop GUI uses `detach = true` so the
-/// window stays responsive; the container keeps running server-side.
-pub fn run(dir: &Path, application: &str, detach: bool, dry_run: bool) -> Result<(), CliError> {
+fn run(dir: &Path, application: &str, detach: bool, dry_run: bool) -> Result<(), CliError> {
     let environment = Environment::load(dir)?;
     if dry_run {
         return run_dry(&environment, application);
@@ -1403,8 +1398,7 @@ fn copy_path(source: &Path, destination: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Stop running containers. Shared with the desktop GUI.
-pub fn stop(dir: &Path, application: Option<&str>, all: bool, stray: bool) -> Result<(), CliError> {
+fn stop(dir: &Path, application: Option<&str>, all: bool, stray: bool) -> Result<(), CliError> {
     let empty = if stray {
         "no stray containers"
     } else {
@@ -1424,19 +1418,17 @@ pub fn stop(dir: &Path, application: Option<&str>, all: bool, stray: bool) -> Re
 /// Print `logs` output for an application's running containers.
 /// Read-only like `status`: no audit entry, exit 0 when idle.
 fn logs(dir: &Path, application: &str, tail: Option<usize>) -> Result<(), CliError> {
-    logs_with(dir, application, tail, &ContainerRuntime::from_env())?;
-    Ok(())
+    logs_with(dir, application, tail, &ContainerRuntime::from_env())
 }
 
 /// [`logs`] with an injected runtime, so tests do not depend on the
-/// process environment or an installed container CLI. Returns the
-/// `(container name, log output)` pairs for GUI callers.
-pub fn logs_with(
+/// process environment or an installed container CLI.
+fn logs_with(
     dir: &Path,
     application: &str,
     tail: Option<usize>,
     runtime: &ContainerRuntime,
-) -> Result<Vec<(String, String)>, CliError> {
+) -> Result<(), CliError> {
     use velink_env::RuntimePlacement;
 
     let environment = Environment::load(dir)?;
@@ -1455,7 +1447,7 @@ pub fn logs_with(
     let entries = runtime.logs_by_application(application, tail)?;
     if entries.is_empty() {
         println!("no running containers for {application}");
-        return Ok(entries);
+        return Ok(());
     }
     for (name, output) in &entries {
         if entries.len() > 1 {
@@ -1466,12 +1458,10 @@ pub fn logs_with(
             println!();
         }
     }
-    Ok(entries)
+    Ok(())
 }
 
-/// Freeze running containers for an application (cgroup freezer).
-/// Shared with the desktop GUI.
-pub fn suspend(dir: &Path, application: Option<&str>, all: bool, stray: bool) -> Result<(), CliError> {
+fn suspend(dir: &Path, application: Option<&str>, all: bool, stray: bool) -> Result<(), CliError> {
     let empty = if stray {
         "no stray containers"
     } else {
@@ -1488,8 +1478,7 @@ pub fn suspend(dir: &Path, application: Option<&str>, all: bool, stray: bool) ->
     )
 }
 
-/// Thaw containers frozen with suspend. Shared with the desktop GUI.
-pub fn resume(dir: &Path, application: Option<&str>, all: bool, stray: bool) -> Result<(), CliError> {
+fn resume(dir: &Path, application: Option<&str>, all: bool, stray: bool) -> Result<(), CliError> {
     let empty = if stray {
         "no stray containers"
     } else {
@@ -1787,8 +1776,7 @@ fn parse_env_entry(value: &str) -> Result<(String, String), String> {
 ///
 /// Anything running that the workspace does not describe is reported as
 /// drift, and anything described but not running is reported as missing.
-/// Shared with the desktop GUI.
-pub fn status(dir: &Path, json: bool) -> Result<(), CliError> {
+fn status(dir: &Path, json: bool) -> Result<(), CliError> {
     let report = collect_status(dir)?;
     if json {
         print!("{}", render_status_json(&report));
@@ -1860,19 +1848,15 @@ pub fn status(dir: &Path, json: bool) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Workspace status for GUIs: desired state, lockfile state and running
-/// containers side by side. Shared with the desktop GUI.
-pub struct StatusReport {
-    pub workspace: String,
-    pub locked: bool,
-    pub applications: Vec<StatusApp>,
-    pub stray: Vec<String>,
-    pub levels: Option<Vec<ReproducibilityLevel>>,
+struct StatusReport {
+    workspace: String,
+    locked: bool,
+    applications: Vec<StatusApp>,
+    stray: Vec<String>,
+    levels: Option<Vec<ReproducibilityLevel>>,
 }
 
-/// Workspace status for GUIs: desired state, lockfile state and running
-/// containers side by side. Shared with the desktop GUI.
-pub fn collect_status(dir: &Path) -> Result<StatusReport, CliError> {
+fn collect_status(dir: &Path) -> Result<StatusReport, CliError> {
     let environment = Environment::load(dir)?;
     // Running containers, when the container CLI is available. Anything else
     // (missing CLI, daemon down) means "unknown", never an error here.
@@ -2086,20 +2070,18 @@ fn render_status_json(report: &StatusReport) -> String {
     output
 }
 
-/// One workspace application with its desired and observed state.
-/// Shared with the desktop GUI.
-pub struct StatusApp {
-    pub name: String,
-    pub runtime: String,
-    pub manifest_digest: String,
-    pub image_digest: Option<String>,
-    pub verified: bool,
-    pub running: Vec<String>,
-    pub running_known: bool,
+struct StatusApp {
+    name: String,
+    runtime: String,
+    manifest_digest: String,
+    image_digest: Option<String>,
+    verified: bool,
+    running: Vec<String>,
+    running_known: bool,
     /// Environment declarations as `NAME=source`. Never values (EC-12).
-    pub env: Vec<String>,
+    env: Vec<String>,
     /// Declared host GUI program as `program args...`, when present.
-    pub gui: Option<String>,
+    gui: Option<String>,
 }
 
 fn short_digest(digest: &str) -> String {
