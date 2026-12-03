@@ -78,6 +78,10 @@ pub struct Screen {
     use_alt: bool,
     /// Cursor saved by 1048/1049, restored on exit.
     saved_cursor: Cursor,
+    /// Top of the scroll region (DECSTBM). 0-based, inclusive.
+    scroll_top: usize,
+    /// Bottom of the scroll region (DECSTBM). 0-based, inclusive.
+    scroll_bottom: usize,
 }
 
 impl Screen {
@@ -99,6 +103,8 @@ impl Screen {
             alt_cursor: Cursor { row: 0, col: 0 },
             use_alt: false,
             saved_cursor: Cursor { row: 0, col: 0 },
+            scroll_top: 0,
+            scroll_bottom: rows - 1,
         }
     }
 
@@ -225,6 +231,7 @@ impl Screen {
             Op::EraseLine(mode) => self.erase_line(*mode),
             Op::SaveCursor => self.saved_cursor = self.cursor,
             Op::RestoreCursor => self.cursor = self.saved_cursor,
+            Op::SetScrollRegion { top, bottom } => self.set_scroll_region(*top, *bottom),
             Op::SetAttributes(attrs) => self.attrs = *attrs,
             Op::SetTitle(title) => self.title = Some(title.clone()),
             Op::DecSet(modes) => self.dec_set(modes),
@@ -321,6 +328,8 @@ impl Screen {
         }
         self.cols = cols;
         self.rows = rows;
+        self.scroll_top = 0;
+        self.scroll_bottom = rows - 1;
         self.cursor.row = self.cursor.row.min(rows - 1);
         self.cursor.col = self.cursor.col.min(cols - 1);
         self.alt_cursor.row = self.alt_cursor.row.min(rows - 1);
@@ -366,25 +375,65 @@ impl Screen {
     }
 
     fn newline(&mut self) {
-        if self.cursor.row + 1 >= self.rows {
+        if self.cursor.row == self.scroll_bottom {
+            // At the bottom of the scroll region: scroll it. A
+            // sub-region moves only its own lines.
             self.scroll_up();
+        } else if self.cursor.row + 1 >= self.rows {
+            // Outside the region on the last line: only a full-screen
+            // region scrolls; the cursor holds elsewhere.
+            if self.scroll_top == 0 && self.scroll_bottom + 1 >= self.rows {
+                self.scroll_up();
+            }
         } else {
             self.cursor.row += 1;
         }
         self.cursor.col = 0;
     }
 
-    fn scroll_up(&mut self) {
-        let top = self.grid.remove(0);
-        // The alternate screen scrolls in place and keeps no history.
-        if !self.use_alt {
-            self.scrollback.push(top);
-            if self.scrollback.len() > self.scrollback_limit {
-                let excess = self.scrollback.len() - self.scrollback_limit;
-                self.scrollback.drain(..excess);
-            }
+    /// Set the DECSTBM scroll region from 1-based line numbers (`0`
+    /// means the default edge). Invalid ranges are ignored; the cursor
+    /// homes to the top of the new region.
+    fn set_scroll_region(&mut self, top: u16, bottom: u16) {
+        if top == 0 && bottom == 0 {
+            self.scroll_top = 0;
+            self.scroll_bottom = self.rows - 1;
+            self.cursor = Cursor { row: 0, col: 0 };
+            return;
         }
-        self.grid.push(vec![Cell::default(); self.cols]);
+        let top = (top.max(1) as usize) - 1;
+        let bottom = if bottom == 0 {
+            self.rows - 1
+        } else {
+            (bottom.max(1) as usize) - 1
+        };
+        if top < bottom && bottom < self.rows {
+            self.scroll_top = top;
+            self.scroll_bottom = bottom;
+            self.cursor = Cursor { row: top, col: 0 };
+        }
+    }
+
+    fn scroll_up(&mut self) {
+        if self.scroll_top == 0 && self.scroll_bottom + 1 >= self.rows {
+            let top = self.grid.remove(0);
+            // The alternate screen scrolls in place and keeps no history.
+            if !self.use_alt {
+                self.scrollback.push(top);
+                if self.scrollback.len() > self.scrollback_limit {
+                    let excess = self.scrollback.len() - self.scrollback_limit;
+                    self.scrollback.drain(..excess);
+                }
+            }
+            self.grid.push(vec![Cell::default(); self.cols]);
+        } else {
+            // A sub-region scrolls in place and keeps no history: the
+            // top region line falls off and a blank line appears at
+            // the region bottom.
+            self.grid.remove(self.scroll_top);
+            self.grid
+                .insert(self.scroll_bottom, vec![Cell::default(); self.cols]);
+        }
         // New output takes the view back to live.
         self.scroll_offset = 0;
     }
@@ -645,6 +694,36 @@ mod tests {
         let line = screen.line(0).unwrap();
         assert!(line[0].underline && line[0].inverse && line[0].strikethrough);
         assert!(!line[1].underline && !line[1].inverse && !line[1].strikethrough);
+    }
+
+    #[test]
+    fn scroll_region_confines_scrolling() {
+        let mut screen = Screen::new(4, 5);
+        // Fill rows 0-4 with their digit.
+        for row in 0..5 {
+            screen.apply(&Op::CursorPosition {
+                row: row as u16,
+                col: 0,
+            });
+            screen.apply(&Op::Text(char::from_digit(row as u32, 10).unwrap()));
+        }
+        // Region = lines 2-4 (1-based); cursor homes to its top.
+        screen.apply_all(&Parser::new().feed(b"\x1b[2;4r"));
+        assert_eq!(screen.cursor(), Cursor { row: 1, col: 0 });
+        // Three newlines from the region top scroll twice; row 0 and
+        // row 4 stay put, and no history is kept for sub-regions.
+        screen.apply_all(&Parser::new().feed(b"\n\n\n"));
+        assert_eq!(screen.line_text(0), Some("0".to_owned()));
+        assert_eq!(screen.line_text(4), Some("4".to_owned()));
+        assert_eq!(screen.line_text(1), Some("2".to_owned()));
+        assert_eq!(screen.line_text(2), Some("3".to_owned()));
+        assert_eq!(screen.line_text(3), Some(String::new()));
+        assert_eq!(screen.scrollback_len(), 0);
+        // Invalid ranges are ignored; bare `CSI r` resets to full.
+        screen.apply_all(&Parser::new().feed(b"\x1b[4;2r"));
+        screen.apply_all(&Parser::new().feed(b"\x1b[r"));
+        screen.apply_all(&Parser::new().feed(b"\n"));
+        assert_eq!(screen.scrollback_len(), 0);
     }
 
     #[test]

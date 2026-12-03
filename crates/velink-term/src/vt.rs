@@ -33,6 +33,13 @@ pub enum Op {
     SaveCursor,
     /// Restore the cursor position (DECRC `ESC 8`, `CSI u`).
     RestoreCursor,
+    /// Set the scroll region (DECSTBM `CSI top ; bottom r`). Values are
+    /// 1-based line numbers; `0` (or an absent parameter) means the
+    /// default edge. An invalid range is ignored by the screen.
+    SetScrollRegion {
+        top: u16,
+        bottom: u16,
+    },
     CursorUp(u16),
     CursorDown(u16),
     CursorForward(u16),
@@ -320,6 +327,12 @@ impl Parser {
                     b'K' => Some(Op::EraseLine(csi_flag(params, *seen) as u8)),
                     b's' => Some(Op::SaveCursor),
                     b'u' => Some(Op::RestoreCursor),
+                    b'r' => Some(Op::SetScrollRegion {
+                        // A bare `CSI r` arrives as `[0]`; both zero
+                        // means "reset to the full screen".
+                        top: params.first().copied().unwrap_or(0),
+                        bottom: params.get(1).copied().unwrap_or(0),
+                    }),
                     b'm' => Some(Op::SetAttributes(sgr_attributes(params))),
                     b'h' | b'l' if *private == Some(b'?') => {
                         // The outer arm already pushed `current`; a bare
@@ -581,6 +594,23 @@ mod tests {
         assert_eq!(parse(b"\x1b[u"), vec![Op::RestoreCursor]);
         // Same bytes, spelled out explicitly.
         assert_eq!(parse(&[0x1b, b'[', b'u']), vec![Op::RestoreCursor]);
+    }
+
+    #[test]
+    fn scroll_region_params_parse() {
+        // `CSI top ; bottom r`; a bare `CSI r` resets to full screen.
+        assert_eq!(
+            parse(b"\x1b[2;4r"),
+            vec![Op::SetScrollRegion { top: 2, bottom: 4 }]
+        );
+        assert_eq!(
+            parse(b"\x1b[r"),
+            vec![Op::SetScrollRegion { top: 0, bottom: 0 }]
+        );
+        assert_eq!(
+            parse(b"\x1b[3r"),
+            vec![Op::SetScrollRegion { top: 3, bottom: 0 }]
+        );
     }
 
     #[test]
