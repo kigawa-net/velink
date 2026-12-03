@@ -43,7 +43,12 @@ struct TextureEntry {
     generation: u64,
     size: (u32, u32),
     texture: egui::TextureHandle,
+    /// Last time this texture was drawn or updated, for budget eviction.
+    last_used: f64,
 }
+
+/// Total pixels kept in window textures (~128 MiB at 4 bytes per pixel).
+const TEXTURE_BUDGET_PIXELS: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 struct PopupInfo {
@@ -1888,6 +1893,7 @@ impl Shell {
                 return;
             }
             entry.generation = frame.header.generation;
+            entry.last_used = self.now;
         } else if full {
             let texture = ctx.load_texture(
                 format!("velink-frame-{window}"),
@@ -1900,8 +1906,31 @@ impl Shell {
                     generation: frame.header.generation,
                     size: (width as u32, height as u32),
                     texture,
+                    last_used: self.now,
                 },
             );
+        }
+    }
+
+    /// Drop the least recently used hidden textures until the pixel budget
+    /// is met. Visible textures are never evicted; they are re-fetched as a
+    /// full frame when shown again.
+    fn enforce_texture_budget(&mut self, visible: &HashSet<u64>) {
+        let sizes: HashMap<u64, (u64, f64)> = self
+            .textures
+            .iter()
+            .map(|(id, entry)| {
+                (
+                    *id,
+                    (
+                        u64::from(entry.size.0) * u64::from(entry.size.1),
+                        entry.last_used,
+                    ),
+                )
+            })
+            .collect();
+        for id in texture_evictions(&sizes, visible, TEXTURE_BUDGET_PIXELS) {
+            self.textures.remove(&id);
         }
     }
 
@@ -2200,6 +2229,12 @@ impl Shell {
             }
         }
         let shown = shown_windows(&windows, &roots);
+        for window in &shown {
+            if let Some(entry) = self.textures.get_mut(window) {
+                entry.last_used = self.now;
+            }
+        }
+        self.enforce_texture_budget(&shown);
         if self.visible_windows.as_ref() != Some(&shown) || self.now >= self.next_visibility_check {
             let mut ids: Vec<u64> = shown.iter().copied().collect();
             ids.sort_unstable();
@@ -4029,6 +4064,33 @@ fn shown_windows(windows: &[velink_ipc::WindowInfo], roots: &HashSet<u64>) -> Ha
         .collect()
 }
 
+/// Windows whose textures to drop so their total pixel count fits `budget`.
+///
+/// Least recently used hidden windows go first. If the visible windows alone
+/// exceed the budget, everything hidden is evicted and the rest is kept.
+fn texture_evictions(
+    sizes: &HashMap<u64, (u64, f64)>,
+    visible: &HashSet<u64>,
+    budget: u64,
+) -> Vec<u64> {
+    let mut total: u64 = sizes.values().map(|(pixels, _)| *pixels).sum();
+    let mut hidden: Vec<(u64, u64, f64)> = sizes
+        .iter()
+        .filter(|(id, _)| !visible.contains(id))
+        .map(|(id, (pixels, used))| (*id, *pixels, *used))
+        .collect();
+    hidden.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let mut evicted = Vec::new();
+    for (id, pixels, _) in hidden {
+        if total <= budget {
+            break;
+        }
+        evicted.push(id);
+        total = total.saturating_sub(pixels);
+    }
+    evicted
+}
+
 fn drop_zone(rect: Rect, position: egui::Pos2) -> (SplitAxis, bool) {
     let left = position.x - rect.left();
     let right = rect.right() - position.x;
@@ -4646,6 +4708,22 @@ mod tests {
             dialog: false,
             modal: false,
         }
+    }
+
+    #[test]
+    fn texture_budget_evicts_the_oldest_hidden_windows() {
+        let sizes = HashMap::from([
+            (1_u64, (10_u64, 1.0)),
+            (2, (10, 2.0)),
+            (3, (10, 3.0)),
+            (4, (10, 4.0)),
+        ]);
+        let visible = HashSet::from([4_u64]);
+        assert!(texture_evictions(&sizes, &visible, 40).is_empty());
+        assert_eq!(texture_evictions(&sizes, &visible, 25), vec![1, 2]);
+        // The visible window is over budget on its own: keep it and drop
+        // every hidden texture.
+        assert_eq!(texture_evictions(&sizes, &visible, 0), vec![1, 2, 3]);
     }
 
     #[test]
