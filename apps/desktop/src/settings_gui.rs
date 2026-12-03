@@ -66,7 +66,10 @@ impl eframe::App for SettingsWindow {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("velink Settings");
             ui.add_space(12.0);
-            let field_width = ui.available_width() - 90.0;
+            // Fixed width: `available_width` measured here feeds the grid's
+            // column sizing back into itself, which shrinks the fields to a
+            // sliver. A constant is deterministic on every platform.
+            const FIELD_WIDTH: f32 = 360.0;
             egui::Grid::new("settings_fields")
                 .spacing([12.0, 10.0])
                 .show(ui, |ui| {
@@ -77,7 +80,7 @@ impl eframe::App for SettingsWindow {
                         ("Scope", &mut self.settings.auth.scope),
                     ] {
                         ui.label(label);
-                        ui.add(egui::TextEdit::singleline(value).desired_width(field_width));
+                        ui.add(egui::TextEdit::singleline(value).desired_width(FIELD_WIDTH));
                         ui.end_row();
                     }
                 });
