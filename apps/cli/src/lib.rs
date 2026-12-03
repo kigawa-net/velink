@@ -164,6 +164,11 @@ pub enum Command {
         /// Label used in diagnostics (default: native).
         #[arg(long, default_value = "native")]
         application: String,
+        /// Environment entries (KEY=VALUE) for the spawned process.
+        /// Repeatable. Values are resolved by the shell that invokes
+        /// velink; never put secrets in shared shell history.
+        #[arg(long, value_parser = parse_env_entry)]
+        env: Vec<(String, String)>,
         /// Program and arguments. Put program options after `--`.
         #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
@@ -312,8 +317,9 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
         Command::LaunchHost {
             socket,
             application,
+            env,
             command,
-        } => launch_host(&cli.dir, socket.as_deref(), &application, &command),
+        } => launch_host(&cli.dir, socket.as_deref(), &application, &env, &command),
         Command::Deploy { node } => Err(CliError::Unsupported(format!(
             "deploy --node {node} requires the exkes remote runtime, which is not configured"
         ))),
@@ -478,10 +484,11 @@ fn launch_host(
     dir: &Path,
     socket: Option<&Path>,
     application: &str,
+    env: &[(String, String)],
     command: &[String],
 ) -> Result<(), CliError> {
     let socket = compositor_socket_path(socket)?;
-    launch_host_at(&socket, application, command, &[])?;
+    launch_host_at(&socket, application, command, env)?;
     velink_env::audit_log(dir, "launch", &format!("launched {application}"));
     Ok(())
 }
@@ -1432,6 +1439,27 @@ fn parse_browser(value: &str) -> Option<BrowserKind> {
     }
 }
 
+/// Parse a `KEY=VALUE` environment entry for `velink launch --env`.
+/// The key must be a valid environment variable name; the value may be
+/// empty and may itself contain `=`.
+fn parse_env_entry(value: &str) -> Result<(String, String), String> {
+    let (key, val) = value
+        .split_once('=')
+        .ok_or_else(|| format!("expected KEY=VALUE, got {value:?}"))?;
+    if key.is_empty()
+        || !key
+            .chars()
+            .all(|char| char.is_ascii_alphanumeric() || char == '_')
+        || key
+            .chars()
+            .next()
+            .is_some_and(|first| first.is_ascii_digit())
+    {
+        return Err(format!("invalid environment variable name {key:?}"));
+    }
+    Ok((key.to_owned(), val.to_owned()))
+}
+
 /// Desired state, lockfile state and running containers side by side.
 ///
 /// Anything running that the workspace does not describe is reported as
@@ -2202,12 +2230,16 @@ mod tests {
     }
 
     #[test]
-    fn launch_host_parses_a_program_and_arguments() {
+    fn launch_host_parses_env_and_program_arguments() {
         let cli = Cli::try_parse_from([
             "velink",
             "launch",
             "--application",
             "term",
+            "--env",
+            "LOG_LEVEL=debug",
+            "--env",
+            "EMPTY=",
             "weston-terminal",
             "--font-size=12",
         ])
@@ -2216,11 +2248,71 @@ mod tests {
             cli.command,
             Command::LaunchHost {
                 application,
+                env,
                 command,
                 ..
             } if application == "term"
+                && env == vec![
+                    ("LOG_LEVEL".to_owned(), "debug".to_owned()),
+                    ("EMPTY".to_owned(), String::new()),
+                ]
                 && command == vec!["weston-terminal".to_owned(), "--font-size=12".to_owned()]
         ));
+
+        // No `=`, empty key and leading digits are rejected by clap.
+        for bad in ["NOEQUALS", "=x", "9LIVES=y"] {
+            assert!(
+                Cli::try_parse_from(["velink", "launch", "--env", bad, "prog"]).is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            parse_env_entry("A=b=c").unwrap(),
+            ("A".to_owned(), "b=c".to_owned())
+        );
+    }
+
+    #[test]
+    fn launch_host_forwards_env_through_ipc() {
+        use std::os::unix::net::UnixListener;
+        use velink_ipc::{Request, Response};
+
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("lenv".to_owned())).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("test.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (request, payload): (Request, Vec<u8>) =
+                velink_ipc::read_message(&mut stream).unwrap();
+            assert!(payload.is_empty());
+            assert_eq!(
+                request,
+                Request::LaunchHost {
+                    application: "term".into(),
+                    program: "weston-terminal".into(),
+                    args: Vec::new(),
+                    env: vec![("LOG_LEVEL".into(), "debug".into())],
+                }
+            );
+            velink_ipc::write_message(&mut stream, &Response::Launched { launch: 5 }, &[]).unwrap();
+        });
+
+        launch_host(
+            workspace.path(),
+            Some(&socket),
+            "term",
+            &[("LOG_LEVEL".to_owned(), "debug".to_owned())],
+            &["weston-terminal".to_owned()],
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        // The audit entry names the application, never env values.
+        let audit = fs::read_to_string(workspace.path().join(".velink/audit.log")).unwrap();
+        assert!(audit.contains("\"event\":\"launch\""));
+        assert!(!audit.contains("debug"));
     }
 
     #[test]

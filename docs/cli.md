@@ -309,11 +309,15 @@ velink resume editor
 velink launch gtk4-demo
 velink launch --application terminal weston-terminal --font-size=12
 velink launch --socket /path/to/velink.sock weston-terminal
+velink launch --env LOG_LEVEL=debug --env API_TOKEN_URL=file:///run/secrets/url weston-terminal
 ```
 
 稼働中の compositor の仮想 Wayland Display 上で、ホストの GUI プログラムを起動します。
 最初に作られたトップレベルウィンドウが Shell のタブとして表示されます（NA-01 / NA-02）。
 
+- `--env KEY=VALUE` で実行環境変数を渡せます（繰り返し可）。`spec.env` の
+  `valueFrom` と異なり、その場の値がそのまま送られるため、秘密情報は履歴に
+  残るシェル履歴に注意して使ってください
 - 信頼済みアプリ専用です。コンテナ隔離はなく、ホストのユーザー権限で動作します
 - `WAYLAND_DISPLAY`、`GDK_BACKEND=wayland`、`QT_QPA_PLATFORM=wayland` を設定して起動します
 - XWayland は提供しないため、Wayland 非対応のアプリは表示できません
