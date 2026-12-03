@@ -84,6 +84,13 @@ pub enum Command {
         #[arg(long)]
         tail: Option<usize>,
     },
+    /// Run a command in an application's running containers.
+    Exec {
+        application: String,
+        /// Command and arguments. Put command options after `--`.
+        #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
     /// Freeze running containers for an application (cgroup freezer).
     Suspend {
         /// Omitted when `--all` or `--stray` selects the targets.
@@ -297,6 +304,10 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
             stray,
         } => stop(&cli.dir, application.as_deref(), all, stray),
         Command::Logs { application, tail } => logs(&cli.dir, &application, tail),
+        Command::Exec {
+            application,
+            command,
+        } => exec(&cli.dir, &application, &command),
         Command::Suspend {
             application,
             all,
@@ -1493,6 +1504,58 @@ fn logs_with(
     Ok(())
 }
 
+/// Run a command in an application's running containers. Unlike `logs`,
+/// this can change container state, so it is audited (command only,
+/// never output).
+fn exec(dir: &Path, application: &str, command: &[String]) -> Result<(), CliError> {
+    exec_with(dir, application, command, &ContainerRuntime::from_env())
+}
+
+/// [`exec`] with an injected runtime, so tests do not depend on the
+/// process environment or an installed container CLI.
+fn exec_with(
+    dir: &Path,
+    application: &str,
+    command: &[String],
+    runtime: &ContainerRuntime,
+) -> Result<(), CliError> {
+    use velink_env::RuntimePlacement;
+
+    let environment = Environment::load(dir)?;
+    let resolved = environment.resolve(application)?;
+    if !matches!(resolved.runtime, RuntimePlacement::LocalContainer) {
+        return Err(CliError::Message(format!(
+            "{application} does not use the container runtime"
+        )));
+    }
+    if !runtime.cli_available() {
+        return Err(CliError::Message(format!(
+            "{} is not installed; set VELINK_CONTAINER_BIN or install Rootless Podman",
+            runtime.binary_name()
+        )));
+    }
+    let entries = runtime.exec_in_application(application, command)?;
+    if entries.is_empty() {
+        println!("no running containers for {application}");
+        return Ok(());
+    }
+    for (name, output) in &entries {
+        if entries.len() > 1 {
+            println!("== {name} ==");
+        }
+        print!("{output}");
+        if !output.ends_with('\n') {
+            println!();
+        }
+    }
+    velink_env::audit_log(
+        dir,
+        "exec",
+        &format!("{application}: {}", command.join(" ")),
+    );
+    Ok(())
+}
+
 /// Freeze running containers for an application (cgroup freezer).
 /// Shared with the desktop GUI.
 pub fn suspend(
@@ -2386,6 +2449,73 @@ mod tests {
         let runtime =
             ContainerRuntime::new(velink_runtime::ContainerConfig::new(stub.to_string_lossy()));
         (directory, runtime, log)
+    }
+
+    #[test]
+    fn exec_runs_in_each_container_and_audits() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("st".to_owned())).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let stub = directory.path().join("podman-stub");
+        let calls = directory.path().join("calls.log");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = ps ]; then printf 'aaa111 velink-editor-1 velink.application=editor\\n'; elif [ \"$1\" = exec ]; then printf '%s\\n' \"$@\" >> {}; printf 'uid=0\\n'; else exit 1; fi\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let runtime =
+            ContainerRuntime::new(velink_runtime::ContainerConfig::new(stub.to_string_lossy()));
+        exec_with(
+            workspace.path(),
+            "editor",
+            &["id".to_owned(), "-u".to_owned()],
+            &runtime,
+        )
+        .unwrap();
+        let recorded = std::fs::read_to_string(&calls).unwrap();
+        assert!(
+            recorded.contains("exec\nvelink-editor-1\nid\n-u"),
+            "{recorded}"
+        );
+        // The command is audited; output never is.
+        let audit = std::fs::read_to_string(workspace.path().join(".velink/audit.log")).unwrap();
+        assert!(audit.contains("\"event\":\"exec\""), "{audit}");
+        assert!(audit.contains("editor: id -u"), "{audit}");
+    }
+
+    #[test]
+    fn exec_reports_idle_and_rejects_non_containers() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("st".to_owned())).unwrap();
+        let (_directory, runtime, _log) = stub_ps_only("");
+        exec_with(workspace.path(), "editor", &["true".to_owned()], &runtime).unwrap();
+        let error =
+            exec_with(workspace.path(), "browser", &["true".to_owned()], &runtime).unwrap_err();
+        assert!(
+            matches!(&error, CliError::Message(message) if message.contains("does not use the container runtime")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn exec_parses_command_after_double_dash() {
+        let cli =
+            Cli::try_parse_from(["velink", "exec", "editor", "--", "ls", "-la", "--all"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Exec { application, command }
+                if application == "editor"
+                    && command
+                        == vec!["ls".to_owned(), "-la".to_owned(), "--all".to_owned()]
+        ));
     }
 
     #[test]

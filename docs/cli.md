@@ -345,6 +345,17 @@ velink logs editor --tail 50
 何も動いていなければ `no running containers for <app>` と表示して
 終了コード 0 で終わります。参照系のため監査ログには残りません。
 
+```sh
+velink exec editor -- id -u
+velink exec editor -- sh -c 'ls /workspace'
+```
+
+稼働中コンテナでコマンドを実行します（`podman exec` の透過利用）。
+`--` 以降がそのまま渡されます。非対話式で、stdout と stderr を
+合わせて表示します。複数ある場合はログと同様に見出し付きで全て表示します。
+コンテナの状態を変え得るため、実行コマンドは監査ログに残ります
+（出力は残りません）。何も動いていなければ終了コード 0 で終わります。
+
 ### 13. ホストGUIアプリの起動
 
 ```sh

@@ -258,6 +258,47 @@ impl ContainerRuntime {
         self.act_on_application(application, "resume", &["unpause"])
     }
 
+    /// Run a command in every running container of the application
+    /// (`podman exec <name> <argv...>`). Returns `(container name,
+    /// combined output)` pairs in listing order. Non-interactive: stdin
+    /// is closed, stdout and stderr are captured together.
+    /// An empty result means nothing is running, not an error.
+    pub fn exec_in_application(
+        &self,
+        application: &str,
+        argv: &[String],
+    ) -> Result<Vec<(String, String)>, RuntimeError> {
+        let mut collected = Vec::new();
+        for container in self
+            .list()?
+            .into_iter()
+            .filter(|container| container.application == application)
+        {
+            let mut command = std::process::Command::new(&self.config.binary);
+            command
+                .arg("exec")
+                .arg(&container.name)
+                .args(argv)
+                .stdin(Stdio::null())
+                .stderr(Stdio::piped());
+            let output = output_with_retry(&mut command).map_err(|error| {
+                RuntimeError::Backend(format!("could not exec in {}: {error}", container.name))
+            })?;
+            if !output.status.success() {
+                return Err(RuntimeError::Backend(format!(
+                    "{} exec in {} failed: {}",
+                    self.config.binary,
+                    container.name,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+            let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+            combined.push_str(&String::from_utf8_lossy(&output.stderr));
+            collected.push((container.name, combined));
+        }
+        Ok(collected)
+    }
+
     /// Fetch `logs` output for every running container of the application.
     /// Returns `(container name, log output)` pairs in listing order.
     /// An empty result means nothing is running, not an error.
