@@ -149,7 +149,11 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> 
             Request::ListWindows => Response::Windows {
                 windows: shared.list_windows(),
             },
-            Request::Launch { browser, url } => match shared.launch(browser, &url) {
+            Request::Launch {
+                browser,
+                url,
+                private,
+            } => match shared.launch(browser, &url, private) {
                 Ok(launch) => Response::Launched { launch },
                 Err(error) => Response::Error {
                     message: error.to_string(),

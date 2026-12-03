@@ -49,6 +49,9 @@ Workspace ごとに既定ブラウザを設定できます。Command Palette の
 **Workspace Browser: Firefox / Chromium / Automatic** で選択し、
 **Open Workspace Browser** でそのブラウザを開きます。
 
+Command Palette の **Open Private in Firefox / Chromium** でプライベートウィンドウを
+開きます。タブの URL は `about:blank` として扱い、閲覧履歴には記録しません。
+
 Command Palette の **Open Host App** から、ホストの Wayland GUI アプリを
 プログラム名と引数で起動できます（例: `weston-terminal --font-size=12`）。
 引用符とバックスラッシュに対応します。コンテナ隔離はないため信頼済みアプリ専用です。

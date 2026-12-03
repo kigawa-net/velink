@@ -812,7 +812,7 @@ impl Shell {
         self.chrome_hold_until = self.now + 1.2;
     }
 
-    fn open_browser(&mut self, kind: BrowserKind) {
+    fn open_browser(&mut self, kind: BrowserKind, private: bool) {
         if self.session.is_none() {
             match BrowserSession::start(&self.settings) {
                 Ok(session) => self.session = Some(session),
@@ -822,21 +822,28 @@ impl Shell {
                 }
             }
         }
-        let url = self
-            .focused_url()
-            .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
-            .unwrap_or_else(|| "about:blank".to_owned());
+        let url = if private {
+            "about:blank".to_owned()
+        } else {
+            self.focused_url()
+                .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+                .unwrap_or_else(|| "about:blank".to_owned())
+        };
         let browser = match kind {
             BrowserKind::Firefox => velink_ipc::Browser::Firefox,
             BrowserKind::Chromium => velink_ipc::Browser::Chromium,
         };
-        let launch = match self
+        let client = self
             .session
             .as_mut()
             .expect("session was created above")
-            .client()
-            .launch(browser, &url)
-        {
+            .client();
+        let launched = if private {
+            client.launch_private(browser, &url)
+        } else {
+            client.launch(browser, &url)
+        };
+        let launch = match launched {
             Ok(launch) => launch,
             Err(error) => {
                 self.drop_session();
@@ -844,21 +851,29 @@ impl Shell {
                 return;
             }
         };
-        let tab = self.add_external_tab(
-            launch,
-            None,
-            url.clone(),
-            format!("{}: starting", browser_name(kind)),
-            Some(kind),
-            None,
-            None,
-        );
-        self.audit
-            .log("browser_launch", &format!("{} {}", browser_name(kind), url));
-        self.record_history(&url);
+        let title = if private {
+            format!("{} Private: starting", browser_name(kind))
+        } else {
+            format!("{}: starting", browser_name(kind))
+        };
+        // Private tabs keep `about:blank` as their rendered address so the
+        // requested URL is not written to the session file. History is not
+        // recorded either.
+        let tab = self.add_external_tab(launch, None, url.clone(), title, Some(kind), None, None);
+        if private {
+            self.audit.log("browser_launch_private", browser_name(kind));
+        } else {
+            self.audit
+                .log("browser_launch", &format!("{} {}", browser_name(kind), url));
+            self.record_history(&url);
+        }
         self.pending_launches.insert(tab, self.now + 30.0);
         self.activate_tab(tab);
-        self.toast(format!("Starting {}...", browser_name(kind)));
+        if private {
+            self.toast(format!("Starting private {}...", browser_name(kind)));
+        } else {
+            self.toast(format!("Starting {}...", browser_name(kind)));
+        }
         self.chrome_hold_until = self.now + 1.5;
     }
 
@@ -1549,7 +1564,8 @@ impl Shell {
                 self.open_terminal(None);
                 self.chrome_hold_until = self.now + 1.2;
             }
-            Action::OpenBrowser(kind) => self.open_browser(kind),
+            Action::OpenBrowser(kind) => self.open_browser(kind, false),
+            Action::OpenPrivateBrowser(kind) => self.open_browser(kind, true),
             Action::PromptHostApp => {
                 self.palette = Some(Palette::host_app());
                 self.chrome_open = true;
@@ -1562,7 +1578,7 @@ impl Shell {
                     .active()
                     .and_then(|workspace| workspace.preferred_browser)
                     .unwrap_or(BrowserKind::Chromium);
-                self.open_browser(kind);
+                self.open_browser(kind, false);
             }
             Action::SetWorkspaceBrowser(kind) => {
                 if let Some(workspace) = self.workspaces.active_mut() {

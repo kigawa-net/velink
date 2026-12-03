@@ -17,6 +17,7 @@ pub enum Action {
         browser: BrowserKind,
     },
     OpenBrowser(BrowserKind),
+    OpenPrivateBrowser(BrowserKind),
     PromptHostApp,
     OpenHostApp {
         program: String,
@@ -156,6 +157,16 @@ pub fn static_items() -> Vec<PaletteItem> {
             "Open in Chromium",
             "virtual Wayland",
             Action::OpenBrowser(BrowserKind::Chromium),
+        ),
+        PaletteItem::new(
+            "Open Private in Firefox",
+            "incognito",
+            Action::OpenPrivateBrowser(BrowserKind::Firefox),
+        ),
+        PaletteItem::new(
+            "Open Private in Chromium",
+            "incognito",
+            Action::OpenPrivateBrowser(BrowserKind::Chromium),
         ),
         PaletteItem::new(
             "Open Host App",

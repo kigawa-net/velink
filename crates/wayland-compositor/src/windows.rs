@@ -351,12 +351,12 @@ impl Shared {
     }
 
     /// Start a browser on the virtual display. Returns the launch request ID.
-    pub fn launch(&self, browser: Browser, url: &str) -> io::Result<u64> {
+    pub fn launch(&self, browser: Browser, url: &str, private: bool) -> io::Result<u64> {
         let launch = {
             let mut table = self.table.lock().expect("window table");
             table.request_launch()
         };
-        self.spawn_browser(launch, browser, url, &[])?;
+        self.spawn_browser(launch, browser, url, private, &[])?;
         Ok(launch)
     }
 
@@ -368,6 +368,7 @@ impl Shared {
         launch: u64,
         browser: Browser,
         url: &str,
+        private: bool,
         extra_env: &[(String, String)],
     ) -> io::Result<()> {
         let url = url.trim();
@@ -398,27 +399,34 @@ impl Shared {
         let profile =
             std::env::temp_dir().join(format!("velink-browser-{}-{launch}", std::process::id()));
         let profile = profile.to_string_lossy().into_owned();
-        let firefox_args = ["--no-remote", "--profile", profile.as_str()];
         let chromium_profile = format!("--user-data-dir={profile}");
-        let chromium_args = [
-            "--ozone-platform=wayland",
-            "--enable-features=UseOzonePlatform",
-            "--disable-gpu",
-            "--no-first-run",
-            "--no-default-browser-check",
-            chromium_profile.as_str(),
-        ];
-        let (args, envs): (&[&str], Vec<(&str, &str)>) = match kind {
+        let (mut args, envs): (Vec<&str>, Vec<(&str, &str)>) = match kind {
             BrowserKind::Firefox => (
-                &firefox_args,
+                vec!["--no-remote", "--profile", profile.as_str()],
                 vec![
                     ("WAYLAND_DISPLAY", display.as_str()),
                     ("MOZ_ENABLE_WAYLAND", "1"),
                     ("GDK_BACKEND", "wayland"),
                 ],
             ),
-            BrowserKind::Chromium => (&chromium_args, vec![("WAYLAND_DISPLAY", display.as_str())]),
+            BrowserKind::Chromium => (
+                vec![
+                    "--ozone-platform=wayland",
+                    "--enable-features=UseOzonePlatform",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    chromium_profile.as_str(),
+                ],
+                vec![("WAYLAND_DISPLAY", display.as_str())],
+            ),
         };
+        if private {
+            args.push(match kind {
+                BrowserKind::Firefox => "--private-window",
+                BrowserKind::Chromium => "--incognito",
+            });
+        }
         let mut spec = LaunchSpec::browser(kind, url);
         for (key, value) in envs {
             spec = spec.with_env(key, value);
@@ -429,7 +437,7 @@ impl Shared {
             }
             spec = spec.with_env(key, value);
         }
-        for arg in args {
+        for arg in &args {
             spec = spec.with_arg(*arg);
         }
         let created = self.runtime.lock().expect("runtime provider").create(&spec);
@@ -633,7 +641,7 @@ impl Shared {
                             ));
                         }
                     };
-                    self.spawn_browser(launch, browser, &resolved.url, &env)?;
+                    self.spawn_browser(launch, browser, &resolved.url, false, &env)?;
                     Ok(launch)
                 } else {
                     cancel();

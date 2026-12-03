@@ -110,6 +110,9 @@ pub enum Request {
     Launch {
         browser: Browser,
         url: String,
+        /// Open a private/incognito window.
+        #[serde(default)]
+        private: bool,
     },
     /// Start an OCI application from a pinned image. The image must carry a
     /// `repository@sha256:<hex>` digest; the compositor rejects anything else.
@@ -335,9 +338,19 @@ impl Client {
     }
 
     pub fn launch(&mut self, browser: Browser, url: &str) -> io::Result<u64> {
+        self.launch_with(browser, url, false)
+    }
+
+    /// Start a private/incognito window on the virtual display.
+    pub fn launch_private(&mut self, browser: Browser, url: &str) -> io::Result<u64> {
+        self.launch_with(browser, url, true)
+    }
+
+    fn launch_with(&mut self, browser: Browser, url: &str, private: bool) -> io::Result<u64> {
         match self.request(&Request::Launch {
             browser,
             url: url.to_owned(),
+            private,
         })? {
             Response::Launched { launch } => Ok(launch),
             Response::Error { message } => Err(io::Error::other(message)),
@@ -549,6 +562,21 @@ mod tests {
         let request = Request::Launch {
             browser: Browser::Firefox,
             url: "https://example.com".into(),
+            private: false,
+        };
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, &request, &[]).unwrap();
+        let (decoded, payload): (Request, Vec<u8>) = read_message(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(decoded, request);
+        assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn private_launches_round_trip() {
+        let request = Request::Launch {
+            browser: Browser::Chromium,
+            url: "about:blank".into(),
+            private: true,
         };
         let mut bytes = Vec::new();
         write_message(&mut bytes, &request, &[]).unwrap();
