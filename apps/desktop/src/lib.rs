@@ -40,7 +40,7 @@ pub fn run() -> Result<(), String> {
         // Only TLS endpoints are authenticated; ws:// stays unauthenticated (LAN use).
         let credentials = if url.starts_with("wss://") {
             let cfg = auth::AuthConfig::from_environment(config.as_deref());
-            let token_path = auth::token_path_from(config)
+            let token_path = auth::token_path_from(config.clone())
                 .ok_or("cannot determine the config directory for token.json")?;
             let access_token =
                 auth::obtain_access_token(&cfg, &token_path, &mut std::io::stdout())?;
