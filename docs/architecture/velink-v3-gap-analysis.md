@@ -28,6 +28,16 @@
 >  （`.velink/audit.log`）。
 > - 追記（2026-12-03）: タッチ入力を IPC `Touch` と compositor の
 >   `wl_touch` 転送で実装。実機タッチ環境での確認は残る。
+> - 追記（2026-12-03）: 信頼済みホスト GUI の往復を拡充。`spec.gui` の宣言は
+>   lock・verify（drift）・`status` 表示・`repair` の存在確認・`velink run`
+>   まで配線済み。`LaunchHost` IPC は env を運び、仮想 display 結線が
+>   常に優先される（host display への付け替え不可）。実 compositor
+>   バイナリ経由の E2E が通る。`velink launch --env` で場当たり指定も可。
+> - 追記（2026-12-03）: 運用系 CLI を追加。`velink exec`（稼働コンテナで
+>   コマンド実行、コマンドのみ監査）、`status` の env・gui 宣言表示、
+>   端末タブの OSC 0/2 タイトル反映。shell 側は modal ダイアログ、
+>   accessibility 対応、palette からのホストアプリ起動・再起動、desktop の
+>   standalone GUI（status/run/stop/logs/lock/apply）まで到達。
 > - 追記（2026-12-03）: コンテナ CLI の flavor 判定を追加し、Podman の
 >   `--userns=keep-id` と Docker の `--user <uid>:<gid>` を切り替える。
 >   この環境の Docker で `init → lock → apply → verify → run → logs →
