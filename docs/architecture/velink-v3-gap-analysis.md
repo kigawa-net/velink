@@ -49,6 +49,10 @@
 >   xdg_wm_dialog_v1 と toplevel の親を追跡し、Shell は親タブの中央に
 >   重ねて描画、modal 中は背後のポインタとキーボードを遮断する。
 >   実アプリのダイアログでの確認は残る。
+> - 追記（2026-12-03）: GUI コンテナの実描写を確認（Docker + foot）。
+>   その過程で SHM バッファの `offset` を無視していた compositor の
+>   バグを修正（複数バッファを 1 プールに置くクライアントで画面が
+>   真っ黒になっていた）。
 > - 未着色のまま残る本文の表（§1 の Runtime・CLI 行、§2.4、§2.5、§2.12、
 >   §2.16 の P0 行など）は、スナップショット時点の記述として読むこと。
 
@@ -419,7 +423,13 @@ v2.1 は履歴として保持し、新規の設計・実装では v3 を参照�
 - 残り: Podman 実機での GUI アプリ起動と画面表示の確認（この環境に Podman が
   ないため未実施）。追記: Docker では CLI の一連の経路を実機確認済み
   （`VELINK_CONTAINER_BIN=docker`、固定 Digest・読み取り専用 rootfs・mount・
-  Wayland Socket の受け渡し・run/logs/status/stop）。GUI の描画確認は残る。
+  Wayland Socket の受け渡し・run/logs/status/stop）。
+- 追記（2026-12-03）: GUI コンテナの描画も実機確認。foot 入りのイメージを
+  ローカルレジストリに固定 Digest で置き、compositor の仮想ディスプレイ上で
+  起動 → 非ゼロの SHM フレームを取得 → 停止でウィンドウ消滅 → 再起動で
+  同じウィンドウが戻る、まで確認した（`tests/container_gui.rs`、環境変数
+  `VELINK_TEST_GUI_IMAGE` 指定時のみ実行）。この確認で、SHM バッファの
+  `offset` を無視してプール先頭を読んでいた compositor の不具合を修正した。
   Compositor 起動中の `stop_all` は両ランタイムを停止する。
 - 追記: 信頼済みホスト GUI（`spec.gui` / `velink launch` / palette）。compositor の
   `LaunchHost` IPC が `LocalNativeRuntime` で仮想ディスプレイ上に起動する。

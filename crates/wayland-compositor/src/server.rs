@@ -669,12 +669,17 @@ fn copy_shm(ptr: *const u8, len: usize, data: BufferData) -> Option<CapturedFram
         wl_shm::Format::Xrgb8888 => PixelFormat::Xrgb8888,
         _ => return None,
     };
+    let offset = usize::try_from(data.offset).ok()?;
     let size = (data.stride as usize).checked_mul(data.height as usize)?;
-    if size > len || size > 256 * 1024 * 1024 {
+    // The callback hands out the whole pool, not this buffer's slice. A
+    // client with several buffers in one pool (foot does this) stores pixels
+    // after this offset; ignoring it captures the unused prefix.
+    if offset.checked_add(size)? > len || size > 256 * 1024 * 1024 {
         return None;
     }
     // Smithay exposes the mapped SHM pointer only for the duration of this
     // callback. Copy immediately; never retain or dereference it afterwards.
+    let ptr = unsafe { ptr.add(offset) };
     let pixels = unsafe { std::slice::from_raw_parts(ptr, size) }.to_vec();
     Some(CapturedFrame {
         width: data.width as u32,
@@ -921,6 +926,38 @@ fn run(
 mod tests {
     use super::*;
     use crate::windows::Shared;
+
+    #[test]
+    fn copy_shm_reads_the_buffer_at_its_pool_offset() {
+        let mut pool = [0u8; 32];
+        for (index, byte) in pool[8..16].iter_mut().enumerate() {
+            *byte = index as u8 + 1;
+        }
+        let data = BufferData {
+            offset: 8,
+            width: 2,
+            height: 1,
+            stride: 8,
+            format: wl_shm::Format::Xrgb8888,
+        };
+        let captured = copy_shm(pool.as_ptr(), pool.len(), data).expect("captured");
+        assert_eq!(captured.pixels, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(captured.width, 2);
+        assert_eq!(captured.stride, 8);
+    }
+
+    #[test]
+    fn copy_shm_rejects_a_buffer_past_the_pool() {
+        let pool = [0u8; 16];
+        let data = BufferData {
+            offset: 8,
+            width: 4,
+            height: 4,
+            stride: 8,
+            format: wl_shm::Format::Xrgb8888,
+        };
+        assert!(copy_shm(pool.as_ptr(), pool.len(), data).is_none());
+    }
 
     #[test]
     fn starts_and_advertises_a_display() {
