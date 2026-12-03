@@ -319,7 +319,7 @@ mod des {
         for (index, subkey) in subkeys.iter_mut().enumerate() {
             c = rotate28(c, ROTATIONS[index]);
             d = rotate28(d, ROTATIONS[index]);
-            *subkey = permute(((u64::from(c) << 28) | u64::from(d)), 56, &PC2);
+            *subkey = permute((u64::from(c) << 28) | u64::from(d), 56, &PC2);
         }
         let block = permute(u64::from_be_bytes(*block), 64, &IP);
         let (mut left, mut right) = ((block >> 32) as u32, (block & 0xffff_ffff) as u32);
@@ -337,7 +337,7 @@ mod des {
             right = left ^ permute(u64::from(substituted), 32, &P) as u32;
             left = next_left;
         }
-        permute(((u64::from(right) << 32) | u64::from(left)), 64, &FP).to_be_bytes()
+        permute((u64::from(right) << 32) | u64::from(left), 64, &FP).to_be_bytes()
     }
 }
 
