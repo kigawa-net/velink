@@ -7,6 +7,8 @@
 use std::path::{Path, PathBuf};
 
 use velink_env::{Environment, RuntimePlacement};
+
+pub use velink_env::{NewAppKind, NewApplication};
 use velink_runtime::{
     ContainerConfig, ContainerRuntime, LaunchSpec, LocalNativeRuntime, MountSpec, NetworkPolicy,
     RuntimeProvider,
@@ -121,6 +123,22 @@ pub fn apply(dir: &Path) -> OpsResult<String> {
     Ok(format!(
         "environment is ready ({} application(s))",
         plan.applications.len()
+    ))
+}
+
+/// Register a new application in the workspace: writes
+/// `applications/<name>.yaml` and adds its `- ref:` to `workspace.yaml`.
+/// Container images may omit the digest here; run Lock afterwards to pin it.
+pub fn register_application(dir: &Path, app: &NewApplication) -> OpsResult<String> {
+    let path = velink_env::register_application(dir, app).map_err(message)?;
+    velink_env::audit_log(
+        dir,
+        "register",
+        &format!("registered {} -> {}", app.name.trim(), path.display()),
+    );
+    Ok(format!(
+        "registered {} (run Lock to pin, then Run)",
+        app.name.trim()
     ))
 }
 
@@ -329,5 +347,46 @@ mod tests {
     fn missing_workspace_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         assert!(load_status(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn registers_then_lists_the_new_application() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("applications")).unwrap();
+        std::fs::write(
+            root.join("workspace.yaml"),
+            "apiVersion: velink.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ops\nspec:\n  applications: []\n",
+        )
+        .unwrap();
+        let message = register_application(
+            root,
+            &NewApplication {
+                name: "docs".into(),
+                kind: NewAppKind::Browser {
+                    browser: "chromium".into(),
+                    url: "https://example.org".into(),
+                },
+            },
+        )
+        .unwrap();
+        assert!(message.contains("docs"));
+        let status = load_status(root).unwrap();
+        assert_eq!(status.applications.len(), 1);
+        assert_eq!(status.applications[0].name, "docs");
+        // A duplicate registration is an error, not a second entry.
+        assert!(
+            register_application(
+                root,
+                &NewApplication {
+                    name: "docs".into(),
+                    kind: NewAppKind::Browser {
+                        browser: "firefox".into(),
+                        url: "https://example.net".into(),
+                    },
+                }
+            )
+            .is_err()
+        );
     }
 }

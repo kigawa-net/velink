@@ -411,7 +411,11 @@ compositor の起動方法を示して終了します。
 **Browse…**（macOS / Windows は OS 標準ダイアログ、Linux は zenity / kdialog が
 あれば利用可）でも選択できます。Workspace でないフォルダでは案内が表示されます。
 アプリケーションの一覧と状態表示、`Lock` / `Apply`、`Run` / `Stop` / `Logs` を
-備えます。実行・停止・ログ取得などの重い処理はワーカースレッドで行い、
+備えます。**＋ Register** で新しいアプリを登録できます（名前・種類・URL /
+イメージ・コマンドを入力すると `applications/<name>.yaml` を作成し
+`workspace.yaml` に追加。コメント等の書式は保持されます）。
+コンテナアプリは digest 未固定で登録されるので、登録後に **Lock** で pin してから
+**Run** してください。実行・停止・ログ取得・登録などの重い処理はワーカースレッドで行い、
 ウィンドウは固まりません。Workspace ディレクトリは設定ファイルの
 `containers_dir` に保存され、次回起動時に復元されます。
 

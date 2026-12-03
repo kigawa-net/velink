@@ -16,7 +16,9 @@ use std::{
 
 use eframe::egui;
 
-use super::containers_ops::{self, AppStatus, ContainersStatus};
+use super::containers_ops::{
+    self, AppStatus, ContainersStatus, NewAppKind, NewApplication,
+};
 use crate::{
     auth::{self, AuthConfig},
     endpoint, theme,
@@ -91,6 +93,7 @@ enum Job {
     Refresh,
     Lock,
     Apply,
+    Register(NewApplication),
     Run(String),
     Stop(String),
     Logs(String),
@@ -182,6 +185,10 @@ fn spawn_job(dir: PathBuf, job: Job, sender: mpsc::Sender<Outcome>) {
             },
             Job::Lock => Outcome::Done("lock".into(), containers_ops::lock(&dir)),
             Job::Apply => Outcome::Done("apply".into(), containers_ops::apply(&dir)),
+            Job::Register(app) => {
+                let label = format!("register {}", app.name.trim());
+                Outcome::Done(label, containers_ops::register_application(&dir, &app))
+            }
             Job::Run(application) => {
                 let label = format!("run {application}");
                 Outcome::Done(label, containers_ops::run_detached(&dir, &application))
@@ -208,6 +215,14 @@ struct ContainersSection {
     pending: usize,
     sender: mpsc::Sender<Outcome>,
     receiver: mpsc::Receiver<Outcome>,
+    register_open: bool,
+    reg_name: String,
+    reg_is_browser: bool,
+    reg_firefox: bool,
+    reg_url: String,
+    reg_image: String,
+    reg_command: String,
+    reg_error: Option<String>,
 }
 
 impl ContainersSection {
@@ -234,9 +249,18 @@ impl ContainersSection {
                         && (label.starts_with("run ")
                             || label.starts_with("stop ")
                             || label == "apply"
-                            || label == "lock")
+                            || label == "lock"
+                            || label.starts_with("register "))
                     {
                         self.submit(Job::Refresh);
+                    }
+                    if result.is_ok() && label.starts_with("register ") {
+                        self.register_open = false;
+                        self.reg_name.clear();
+                        self.reg_url.clear();
+                        self.reg_image.clear();
+                        self.reg_command.clear();
+                        self.reg_error = None;
                     }
                     self.message = Some(result.map(|text| format!("{label}: {text}")));
                 }
@@ -321,6 +345,47 @@ struct BrowserWindow {
     containers: ContainersSection,
     settings: SettingsSection,
     exit: Rc<RefCell<Option<BrowserExit>>>,
+}
+
+/// Split the command line the user typed into argv parts.
+fn split_command(text: &str) -> Vec<String> {
+    text.split_whitespace().map(str::to_owned).collect()
+}
+
+/// Build a registration request from the form, with GUI-side checks for
+/// empty fields. Deeper validation lives in `velink_env`.
+fn build_registration(
+    name: &str,
+    is_browser: bool,
+    firefox: bool,
+    url: &str,
+    image: &str,
+    command: &str,
+) -> Result<NewApplication, String> {
+    if name.trim().is_empty() {
+        return Err("name must not be empty".into());
+    }
+    let kind = if is_browser {
+        if url.trim().is_empty() {
+            return Err("URL must not be empty".into());
+        }
+        NewAppKind::Browser {
+            browser: if firefox { "firefox" } else { "chromium" }.into(),
+            url: url.trim().to_owned(),
+        }
+    } else {
+        if image.trim().is_empty() {
+            return Err("image repository must not be empty".into());
+        }
+        NewAppKind::Container {
+            image: image.trim().to_owned(),
+            command: split_command(command),
+        }
+    };
+    Ok(NewApplication {
+        name: name.trim().to_owned(),
+        kind,
+    })
 }
 
 impl BrowserWindow {
@@ -483,6 +548,98 @@ impl BrowserWindow {
         }
     }
 
+    fn show_register(&mut self, ui: &mut egui::Ui) {
+        if !self.containers.register_open {
+            return;
+        }
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("Register application").strong().size(14.0));
+                ui.label(
+                    egui::RichText::new("Writes applications/<name>.yaml and adds it to workspace.yaml. Containers need Lock afterwards to pin the image.")
+                        .weak()
+                        .size(12.0),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Name");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.containers.reg_name)
+                            .desired_width(220.0)
+                            .hint_text("my-app"),
+                    );
+                    ui.selectable_value(&mut self.containers.reg_is_browser, true, "Browser");
+                    ui.selectable_value(&mut self.containers.reg_is_browser, false, "Container");
+                });
+                ui.add_space(4.0);
+                if self.containers.reg_is_browser {
+                    ui.horizontal(|ui| {
+                        ui.label("Engine");
+                        ui.selectable_value(&mut self.containers.reg_firefox, true, "Firefox");
+                        ui.selectable_value(&mut self.containers.reg_firefox, false, "Chromium");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("URL");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.containers.reg_url)
+                                .desired_width(ui.available_width().min(420.0))
+                                .hint_text("https://example.com"),
+                        );
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label("Image");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.containers.reg_image)
+                                .desired_width(ui.available_width().min(420.0))
+                                .hint_text("docker.io/library/nginx"),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Command");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.containers.reg_command)
+                                .desired_width(ui.available_width().min(420.0))
+                                .hint_text("optional, e.g. /bin/sh -c 'echo hi'"),
+                        );
+                    });
+                }
+                if let Some(error) = &self.containers.reg_error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let busy = self.containers.pending > 0;
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Register"))
+                        .clicked()
+                    {
+                        match build_registration(
+                            &self.containers.reg_name,
+                            self.containers.reg_is_browser,
+                            self.containers.reg_firefox,
+                            &self.containers.reg_url,
+                            &self.containers.reg_image,
+                            &self.containers.reg_command,
+                        ) {
+                            Ok(app) => {
+                                self.containers.reg_error = None;
+                                self.containers.submit(Job::Register(app));
+                            }
+                            Err(error) => self.containers.reg_error = Some(error),
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.containers.register_open = false;
+                        self.containers.reg_error = None;
+                    }
+                });
+            });
+        ui.add_space(4.0);
+    }
+
     fn show_containers(&mut self, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -499,6 +656,13 @@ impl BrowserWindow {
             }
             if ui.add_enabled(!busy, egui::Button::new("Apply")).clicked() {
                 self.containers.submit(Job::Apply);
+            }
+            if ui
+                .add_enabled(!busy, egui::SelectableLabel::new(self.containers.register_open, "＋ Register"))
+                .clicked()
+            {
+                self.containers.register_open = !self.containers.register_open;
+                self.containers.reg_error = None;
             }
             if busy {
                 ui.add(egui::Spinner::new().size(14.0));
@@ -518,6 +682,7 @@ impl BrowserWindow {
             }
         });
         ui.add_space(4.0);
+        self.show_register(ui);
         if let Some(snapshot) = self.containers.snapshot.clone() {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&snapshot.workspace).strong().size(15.0));
@@ -920,6 +1085,14 @@ pub fn open(
             pending: 0,
             sender,
             receiver,
+            register_open: false,
+            reg_name: String::new(),
+            reg_is_browser: true,
+            reg_firefox: true,
+            reg_url: String::new(),
+            reg_image: String::new(),
+            reg_command: String::new(),
+            reg_error: None,
         },
         settings: SettingsSection::load(&text),
         exit: Rc::clone(&exit),
@@ -1022,6 +1195,36 @@ mod tests {
         containers_ops::lock(root).unwrap();
         let snapshot = summarize(&containers_ops::load_status(root).unwrap());
         assert!(snapshot.locked);
+    }
+
+    #[test]
+    fn registration_form_builds_valid_requests() {
+        assert_eq!(split_command("  /bin/sh   -c 'echo hi' "), vec!["/bin/sh", "-c", "'echo", "hi'"]);
+        let app = build_registration("docs", true, true, "https://example.org", "", "").unwrap();
+        assert_eq!(
+            app,
+            NewApplication {
+                name: "docs".into(),
+                kind: NewAppKind::Browser {
+                    browser: "firefox".into(),
+                    url: "https://example.org".into(),
+                },
+            }
+        );
+        let app = build_registration("job", false, true, "", "docker.io/library/alpine", "/bin/sh").unwrap();
+        assert_eq!(
+            app,
+            NewApplication {
+                name: "job".into(),
+                kind: NewAppKind::Container {
+                    image: "docker.io/library/alpine".into(),
+                    command: vec!["/bin/sh".into()],
+                },
+            }
+        );
+        assert!(build_registration("", true, true, "https://example.org", "", "").is_err());
+        assert!(build_registration("docs", true, true, "", "", "").is_err());
+        assert!(build_registration("job", false, true, "", "", "").is_err());
     }
 
     #[test]
