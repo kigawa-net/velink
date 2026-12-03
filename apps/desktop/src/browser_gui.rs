@@ -771,6 +771,17 @@ impl BrowserWindow {
 impl eframe::App for BrowserWindow {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         theme::apply(ctx);
+        if ctx.input(|state| state.modifiers.ctrl) {
+            for (key, page) in [
+                (egui::Key::Num1, BrowserPage::Remote),
+                (egui::Key::Num2, BrowserPage::Containers),
+                (egui::Key::Num3, BrowserPage::Settings),
+            ] {
+                if ctx.input(|state| state.key_pressed(key)) {
+                    self.page = page;
+                }
+            }
+        }
         let config = self.config.clone();
         self.containers.drain(config.as_deref());
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
@@ -780,7 +791,9 @@ impl eframe::App for BrowserWindow {
                     ui.label("working…");
                 } else {
                     ui.label(match self.page {
-                        BrowserPage::Remote => "Remote: enter an address and press Connect.",
+                        BrowserPage::Remote => {
+                            "Remote: enter an address and press Connect. (Ctrl+1/2/3 switches tabs)"
+                        }
                         BrowserPage::Containers => "Containers: pick a workspace folder.",
                         BrowserPage::Settings => "Settings: saved to the config file.",
                     });
@@ -869,11 +882,14 @@ fn home_dir() -> Option<String> {
 }
 
 /// Open the browser window. `initial_dir` wins, then the saved
-/// `containers_dir` config value, then the home directory.
+/// `containers_dir` config value, then the home directory. `remote_error`
+/// presets the Remote tab error banner (used when a viewer connection fails
+/// so the failure is visible instead of exiting silently).
 pub fn open(
     config: Option<PathBuf>,
     page: BrowserPage,
     initial_dir: Option<String>,
+    remote_error: Option<String>,
 ) -> Result<BrowserExit, String> {
     let text = config
         .as_deref()
@@ -893,7 +909,7 @@ pub fn open(
         remote: RemoteSection {
             endpoint: endpoint::config_string(&text, "endpoint").unwrap_or_default(),
             password: String::new(),
-            error: None,
+            error: remote_error,
         },
         containers: ContainersSection {
             dir,

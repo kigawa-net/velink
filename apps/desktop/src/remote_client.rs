@@ -1,4 +1,5 @@
 //! RFB 3.8 viewer: ZRLE, Hextile and Raw pixels over binary WebSocket messages.
+use eframe::egui;
 use futures_util::{SinkExt, StreamExt};
 use minifb::{Key, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
 use miniz_oxide::{
@@ -6,8 +7,10 @@ use miniz_oxide::{
     inflate::stream::{InflateState, inflate},
 };
 use std::{
+    cell::RefCell,
     collections::HashMap,
     error::Error,
+    rc::Rc,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -21,6 +24,8 @@ use tokio_tungstenite::tungstenite::{
     http::{HeaderValue, header::AUTHORIZATION},
 };
 use velink_core::remote::{RemoteSession, VncConnectionState};
+
+use crate::theme;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const MAX_PIXELS: usize = 16_777_216;
@@ -943,6 +948,7 @@ pub fn run(
     let worker_state = state.clone();
     let worker_send = send.clone();
     let endpoint = endpoint.to_owned();
+    let label = endpoint.clone();
     let task = runtime.spawn(async move {
         let result = match address {
             Some(address) => {
@@ -971,10 +977,115 @@ pub fn run(
             Err(error) => VncConnectionState::Failed(error.to_string()),
         };
     });
+    // The handshake can take up to ~20 s (TCP + RFB setup). Previously there
+    // was no window at all during that time. Show progress with a Cancel
+    // option instead of silence.
+    match connecting_window(&label, state.clone()) {
+        ConnectingOutcome::Cancelled => {
+            task.abort();
+            return Ok(());
+        }
+        ConnectingOutcome::Failed(error) => {
+            task.abort();
+            return Err(error);
+        }
+        ConnectingOutcome::Ready => {}
+    }
     let result = display(state, send);
     task.abort();
     // Dropping the runtime closes the WebSocket and all transport tasks.
     result.map_err(|e| e.to_string())
+}
+
+/// Outcome of the pre-viewer connecting window.
+enum ConnectingOutcome {
+    /// The session reached `Connected`; open the viewer.
+    Ready,
+    /// The user pressed Cancel; exit quietly.
+    Cancelled,
+    /// The session failed; the message is shown to the user.
+    Failed(String),
+}
+
+struct ConnectingWindow {
+    endpoint: String,
+    state: State,
+    outcome: Rc<RefCell<Option<ConnectingOutcome>>>,
+}
+
+impl eframe::App for ConnectingWindow {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        theme::apply(ctx);
+        let next = {
+            let shared = self.state.lock().unwrap();
+            match &shared.session.state {
+                VncConnectionState::Connected { .. } => Some(ConnectingOutcome::Ready),
+                VncConnectionState::Failed(error) => Some(ConnectingOutcome::Failed(error.clone())),
+                VncConnectionState::Disconnected => Some(ConnectingOutcome::Failed(
+                    "remote desktop disconnected".into(),
+                )),
+                _ => None,
+            }
+        };
+        if let Some(outcome) = next {
+            *self.outcome.borrow_mut() = Some(outcome);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(20.0);
+                ui.add(egui::Spinner::new().size(28.0));
+                ui.add_space(10.0);
+                ui.label(egui::RichText::new("Connecting…").strong().size(15.0));
+                ui.label(egui::RichText::new(&self.endpoint).weak().size(12.5));
+                ui.add_space(10.0);
+                if ui
+                    .add_sized([110.0, 30.0], egui::Button::new("Cancel"))
+                    .clicked()
+                {
+                    *self.outcome.borrow_mut() = Some(ConnectingOutcome::Cancelled);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        });
+        ctx.request_repaint();
+    }
+}
+
+/// Show connection progress on the main thread until the session settles.
+/// minifb (used by the viewer) also needs the main thread, so this window
+/// runs first and closes before the viewer opens.
+fn connecting_window(endpoint: &str, state: State) -> ConnectingOutcome {
+    let outcome = Rc::new(RefCell::new(None));
+    let window = ConnectingWindow {
+        endpoint: endpoint.to_owned(),
+        state,
+        outcome: Rc::clone(&outcome),
+    };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([340.0, 230.0])
+            .with_min_inner_size([300.0, 200.0])
+            .with_resizable(false),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    // If no display is available (pure CLI use), skip the progress window and
+    // let the viewer wait report the result.
+    if eframe::run_native(
+        "Velink — Connecting",
+        options,
+        Box::new(|_| Ok(Box::new(window))),
+    )
+    .is_err()
+    {
+        return ConnectingOutcome::Ready;
+    }
+    outcome
+        .borrow_mut()
+        .take()
+        .unwrap_or(ConnectingOutcome::Cancelled)
 }
 
 fn display(state: State, send: mpsc::Sender<Vec<u8>>) -> Result<()> {

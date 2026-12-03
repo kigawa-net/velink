@@ -77,23 +77,42 @@ pub fn run() -> Result<(), String> {
 /// else the browser window (which connects on Connect).
 fn run_remote(cli: Option<String>) -> Result<(), String> {
     let config = endpoint::default_config_path();
-    let url = match endpoint::configured_endpoint(cli, config.as_deref())? {
-        Some(url) => url,
-        None => match browser_gui::open(config.clone(), browser_gui::BrowserPage::Remote, None)? {
-            browser_gui::BrowserExit::Connect(url) => url,
-            browser_gui::BrowserExit::Closed => return Ok(()),
-        },
-    };
-    connect_remote(&url, &config)
+    match endpoint::configured_endpoint(cli, config.as_deref())? {
+        Some(url) => connect_remote(&url, &config),
+        None => connect_via_browser(config, browser_gui::BrowserPage::Remote, None, None),
+    }
 }
 
 /// Open the browser window. When the user presses Connect, connect to the
 /// chosen endpoint with the remote viewer.
 fn open_browser(page: browser_gui::BrowserPage, dir: Option<String>) -> Result<(), String> {
-    let config = endpoint::default_config_path();
-    match browser_gui::open(config.clone(), page, dir)? {
-        browser_gui::BrowserExit::Connect(url) => connect_remote(&url, &config),
-        browser_gui::BrowserExit::Closed => Ok(()),
+    connect_via_browser(endpoint::default_config_path(), page, dir, None)
+}
+
+/// Browser-driven connection loop: a failed viewer connection reopens the
+/// browser on the Remote tab with the error shown, instead of exiting
+/// silently (stderr goes nowhere when launched from Finder). Closing the
+/// window exits the loop. Each iteration needs a Connect press, so a
+/// persistently failing endpoint cannot spin.
+fn connect_via_browser(
+    config: Option<std::path::PathBuf>,
+    page: browser_gui::BrowserPage,
+    dir: Option<String>,
+    mut remote_error: Option<String>,
+) -> Result<(), String> {
+    let mut page = page;
+    let mut dir = dir;
+    loop {
+        match browser_gui::open(config.clone(), page, dir.take(), remote_error.take())? {
+            browser_gui::BrowserExit::Connect(url) => match connect_remote(&url, &config) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    page = browser_gui::BrowserPage::Remote;
+                    remote_error = Some(error);
+                }
+            },
+            browser_gui::BrowserExit::Closed => return Ok(()),
+        }
     }
 }
 
