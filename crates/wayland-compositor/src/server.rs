@@ -1160,6 +1160,8 @@ fn run(
                     Some(vec![
                         "text/plain;charset=utf-8".to_owned(),
                         "text/plain".to_owned(),
+                        "UTF8_STRING".to_owned(),
+                        "STRING".to_owned(),
                     ]),
                 );
             }
@@ -1187,6 +1189,8 @@ fn run(
                             Some(vec![
                                 "text/plain;charset=utf-8".to_owned(),
                                 "text/plain".to_owned(),
+                                "UTF8_STRING".to_owned(),
+                                "STRING".to_owned(),
                             ]),
                         );
                     }
@@ -1612,19 +1616,30 @@ mod tests {
         };
 
         // Wayland/host -> X11: xclip must read what the compositor holds.
+        // The selection announcement races with xclip's startup, so retry.
         shared.set_clipboard("from wayland".to_owned());
-        thread::sleep(Duration::from_millis(200));
-        let output = std::process::Command::new("timeout")
-            .args(["5", "xclip", "-selection", "clipboard", "-o"])
-            .env("DISPLAY", &x11)
-            .output()
-            .expect("xclip runs");
-        assert!(
-            output.status.success(),
-            "xclip failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "from wayland");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut last = String::new();
+        loop {
+            let output = std::process::Command::new("timeout")
+                .args(["2", "xclip", "-selection", "clipboard", "-o"])
+                .env("DISPLAY", &x11)
+                .output()
+                .expect("xclip runs");
+            last = format!(
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if String::from_utf8_lossy(&output.stdout) == "from wayland" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "X11 never saw the host clipboard: {last}"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
 
         // X11 -> host: an X11 client becomes the clipboard owner.
         let status = std::process::Command::new("sh")
