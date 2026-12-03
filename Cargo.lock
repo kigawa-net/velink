@@ -3752,11 +3752,11 @@ dependencies = [
 
 [[package]]
 name = "velink-core"
-version = "0.1.10"
+version = "0.1.11"
 
 [[package]]
 name = "velink-desktop"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "eframe",
  "fs2",
@@ -3799,7 +3799,7 @@ dependencies = [
 
 [[package]]
 name = "velink-remote"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "futures-util",
  "libc",
@@ -3960,7 +3960,7 @@ dependencies = [
 
 [[package]]
 name = "wayland-compositor"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "calloop 0.14.5",
  "smithay",
