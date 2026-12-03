@@ -53,6 +53,11 @@
 >   その過程で SHM バッファの `offset` を無視していた compositor の
 >   バグを修正（複数バッファを 1 プールに置くクライアントで画面が
 >   真っ黒になっていた）。
+> - 追記（2026-12-03）: compositor に XWayland を統合。`velink launch` で
+>   X11 専用アプリも仮想ディスプレイ上のタブとして表示できる（`DISPLAY` を
+>   起動環境へ渡す）。X11 ウィンドウの最初のバッファは association より前に
+>   commit されるため、いったん保持して取り込む。コンテナへは X socket を
+>   渡していない。
 > - 未着色のまま残る本文の表（§1 の Runtime・CLI 行、§2.4、§2.5、§2.12、
 >   §2.16 の P0 行など）は、スナップショット時点の記述として読むこと。
 
@@ -104,7 +109,7 @@ v3 の「各プロジェクトは独立、Velink で統合」という方針自�
 | 種類 | 構想 | 現状 |
 | --- | --- | --- |
 | Web アプリ | Browser Runtime | ✅ 外部ブラウザをタブ表示 |
-| Linux GUI アプリ | OCI コンテナ | 🟡 ホスト直接起動のみ。コンテナではない |
+| Linux GUI アプリ | OCI コンテナ | 🟡 ホスト直接起動（Wayland / XWayland）とコンテナ起動の配線・実機確認済み。隔離はコンテナ側 |
 | Linux CLI アプリ | OCI コンテナ | ⬜ Terminal タブ自体が無い |
 | GPU アプリ | GPU 対応コンテナ | ⬜ |
 | Windows アプリ | Wine / VM | ⬜ |
@@ -122,7 +127,7 @@ Snap 版ブラウザは仮想ソケットに到達できないため明示的に
 | 項目 | 状態 | 根拠・差分 |
 | --- | --- | --- |
 | Web Tab | ✅ | 内部スタートページ + 外部ブラウザタブ |
-| Native Application Tab | 🟡 | `velink launch` / Command Palette の **Open Host App** でホスト Wayland GUI を起動しタブ化できる。起動コマンドはセッションに保存。Manifest の `spec.gui` は `velink run` で起動できる |
+| Native Application Tab | 🟡 | `velink launch` / Command Palette の **Open Host App** でホスト GUI（Wayland / XWayland）を起動しタブ化できる。起動コマンドはセッションに保存。Manifest の `spec.gui` は `velink run` で起動できる |
 | Terminal Tab | ✅ | ローカル PTY タブ（VT パーサ・画面描画・IME・日本語入力・スクロールバック・ペースト・OSC タイトル対応）。コンテナ端末は今後の範囲 |
 | Browser Runtime Tab | ✅ | 外部ブラウザタブとして実装 |
 | Workspace Tab | 🟡 | Palette とキーボード操作のみ。管理画面は無い。Palette から環境定義を関連付け、そのアプリを起動できる |
