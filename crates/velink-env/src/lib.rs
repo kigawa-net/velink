@@ -4,10 +4,13 @@
 //! The model is deliberately UI-independent. The CLI, the shell and a future
 //! reconciliation engine all read the same types.
 
+pub mod audit;
 pub mod digest;
 pub mod environment;
 pub mod manifest;
 pub mod signature;
+
+pub use audit::log as audit_log;
 
 pub use digest::{digest_dir, digest_file, empty_digest, sha256_hex, validate_digest};
 pub use environment::{

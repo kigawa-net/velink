@@ -188,7 +188,7 @@ compositor 側の `Shared` Drop も最終手段として停止する。
 | Secret Store | ⬜ | トークンをファイル保存。OpenBao 等は無し |
 | イメージ署名 | ⬜ | コンテナ自体が無い |
 | 通信暗号化 | 🟡 | Remote は前段 TLS。ローカルは Unix Socket (0600) |
-| 監査 | 🟡 | Shell の操作・URL を JSONL 記録。Runtime 側の監査は無し |
+| 監査 | ✅ | Shell の操作・URL と CLI の変更操作を JSONL 記録。CLI は `.velink/audit.log` に追記（秘密値は記録しない） |
 | ホスト Wayland Socket 非公開 | ✅ | 専用の仮想 Compositor を経由 |
 
 **最重要のセキュリティ差分**: v3 は「ホストファイルシステム deny」を前提にしているが、

@@ -3302,6 +3302,7 @@ name = "velink-env"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "serde_yaml",
  "sha2",
  "tempfile",

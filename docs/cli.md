@@ -319,6 +319,22 @@ compositor の起動方法を示して終了します。
 | `WAYLAND_DISPLAY` | コンテナへ渡す Wayland Display |
 | `XDG_RUNTIME_DIR` | Wayland Socket の親ディレクトリ |
 
+## 監査ログ
+
+変更を伴うコマンド（`init`、`lock`、`apply`、`run`、`stop`/`suspend`/`resume`、
+`repair`、`recreate`、`snapshot create/restore`、`rollback`、`export`、`import`）は、
+ワークスペースの `.velink/audit.log` に1行1イベントの JSON を追記します。
+参照系（`verify`、`diff`、`status`、`attach`、`snapshot list`）や `--dry-run`
+は何も書きません。
+
+```json
+{"timestamp":1730000000,"event":"run","detail":"started editor (local-container)"}
+```
+
+記録はベストエフォートで、失敗してもコマンドは止めません。環境変数の値や
+ファイルの中身など秘密になり得る値は記録しません（名前と件数のみ）。
+5MB を超えると `audit.log.1` にローテートします（shell の監査ログと同方式）。
+
 ## 現在の再現性レベル
 
 | レベル | 状態 |

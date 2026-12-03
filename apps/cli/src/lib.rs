@@ -336,6 +336,7 @@ fn init(dir: &Path, name: Option<String>) -> Result<(), CliError> {
     println!("created {}", workspace_path.display());
     println!("next: velink --dir {} lock", dir.display());
     println!("      velink --dir {} apply", dir.display());
+    velink_env::audit_log(dir, "init", &format!("created workspace {name}"));
     Ok(())
 }
 
@@ -347,6 +348,11 @@ fn lock(dir: &Path) -> Result<(), CliError> {
         "locked {} application(s) -> {}",
         lock.applications.len(),
         path.display()
+    );
+    velink_env::audit_log(
+        dir,
+        "lock",
+        &format!("locked {} application(s)", lock.applications.len()),
     );
     Ok(())
 }
@@ -610,6 +616,11 @@ fn apply(dir: &Path, dry_run: bool) -> Result<(), CliError> {
         println!("dry run: no directories were created");
     } else {
         println!("environment is ready");
+        velink_env::audit_log(
+            dir,
+            "apply",
+            &format!("applied {} application(s)", plan.applications.len()),
+        );
     }
     Ok(())
 }
@@ -637,6 +648,9 @@ fn run(dir: &Path, application: &str, detach: bool) -> Result<(), CliError> {
             let mut runtime = LocalNativeRuntime::new();
             let process = runtime.create(&spec)?;
             println!("started {application} (pid {})", process.id);
+            // The audit entry names the application only. Resolved
+            // environment values (secrets included) are never recorded.
+            velink_env::audit_log(dir, "run", &format!("started {application} (local-native)"));
             if !detach {
                 wait_for_exit(&mut runtime);
             }
@@ -653,6 +667,11 @@ fn run(dir: &Path, application: &str, detach: bool) -> Result<(), CliError> {
             let mut runtime = ContainerRuntime::new(config);
             let process = runtime.create(&spec)?;
             println!("started {application} (pid {})", process.id);
+            velink_env::audit_log(
+                dir,
+                "run",
+                &format!("started {application} (local-container)"),
+            );
             if !detach {
                 wait_for_exit(&mut runtime);
             }
@@ -799,6 +818,8 @@ fn repair_with(
     };
 
     let mut unresolved = 0usize;
+    let mut started = 0usize;
+    let mut strays_stopped = 0usize;
     for name in &names {
         let resolved = environment.resolve(name)?;
         if committed.is_none() {
@@ -832,6 +853,7 @@ fn repair_with(
                         let spec = container_spec(&environment, name)?;
                         let process = runtime.create(&spec)?;
                         println!("{name}: started (pid {})", process.id);
+                        started += 1;
                     }
                     None => {
                         println!(
@@ -864,15 +886,30 @@ fn repair_with(
             }
             for name in runtime.remove_by_application(stray)? {
                 println!("stopped stray {name}");
+                strays_stopped += 1;
             }
         }
     }
 
     if unresolved > 0 {
+        if !options.dry_run {
+            velink_env::audit_log(
+                dir,
+                "repair",
+                &format!(
+                    "incomplete: started {started}, strays stopped {strays_stopped}, unresolved {unresolved}"
+                ),
+            );
+        }
         return Err(CliError::RepairIncomplete(unresolved));
     }
     if !options.dry_run {
         println!("repair complete");
+        velink_env::audit_log(
+            dir,
+            "repair",
+            &format!("complete: started {started}, strays stopped {strays_stopped}"),
+        );
     }
     Ok(())
 }
@@ -995,6 +1032,11 @@ fn recreate_with(
         let process = runtime.create(&spec)?;
         println!("recreated {name} (pid {})", process.id);
     }
+    velink_env::audit_log(
+        dir,
+        "recreate",
+        &format!("recreated {}", targets.join(", ")),
+    );
     Ok(())
 }
 
@@ -1160,6 +1202,11 @@ fn control_with(
     if affected == 0 {
         println!("{empty}");
     }
+    velink_env::audit_log(
+        dir,
+        past,
+        &format!("{affected} container(s): {}", targets.join(", ")),
+    );
     Ok(())
 }
 
@@ -1187,10 +1234,12 @@ fn snapshot(dir: &Path, command: SnapshotCommand) -> Result<(), CliError> {
             let name = name.unwrap_or_else(|| format!("snapshot-{}", now_millis()));
             let snapshot = environment.create_snapshot(&name)?;
             println!("created {} ({})", snapshot.name, snapshot.path.display());
+            velink_env::audit_log(dir, "snapshot", &format!("created {}", snapshot.name));
         }
         SnapshotCommand::Restore { name } => {
             let snapshot = environment.restore_snapshot(&name)?;
             println!("restored {} from {}", name, snapshot.path.display());
+            velink_env::audit_log(dir, "snapshot", &format!("restored {name}"));
         }
         SnapshotCommand::List => {
             let snapshots = environment.list_snapshots()?;
@@ -1214,6 +1263,14 @@ fn rollback(dir: &Path, to: Option<String>) -> Result<(), CliError> {
     let environment = Environment::load(dir)?;
     let path = environment.rollback_lock(to.as_deref())?;
     println!("restored lockfile from {}", path.display());
+    velink_env::audit_log(
+        dir,
+        "rollback",
+        &format!(
+            "restored lockfile from {}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ),
+    );
     Ok(())
 }
 
@@ -1244,6 +1301,14 @@ fn export(dir: &Path, file: &Path, with_snapshots: bool) -> Result<(), CliError>
     }
     builder.finish()?;
     println!("exported to {}", file.display());
+    velink_env::audit_log(
+        dir,
+        "export",
+        &format!(
+            "exported to {} (snapshots={with_snapshots})",
+            file.display()
+        ),
+    );
     Ok(())
 }
 
@@ -1266,6 +1331,11 @@ fn import(dir: &Path, file: &Path, force: bool) -> Result<(), CliError> {
         }
     }
     println!("imported into {}", dir.display());
+    velink_env::audit_log(
+        dir,
+        "import",
+        &format!("imported from {} (force={force})", file.display()),
+    );
     Ok(())
 }
 
@@ -2013,6 +2083,28 @@ mod tests {
         lock(directory.path()).unwrap();
         verify(directory.path(), false, false).unwrap();
         diff(directory.path()).unwrap();
+    }
+
+    #[test]
+    fn mutating_commands_append_to_the_workspace_audit_log() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("audited".to_owned())).unwrap();
+        lock(workspace.path()).unwrap();
+        apply(workspace.path(), false).unwrap();
+        let text = fs::read_to_string(workspace.path().join(".velink/audit.log")).unwrap();
+        for event in ["init", "lock", "apply"] {
+            assert!(
+                text.contains(&format!("\"event\":\"{event}\"")),
+                "missing {event} entry in:\n{text}"
+            );
+        }
+        // Dry runs change nothing and leave no audit trail.
+        let before = text.clone();
+        apply(workspace.path(), true).unwrap();
+        assert_eq!(
+            fs::read_to_string(workspace.path().join(".velink/audit.log")).unwrap(),
+            before
+        );
     }
 
     #[test]
