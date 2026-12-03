@@ -6,6 +6,29 @@
 > **決定（2026-12-02）: v3 を v2.1 の後継として採用。** 要件は [要件定義 v3](../requirements-v3.md) に定義した。
 > 方法: 全 crate のソース、docs、CI 設定、テスト実行結果を確認。GUI の実機操作と性能測定は未実施。
 
+> **追記（2026-12-03）: 本文は 2026-11-30 時点のスナップショットとして残す。**
+> 以降の `main` で M0〜M3 の実装が進み、本文の「未着手」表記は古くなった。
+> 差分のみここに記す（詳細は各節の追記とコミットを参照）。
+>
+> - M0 完了: `velink-runtime` crate と `RuntimeProvider` 境界、既存起動を
+>   `LocalNativeRuntime` に包む（挙動不変）。
+> - M1 完了: `velink-env`（Manifest / `velink.lock` / Digest / verify・diff /
+>   snapshot・rollback・export・import）と `velink` CLI の最小実装。
+> - M2 配線完了: rootless Podman による GUI コンテナ（read-only rootfs、
+>   `/workspace`・`/config`・`/cache` 分離、仮想 Wayland Socket のみ渡す）。
+>   実機確認は残る。`velink launch` / `spec.gui` / palette による
+>   信頼済みホスト GUI 起動も追加（隔離境界ではない）。
+> - M3 完了: `velink status`（`--json` 付き、drift・stray 検出）、`stop` /
+>   `suspend` / `resume` / `recreate` / `repair`、Cosign 署名検証の配線、
+>   再現性 Level 1〜5 の判定出力。
+> - 追加: `spec.env`（実行時注入、秘密は `valueFrom` のみ。lockfile と
+>   `status` 出力は名と出所だけで値を含まない）、`export --with-snapshots`、
+>   `velink cp`（宣言済み storage mount とのファイル授受）、
+>   `velink logs`、`run --dry-run`、CLI 変更操作の workspace 監査ログ
+>  （`.velink/audit.log`）。
+> - 未着色のまま残る本文の表（§1 の Runtime・CLI 行、§2.4、§2.5、§2.12、
+>   §2.16 の P0 行など）は、スナップショット時点の記述として読むこと。
+
 ## 0. 結論
 
 - **UI 統合レイヤは既に v3 構想の入口に到達している。** タブ、Workspace、Split View、Command Palette、仮想 Wayland Compositor、ウィンドウ単位の描画・入力転送、ポップアップ、クリップボードは動作する実装がある。
