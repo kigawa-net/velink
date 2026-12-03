@@ -103,6 +103,7 @@ struct State {
     data_device: DataDeviceState,
     _text_input: TextInputManagerState,
     xwayland_shell: XWaylandShellState,
+    loop_handle: calloop::LoopHandle<'static, Self>,
     xwm: Option<X11Wm>,
     shared: Arc<Shared>,
     /// Maps a client surface to the window table entry it belongs to.
@@ -117,6 +118,8 @@ struct State {
     /// First buffers committed before the X11 association was known.
     pending_x11_buffers:
         HashMap<WlSurface, smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer>,
+    /// Last host clipboard generation announced to XWayland.
+    x11_clipboard_generation: u64,
 }
 
 impl State {
@@ -688,6 +691,71 @@ impl XwmHandler for State {
         }
     }
 
+    fn allow_selection_access(&mut self, _xwm: XwmId, selection: SelectionTarget) -> bool {
+        selection == SelectionTarget::Clipboard
+    }
+
+    /// An X11 client asks for the clipboard: write what the compositor holds.
+    fn send_selection(
+        &mut self,
+        _xwm: XwmId,
+        selection: SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+    ) {
+        if selection != SelectionTarget::Clipboard {
+            return;
+        }
+        if !matches!(
+            mime_type.as_str(),
+            "text/plain" | "text/plain;charset=utf-8" | "UTF8_STRING" | "STRING"
+        ) {
+            return;
+        }
+        let text = self.clipboard.lock().expect("clipboard mutex").clone();
+        let mut file = std::fs::File::from(fd);
+        let _ = file.write_all(text.as_bytes());
+    }
+
+    /// An X11 client owns the clipboard now: read it and hand it to the host.
+    fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+        if selection != SelectionTarget::Clipboard {
+            return;
+        }
+        let mime = mime_types
+            .iter()
+            .find(|mime| mime.as_str() == "text/plain;charset=utf-8")
+            .or_else(|| mime_types.iter().find(|mime| mime.as_str() == "text/plain"))
+            .or_else(|| mime_types.first())
+            .cloned();
+        let Some(mime) = mime else {
+            return;
+        };
+        let Ok((reader, writer)) = UnixStream::pair() else {
+            return;
+        };
+        let handle = self.loop_handle.clone();
+        let Some(xwm) = self.xwm.as_mut() else {
+            return;
+        };
+        if xwm
+            .send_selection(selection, mime, OwnedFd::from(writer), handle)
+            .is_err()
+        {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        thread::spawn(move || {
+            let mut reader = reader;
+            let _ = reader.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut data = Vec::new();
+            let _ = reader.read_to_end(&mut data);
+            if !data.is_empty() {
+                shared.set_host_clipboard(String::from_utf8_lossy(&data).into_owned());
+            }
+        });
+    }
+
     fn resize_request(
         &mut self,
         _xwm: XwmId,
@@ -1035,6 +1103,7 @@ fn run(
         data_device,
         _text_input: TextInputManagerState::new::<State>(&handle),
         xwayland_shell,
+        loop_handle,
         xwm: None,
         shared,
         surfaces: HashMap::new(),
@@ -1043,6 +1112,7 @@ fn run(
         x11_windows: HashMap::new(),
         x11_surfaces: HashMap::new(),
         pending_x11_buffers: HashMap::new(),
+        x11_clipboard_generation: 0,
     };
     let socket = match socket_name.as_deref() {
         Some(name) => ListeningSocket::bind(name),
@@ -1079,6 +1149,21 @@ fn run(
             state.clipboard_dirty = false;
             state.read_client_clipboard();
         }
+        // A Wayland client (including the shell's host clipboard sync) owns
+        // the clipboard: make it available to X11 clients too.
+        let (host_generation, _) = state.shared.host_clipboard();
+        if host_generation != state.x11_clipboard_generation {
+            state.x11_clipboard_generation = host_generation;
+            if let Some(xwm) = state.xwm.as_mut() {
+                let _ = xwm.new_selection(
+                    SelectionTarget::Clipboard,
+                    Some(vec![
+                        "text/plain;charset=utf-8".to_owned(),
+                        "text/plain".to_owned(),
+                    ]),
+                );
+            }
+        }
 
         for command in state.shared.drain_commands() {
             match command {
@@ -1095,6 +1180,16 @@ fn run(
                         ],
                         Arc::clone(&state.clipboard),
                     );
+                    // Let X11 clients paste what Wayland clients copied.
+                    if let Some(xwm) = state.xwm.as_mut() {
+                        let _ = xwm.new_selection(
+                            SelectionTarget::Clipboard,
+                            Some(vec![
+                                "text/plain;charset=utf-8".to_owned(),
+                                "text/plain".to_owned(),
+                            ]),
+                        );
+                    }
                 }
                 CompositorCommand::Resize {
                     window,
@@ -1494,6 +1589,68 @@ mod tests {
             .expect("dialog window");
         assert!(!child.modal, "unset_modal must clear the hint");
         assert!(child.dialog);
+    }
+
+    /// X11 clipboard <-> host clipboard bridge. Requires Xwayland and xclip.
+    #[test]
+    fn xwayland_clipboard_bridges_both_ways() {
+        if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+            return;
+        }
+        if !test_on_path("Xwayland") || !test_on_path("xclip") {
+            return;
+        }
+        let shared = Arc::new(Shared::new());
+        spawn(std::sync::Arc::clone(&shared), None).expect("display starts");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let x11 = loop {
+            if let Some(display) = shared.x11_display() {
+                break display;
+            }
+            assert!(Instant::now() < deadline, "XWayland never became ready");
+            thread::sleep(Duration::from_millis(20));
+        };
+
+        // Wayland/host -> X11: xclip must read what the compositor holds.
+        shared.set_clipboard("from wayland".to_owned());
+        thread::sleep(Duration::from_millis(200));
+        let output = std::process::Command::new("timeout")
+            .args(["5", "xclip", "-selection", "clipboard", "-o"])
+            .env("DISPLAY", &x11)
+            .output()
+            .expect("xclip runs");
+        assert!(
+            output.status.success(),
+            "xclip failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "from wayland");
+
+        // X11 -> host: an X11 client becomes the clipboard owner.
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("printf 'from x11' | xclip -selection clipboard -i")
+            .env("DISPLAY", &x11)
+            .status()
+            .expect("xclip runs");
+        assert!(status.success());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if shared.host_clipboard().1 == "from x11" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "X11 clipboard never reached the host"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn test_on_path(name: &str) -> bool {
+        std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
+            .unwrap_or(false)
     }
 
     /// IME delivery through the text-input protocol. Ignored by default
