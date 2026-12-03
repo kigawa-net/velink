@@ -7,7 +7,8 @@ use std::{
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use velink_core::remote::RemoteSession;
 
-pub const PROMPT: &str = "velink server URL (ws://host:port/vnc or wss://host/vnc): ";
+pub const PROMPT: &str =
+    "velink server URL (ws://host:port/vnc, wss://host/vnc or vnc://host[:port]): ";
 
 fn non_empty(v: Option<&str>) -> Option<&str> {
     v.filter(|s| !s.is_empty())
@@ -133,6 +134,10 @@ pub fn write_config(path: &Path, updates: &[(&str, &str)]) -> io::Result<()> {
 
 pub fn validate(endpoint: &str) -> Result<String, String> {
     let session = RemoteSession::new(endpoint)?;
+    if session.is_direct_tcp() {
+        // A raw TCP endpoint needs no further HTTP/WebSocket validation.
+        return Ok(session.endpoint);
+    }
     endpoint
         .into_client_request()
         .map_err(|error| error.to_string())?;
@@ -247,6 +252,20 @@ mod tests {
             "wss://velink.kigawa.net/vnc"
         );
         assert!(run(Some("https://velink.kigawa.net/vnc"), None, "").is_err());
+    }
+
+    #[test]
+    fn direct_tcp_endpoints_skip_websocket_validation() {
+        assert_eq!(
+            run(Some("vnc://192.168.1.2"), None, "").unwrap(),
+            "vnc://192.168.1.2"
+        );
+        assert_eq!(
+            run(Some("vnc://example:5901"), None, "").unwrap(),
+            "vnc://example:5901"
+        );
+        assert!(run(Some("vnc://"), None, "").is_err());
+        assert!(run(Some("vnc://host/path"), None, "").is_err());
     }
 
     #[test]

@@ -127,7 +127,10 @@ async fn bounded_text<R: AsyncRead + Unpin>(read: &mut R) -> Result<Vec<u8>> {
     Ok(text)
 }
 
-async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> Result<Frame> {
+async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    vnc_password: Option<&str>,
+) -> Result<Frame> {
     let mut version = [0; 12];
     stream.read_exact(&mut version).await?;
     if &version != b"RFB 003.008\n" {
@@ -142,10 +145,28 @@ async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> Result<
     }
     let mut security = vec![0; count as usize];
     stream.read_exact(&mut security).await?;
-    if !security.contains(&1) {
-        return Err("server does not offer SecurityTypes=None".into());
+    // Prefer no authentication; fall back to VNC password authentication.
+    let selected = if security.contains(&1) {
+        1
+    } else if security.contains(&2) && vnc_password.is_some() {
+        2
+    } else if security.contains(&2) {
+        return Err(
+            "server requires a VNC password (set VELINK_VNC_PASSWORD or vnc_password in the config file)".into(),
+        );
+    } else {
+        return Err(format!(
+            "server offers no supported security type (got {security:?}; need None or VNC password authentication)"
+        )
+        .into());
+    };
+    stream.write_all(&[selected]).await?;
+    if selected == 2 {
+        let mut challenge = [0u8; 16];
+        stream.read_exact(&mut challenge).await?;
+        let response = vnc_auth_response(vnc_password.unwrap_or_default().as_bytes(), &challenge);
+        stream.write_all(&response).await?;
     }
-    stream.write_all(&[1]).await?;
     if stream.read_u32().await? != 0 {
         return Err(String::from_utf8_lossy(&bounded_text(stream).await?)
             .into_owned()
@@ -191,6 +212,155 @@ fn update_request(width: u16, height: u16, incremental: bool) -> Vec<u8> {
     message.extend(width.to_be_bytes());
     message.extend(height.to_be_bytes());
     message
+}
+
+/// Single-block DES for RFB VNC Authentication (security type 2), vendored to
+/// avoid a new dependency for one ECB encryption per connection.
+mod des {
+    const IP: [u8; 64] = [
+        58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4, 62, 54, 46,
+        38, 30, 22, 14, 6, 64, 56, 48, 40, 32, 24, 16, 8, 57, 49, 41, 33, 25, 17,
+        9, 1, 59, 51, 43, 35, 27, 19, 11, 3, 61, 53, 45, 37, 29, 21, 13, 5, 63,
+        55, 47, 39, 31, 23, 15, 7,
+    ];
+    const FP: [u8; 64] = [
+        40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31, 38, 6, 46,
+        14, 54, 22, 62, 30, 37, 5, 45, 13, 53, 21, 61, 29, 36, 4, 44, 12, 52, 20,
+        60, 28, 35, 3, 43, 11, 51, 19, 59, 27, 34, 2, 42, 10, 50, 18, 58, 26, 33,
+        1, 41, 9, 49, 17, 57, 25,
+    ];
+    const E: [u8; 48] = [
+        32, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9, 8, 9, 10, 11, 12, 13, 12, 13, 14,
+        15, 16, 17, 16, 17, 18, 19, 20, 21, 20, 21, 22, 23, 24, 25, 24, 25, 26,
+        27, 28, 29, 28, 29, 30, 31, 32, 1,
+    ];
+    const P: [u8; 32] = [
+        16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10, 2, 8, 24,
+        14, 32, 27, 3, 9, 19, 13, 30, 6, 22, 11, 4, 25,
+    ];
+    const S: [[[u8; 16]; 4]; 8] = [
+        [
+            [14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7],
+            [0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12, 11, 9, 5, 3, 8],
+            [4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0],
+            [15, 12, 8, 2, 4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13],
+        ],
+        [
+            [15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10],
+            [3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1, 10, 6, 9, 11, 5],
+            [0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15],
+            [13, 8, 10, 1, 3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9],
+        ],
+        [
+            [10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8],
+            [13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5, 14, 12, 11, 15, 1],
+            [13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7],
+            [1, 10, 13, 0, 6, 9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12],
+        ],
+        [
+            [7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15],
+            [13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2, 12, 1, 10, 14, 9],
+            [10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4],
+            [3, 15, 0, 6, 10, 1, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14],
+        ],
+        [
+            [2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9],
+            [14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15, 10, 3, 9, 8, 6],
+            [4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14],
+            [11, 8, 12, 7, 1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3],
+        ],
+        [
+            [12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11],
+            [10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13, 14, 0, 11, 3, 8],
+            [9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6],
+            [4, 3, 2, 12, 9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13],
+        ],
+        [
+            [4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1],
+            [13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5, 12, 2, 15, 8, 6],
+            [1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2],
+            [6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12],
+        ],
+        [
+            [13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7],
+            [1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14, 9, 2],
+            [7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8],
+            [2, 1, 14, 7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11],
+        ],
+    ];
+    const PC1: [u8; 56] = [
+        57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18, 10, 2, 59, 51, 43,
+        35, 27, 19, 11, 3, 60, 52, 44, 36, 63, 55, 47, 39, 31, 23, 15, 7, 62, 54,
+        46, 38, 30, 22, 14, 6, 61, 53, 45, 37, 29, 21, 13, 5, 28, 20, 12, 4,
+    ];
+    const PC2: [u8; 48] = [
+        14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10, 23, 19, 12, 4, 26, 8, 16, 7,
+        27, 20, 13, 2, 41, 52, 31, 37, 47, 55, 30, 40, 51, 45, 33, 48, 44, 49,
+        39, 56, 34, 53, 46, 42, 50, 36, 29, 32,
+    ];
+    const ROTATIONS: [u32; 16] = [1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1];
+
+    fn permute(input: u64, input_bits: u32, table: &[u8]) -> u64 {
+        let mut output = 0u64;
+        for &position in table {
+            output = (output << 1) | ((input >> (input_bits - u32::from(position))) & 1);
+        }
+        output
+    }
+
+    fn rotate28(value: u32, count: u32) -> u32 {
+        ((value << count) | (value >> (28 - count))) & 0x0fff_ffff
+    }
+
+    pub(super) fn encrypt_block(key: &[u8; 8], block: &[u8; 8]) -> [u8; 8] {
+        let mut subkeys = [0u64; 16];
+        let permuted = permute(u64::from_be_bytes(*key), 64, &PC1);
+        let (mut c, mut d) = ((permuted >> 28) as u32, (permuted & 0x0fff_ffff) as u32);
+        for (index, subkey) in subkeys.iter_mut().enumerate() {
+            c = rotate28(c, ROTATIONS[index]);
+            d = rotate28(d, ROTATIONS[index]);
+            *subkey = permute(((u64::from(c) << 28) | u64::from(d)), 56, &PC2);
+        }
+        let block = permute(u64::from_be_bytes(*block), 64, &IP);
+        let (mut left, mut right) = ((block >> 32) as u32, (block & 0xffff_ffff) as u32);
+        for subkey in subkeys {
+            let next_left = right;
+            let expanded = permute(u64::from(right), 32, &E);
+            let mixed = expanded ^ subkey;
+            let mut substituted = 0u32;
+            for s in 0..8 {
+                let chunk = (mixed >> (42 - s * 6)) & 0x3f;
+                let row = (((chunk & 0x20) >> 4) | (chunk & 0x01)) as usize;
+                let column = ((chunk >> 1) & 0x0f) as usize;
+                substituted = (substituted << 4) | u32::from(S[s as usize][row][column]);
+            }
+            right = left ^ permute(u64::from(substituted), 32, &P) as u32;
+            left = next_left;
+        }
+        permute(((u64::from(right) << 32) | u64::from(left)), 64, &FP).to_be_bytes()
+    }
+}
+
+/// Answer a VNC Authentication challenge: each password byte is bit-mirrored
+/// into an 8-byte DES key, then both challenge halves are ECB-encrypted.
+fn vnc_password_key(password: &[u8]) -> [u8; 8] {
+    let mut key = [0u8; 8];
+    for (index, byte) in password.iter().take(8).enumerate() {
+        key[index] = byte.reverse_bits();
+    }
+    key
+}
+
+fn vnc_auth_response(password: &[u8], challenge: &[u8; 16]) -> [u8; 16] {
+    let key = vnc_password_key(password);
+    let mut response = [0u8; 16];
+    for (index, half) in challenge.chunks_exact(8).enumerate() {
+        let mut block = [0u8; 8];
+        block.copy_from_slice(half);
+        let encrypted = des::encrypt_block(&key, &block);
+        response[index * 8..index * 8 + 8].copy_from_slice(&encrypted);
+    }
+    response
 }
 
 async fn read_updates<R: AsyncRead + Unpin>(
@@ -605,27 +775,57 @@ async fn protocol(
 ) -> Result<()> {
     let (mut stream, transport) = tokio::io::duplex(256 * 1024);
     let bridge = bridge(&url, credentials, transport);
-    let viewer = async {
-        let frame = tokio::time::timeout(Duration::from_secs(15), handshake(&mut stream)).await??;
-        {
-            let mut shared = state.lock().unwrap();
-            shared.session.state = VncConnectionState::Connected {
-                width: frame.width,
-                height: frame.height,
-            };
-            shared.frame = frame;
-        }
-        let (read, mut write) = tokio::io::split(stream);
-        let updates = read_updates(read, state, requests);
-        let events = async {
-            while let Some(event) = input.recv().await {
-                write.write_all(&event).await?;
-            }
-            Result::Ok(())
-        };
-        tokio::select! { result = updates => result, result = events => result }
-    };
+    let viewer = serve(state, input, requests, &mut stream, None);
     tokio::select! { result = bridge => result, result = viewer => result }
+}
+
+/// Serve a direct TCP VNC server (`vnc://host[:port]`) with an optional VNC
+/// password. No WebSocket framing and no Keycloak login are involved.
+async fn protocol_direct(
+    address: String,
+    vnc_password: Option<String>,
+    state: State,
+    input: mpsc::Receiver<Vec<u8>>,
+    requests: mpsc::Sender<Vec<u8>>,
+) -> Result<()> {
+    let stream = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::net::TcpStream::connect(&address),
+    )
+    .await??;
+    stream.set_nodelay(true)?;
+    serve(state, input, requests, stream, vnc_password).await
+}
+
+async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    state: State,
+    mut input: mpsc::Receiver<Vec<u8>>,
+    requests: mpsc::Sender<Vec<u8>>,
+    mut stream: S,
+    vnc_password: Option<String>,
+) -> Result<()> {
+    let frame = tokio::time::timeout(
+        Duration::from_secs(15),
+        handshake(&mut stream, vnc_password.as_deref()),
+    )
+    .await??;
+    {
+        let mut shared = state.lock().unwrap();
+        shared.session.state = VncConnectionState::Connected {
+            width: frame.width,
+            height: frame.height,
+        };
+        shared.frame = frame;
+    }
+    let (read, mut write) = tokio::io::split(stream);
+    let updates = read_updates(read, state, requests);
+    let events = async {
+        while let Some(event) = input.recv().await {
+            write.write_all(&event).await?;
+        }
+        Result::Ok(())
+    };
+    tokio::select! { result = updates => result, result = events => result }
 }
 
 fn key_event(keysym: u32, down: bool) -> Vec<u8> {
@@ -728,9 +928,16 @@ fn keysym(key: Key, shift: bool) -> Option<u32> {
     })
 }
 
-pub fn run(endpoint: &str, credentials: Option<Credentials>) -> std::result::Result<(), String> {
+pub fn run(
+    endpoint: &str,
+    credentials: Option<Credentials>,
+    vnc_password: Option<String>,
+) -> std::result::Result<(), String> {
     let mut session = RemoteSession::new(endpoint)?;
     session.state = VncConnectionState::Connecting;
+    // Direct TCP endpoints never use the WebSocket handshake or Keycloak login.
+    let direct = session.is_direct_tcp();
+    let address = direct.then(|| session.vnc_socket()).transpose()?;
     let state = Arc::new(Mutex::new(Shared {
         session,
         frame: Frame::default(),
@@ -741,14 +948,22 @@ pub fn run(endpoint: &str, credentials: Option<Credentials>) -> std::result::Res
     let worker_send = send.clone();
     let endpoint = endpoint.to_owned();
     let task = runtime.spawn(async move {
-        let result = protocol(
-            endpoint,
-            credentials,
-            worker_state.clone(),
-            receive,
-            worker_send,
-        )
-        .await;
+        let result = match address {
+            Some(address) => {
+                protocol_direct(address, vnc_password, worker_state.clone(), receive, worker_send)
+                    .await
+            }
+            None => {
+                protocol(
+                    endpoint,
+                    credentials,
+                    worker_state.clone(),
+                    receive,
+                    worker_send,
+                )
+                .await
+            }
+        };
         worker_state.lock().unwrap().session.state = match result {
             Ok(()) => VncConnectionState::Disconnected,
             Err(error) => VncConnectionState::Failed(error.to_string()),
@@ -958,7 +1173,7 @@ mod tests {
                 server.write_all(&[byte]).await.unwrap();
             }
         });
-        let frame = handshake(&mut client).await.unwrap();
+        let frame = handshake(&mut client, None).await.unwrap();
         let state = Arc::new(Mutex::new(Shared {
             session: RemoteSession::new("ws://localhost/vnc").unwrap(),
             frame,
@@ -993,7 +1208,7 @@ mod tests {
             update.extend(&compressed);
             server.write_all(&update).await.unwrap();
         });
-        let frame = handshake(&mut client).await.unwrap();
+        let frame = handshake(&mut client, None).await.unwrap();
         let state = Arc::new(Mutex::new(Shared {
             session: RemoteSession::new("ws://localhost/vnc").unwrap(),
             frame,
@@ -1117,6 +1332,98 @@ mod tests {
         assert_eq!(keysym(Key::A, true), Some(65));
     }
 
+    #[test]
+    fn des_encrypts_the_standard_vector() {
+        let key = [0x13, 0x34, 0x57, 0x79, 0x9b, 0xbc, 0xdf, 0xf1];
+        let block = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+        assert_eq!(
+            des::encrypt_block(&key, &block),
+            [0x85, 0xe8, 0x13, 0x54, 0x0f, 0x0a, 0xb4, 0x05]
+        );
+    }
+
+    #[test]
+    fn vnc_password_key_mirrors_bits_and_truncates() {
+        // "password" is the worked example: each byte is bit-reversed.
+        assert_eq!(
+            vnc_password_key(b"password"),
+            [0x0e, 0x86, 0xce, 0xce, 0xee, 0xf6, 0x4e, 0x26]
+        );
+        assert_eq!(
+            vnc_password_key(b"ab"),
+            [0x86, 0x46, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            vnc_password_key(b"123456789"),
+            vnc_password_key(b"12345678")
+        );
+    }
+
+    /// Direct TCP handshake against a fake password-protected VNC server.
+    #[tokio::test]
+    async fn tcp_handshake_supports_vnc_password_auth() {
+        use tokio::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let challenge = [7u8; 16];
+        let expected = vnc_auth_response(b"secret", &challenge);
+        let fake = tokio::spawn(async move {
+            let (mut server, _) = listener.accept().await.unwrap();
+            server.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut version = [0; 12];
+            server.read_exact(&mut version).await.unwrap();
+            assert_eq!(&version, b"RFB 003.008\n");
+            server.write_all(&[1, 2]).await.unwrap(); // VNC auth only
+            assert_eq!(server.read_u8().await.unwrap(), 2);
+            server.write_all(&challenge).await.unwrap();
+            let mut response = [0u8; 16];
+            server.read_exact(&mut response).await.unwrap();
+            assert_eq!(response, expected);
+            server.write_all(&0u32.to_be_bytes()).await.unwrap();
+            assert_eq!(server.read_u8().await.unwrap(), 1); // shared flag
+            let mut init = vec![0u8; 24];
+            init[0..2].copy_from_slice(&1280u16.to_be_bytes());
+            init[2..4].copy_from_slice(&720u16.to_be_bytes());
+            server.write_all(&init).await.unwrap();
+            let mut request = [0u8; 10];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, &update_request(1280, 720, false));
+            // Close: the viewer must surface the disconnect.
+        });
+        let state = Arc::new(Mutex::new(Shared {
+            session: RemoteSession::new("vnc://127.0.0.1:5900").unwrap(),
+            frame: Frame::default(),
+        }));
+        let (send, _receive) = mpsc::channel(8);
+        let (_input_send, input) = mpsc::channel(8);
+        let stream = TcpStream::connect(address).await.unwrap();
+        assert!(serve(state.clone(), input, send, stream, Some("secret".into())).await.is_err());
+        let shared = state.lock().unwrap();
+        assert!(matches!(
+            shared.session.state,
+            VncConnectionState::Connected {
+                width: 1280,
+                height: 720
+            }
+        ));
+        fake.await.unwrap();
+    }
+
+    /// Without a password a VNC-auth-only server must fail with guidance.
+    #[tokio::test]
+    async fn tcp_handshake_without_password_explains_auth() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        let fake = tokio::spawn(async move {
+            server.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut version = [0; 12];
+            server.read_exact(&mut version).await.unwrap();
+            server.write_all(&[1, 2]).await.unwrap();
+        });
+        let error = handshake(&mut client, None).await.unwrap_err();
+        assert!(error.to_string().contains("VELINK_VNC_PASSWORD"));
+        fake.abort();
+    }
+
     /// End-to-end check against a real server, for example through
     /// `kubectl -n kigawa-net-velink port-forward svc/velink-remote 18080:8080`:
     ///
@@ -1137,7 +1444,7 @@ mod tests {
         let (mut stream, transport) = tokio::io::duplex(256 * 1024);
         let bridge_endpoint = endpoint.clone();
         let bridge = tokio::spawn(async move { bridge(&bridge_endpoint, None, transport).await });
-        let frame = handshake(&mut stream).await.unwrap();
+        let frame = handshake(&mut stream, None).await.unwrap();
         assert!(frame.width > 0 && frame.height > 0);
         let (width, height) = (frame.width, frame.height);
         {

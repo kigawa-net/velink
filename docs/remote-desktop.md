@@ -85,6 +85,48 @@ Kubernetes が Pod のコンテナを再起動する。SIGTERM / Ctrl+C で所�
 プロトコル仕様: [RFB 3.8 (RFC 6143)](https://www.rfc-editor.org/rfc/rfc6143.html)、
 サーバーオプション: [TigerVNC x0vncserver](https://tigervnc.org/doc/x0vncserver.html)。
 
+## 標準 VNC サーバーへの直接接続（サーバー不要）
+
+デスクトップ版単体で、一般的な VNC サーバーに直接接続できる。
+`velink-remote`（Docker / Kubernetes）は不要:
+
+```sh
+velink-desktop remote vnc://host[:port]
+```
+
+ポート省略時は 5900。WebSocket ではなく生の TCP で RFB 3.8 を話す。
+対応する認証は SecurityTypes=None（認証なし）と VNC パスワード認証のみ。
+VNC パスワードが必要なサーバーには `VELINK_VNC_PASSWORD` 環境変数か、
+設定ファイルの `vnc_password` キーで渡す（平文保存のため権限 0600 のこと）:
+
+```sh
+VELINK_VNC_PASSWORD=secret velink-desktop remote vnc://host:5900
+```
+
+```toml
+endpoint = "vnc://host:5900"
+vnc_password = "secret"
+```
+
+例:
+
+- `x11vnc -nopw -display :0`（Linux デスクトップの共有）
+- `vncserver -SecurityTypes None`（TigerVNC）
+- QEMU の `-vnc`（既定の認証なし）
+- macOS の画面共有（VNC 使用者用のパスワードを設定した場合）
+
+macOS の画面共有のように VNC パスワードもユーザー認証も無いサーバーには接続できない。
+パスワードが違う・未設定のまま要求された場合はエラーメッセージで案内する。
+
+## 外部ブラウザの起動（サーバー不要）
+
+`velink-desktop firefox <url>` / `velink-desktop chromium <url>` はホストの
+ブラウザを子プロセスとして起動して待つだけなので、サーバーなしで使える。
+macOS では `/Applications` と `~/Applications` の `.app` バンドル
+（Firefox、Google Chrome、Chromium、Microsoft Edge、Brave）を自動検出する。
+見つからない場合は `VELINK_FIREFOX_BIN` / `VELINK_CHROMIUM_BIN` で実行ファイルの
+パスを指定する。
+
 ## Windows クライアント
 
 ### インストール
@@ -99,8 +141,9 @@ GitHub Release の最新版から `velink_*-setup.exe`（NSIS インストーラ
 
 ### 接続先の指定と設定画面
 
-コマンドライン引数 `velink-desktop remote ws://host:port/vnc` または
-`velink-desktop remote wss://host/vnc` を指定すると、その URL が優先される。
+コマンドライン引数 `velink-desktop remote ws://host:port/vnc`、
+`velink-desktop remote wss://host/vnc`、または `velink-desktop remote vnc://host[:port]`
+（標準 VNC サーバーへの直接接続）を指定すると、その URL が優先される。
 URL を省略すると設定ファイルの `endpoint` が使われる。
 
 引数なし、または `remote` のみで起動し、設定に `endpoint` が無い場合は

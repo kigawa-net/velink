@@ -51,11 +51,17 @@ pub fn run() -> Result<(), String> {
         } else {
             None
         };
-        return remote_client::run(&url, credentials);
+        // Direct TCP endpoints may need a VNC password: environment wins,
+        // then the `vnc_password` config key (stored with 0600 permissions).
+        let vnc_password = url
+            .starts_with("vnc://")
+            .then(|| vnc_password_from(config.as_deref()))
+            .flatten();
+        return remote_client::run(&url, credentials, vnc_password);
     }
     let browser = first.unwrap();
     let Some(url) = args.next() else {
-        return Err("missing URL (usage: velink-desktop [remote [ws[s]://host/vnc]] | settings | <firefox|chromium> <url>)".into());
+        return Err("missing URL (usage: velink-desktop [remote [ws[s]://host/vnc | vnc://host[:port]]] | settings | <firefox|chromium> <url>)".into());
     };
     if args.next().is_some() {
         return Err("unexpected extra arguments".into());
@@ -89,6 +95,20 @@ pub fn run() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// VNC password for direct TCP (`vnc://`) endpoints. The environment wins,
+/// then the `vnc_password` config key. Nothing is printed or logged.
+fn vnc_password_from(config: Option<&std::path::Path>) -> Option<String> {
+    if let Ok(password) = std::env::var("VELINK_VNC_PASSWORD") {
+        if !password.is_empty() {
+            return Some(password);
+        }
+    }
+    let path = config?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let password = endpoint::config_string(&text, "vnc_password")?;
+    (!password.is_empty()).then_some(password)
 }
 
 /// Open settings without starting a remote session.

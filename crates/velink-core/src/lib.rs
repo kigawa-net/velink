@@ -314,6 +314,7 @@ pub fn launch_local_browser_with(
                 .iter()
                 .find_map(|candidate| executable_on_path(candidate))
         })
+        .or_else(|| executable_in_macos_bundle(request.kind))
         .ok_or_else(|| {
             LaunchError::ExecutableNotFound(candidates.iter().map(|s| (*s).to_owned()).collect())
         })?;
@@ -342,6 +343,40 @@ pub fn launch_local_browser_with(
         .stderr(browser_stderr);
     let child = command.spawn().map_err(LaunchError::Spawn)?;
     Ok(BrowserProcess { child })
+}
+
+/// macOS application bundles for each browser kind, relative to an
+/// Applications directory. Browsers on macOS rarely sit on PATH, so the
+/// desktop app probes `/Applications` (and `~/Applications`) as a fallback.
+fn macos_bundle_candidates(kind: BrowserKind) -> Vec<String> {
+    match kind {
+        BrowserKind::Firefox => vec!["Firefox.app/Contents/MacOS/firefox".to_string()],
+        BrowserKind::Chromium => vec![
+            "Google Chrome.app/Contents/MacOS/Google Chrome".to_string(),
+            "Chromium.app/Contents/MacOS/Chromium".to_string(),
+            "Microsoft Edge.app/Contents/MacOS/Microsoft Edge".to_string(),
+            "Brave Browser.app/Contents/MacOS/Brave Browser".to_string(),
+        ],
+    }
+}
+
+fn executable_in_macos_bundle(kind: BrowserKind) -> Option<std::path::PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let mut roots = vec![std::path::PathBuf::from("/Applications")];
+    if let Some(home) = std::env::var_os("HOME") {
+        roots.push(std::path::Path::new(&home).join("Applications"));
+    }
+    for root in roots {
+        for candidate in macos_bundle_candidates(kind) {
+            let path = root.join(&candidate);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 fn is_snap_wrapper(path: &std::path::Path) -> bool {
@@ -761,6 +796,29 @@ impl WorkspaceSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_bundle_candidates_cover_both_browser_kinds() {
+        assert_eq!(
+            macos_bundle_candidates(BrowserKind::Firefox),
+            vec!["Firefox.app/Contents/MacOS/firefox".to_string()]
+        );
+        let chromium = macos_bundle_candidates(BrowserKind::Chromium);
+        assert!(chromium.len() >= 2);
+        assert!(
+            chromium
+                .iter()
+                .all(|c| c.starts_with("Google Chrome.app")
+                    || c.starts_with("Chromium.app")
+                    || c.starts_with("Microsoft Edge.app")
+                    || c.starts_with("Brave Browser.app"))
+        );
+        assert!(chromium.iter().all(|c| c.contains("Contents/MacOS/")));
+        // The probe is a no-op off macOS so Linux/Windows keep PATH-only lookup.
+        if !cfg!(target_os = "macos") {
+            assert_eq!(executable_in_macos_bundle(BrowserKind::Firefox), None);
+        }
+    }
 
     #[test]
     fn snap_wrappers_are_detected() {

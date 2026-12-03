@@ -20,17 +20,84 @@ impl RemoteSession {
         self.endpoint.starts_with("wss://")
     }
 
+    /// Whether the endpoint is a direct TCP VNC server (`vnc://host[:port]`).
+    pub fn is_direct_tcp(&self) -> bool {
+        self.endpoint.starts_with("vnc://")
+    }
+
+    /// Resolve `vnc://host[:port]` to the `host:port` string `TcpStream::connect`
+    /// accepts. The port defaults to 5900.
+    pub fn vnc_socket(&self) -> Result<String, String> {
+        let authority = self
+            .endpoint
+            .strip_prefix("vnc://")
+            .ok_or_else(|| "not a direct TCP endpoint".to_string())?;
+        let (host, port) = parse_vnc_authority(authority)?;
+        if host.contains(':') {
+            Ok(format!("[{host}]:{port}"))
+        } else {
+            Ok(format!("{host}:{port}"))
+        }
+    }
+
     pub fn new(endpoint: impl Into<String>) -> Result<Self, String> {
         let endpoint = endpoint.into();
+        if let Some(authority) = endpoint.strip_prefix("vnc://") {
+            parse_vnc_authority(authority)?;
+            return Ok(Self {
+                endpoint,
+                state: VncConnectionState::Disconnected,
+            });
+        }
         let scheme_ok = endpoint.starts_with("ws://") || endpoint.starts_with("wss://");
         if !scheme_ok || !endpoint.ends_with("/vnc") {
-            return Err("remote endpoint must be ws://host:port/vnc or wss://host/vnc".into());
+            return Err(
+                "remote endpoint must be ws://host:port/vnc, wss://host/vnc or vnc://host[:port]"
+                    .into(),
+            );
         }
         Ok(Self {
             endpoint,
             state: VncConnectionState::Disconnected,
         })
     }
+}
+
+/// Split `vnc://` authority into host and port (default 5900).
+fn parse_vnc_authority(authority: &str) -> Result<(String, u16), String> {
+    if authority.is_empty() || authority.contains(['/', '?', '#']) {
+        return Err("remote endpoint must be ws://host:port/vnc, wss://host/vnc or vnc://host[:port]".into());
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, rest) = rest
+            .split_once(']')
+            .ok_or_else(|| "invalid IPv6 address in vnc:// endpoint".to_string())?;
+        let port = match rest.strip_prefix(':') {
+            Some(port) => port
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port in vnc:// endpoint: {port:?}"))?,
+            None if rest.is_empty() => 5900,
+            None => return Err("invalid vnc:// endpoint".into()),
+        };
+        (host.to_string(), port)
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            return Err("IPv6 addresses in vnc:// endpoints need [brackets]".into());
+        }
+        let port = port
+            .parse::<u16>()
+            .map_err(|_| format!("invalid port in vnc:// endpoint: {port:?}"))?;
+        (host.to_string(), port)
+    } else {
+        (authority.to_string(), 5900)
+    };
+    if host.is_empty() {
+        return Err("vnc:// endpoint needs a host".into());
+    }
+    if port == 0 {
+        return Err("vnc:// endpoint needs a nonzero port".into());
+    }
+    Ok((host, port))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -123,6 +190,37 @@ mod tests {
             "wss://localhost/",
         ] {
             assert!(RemoteSession::new(endpoint).is_err());
+        }
+    }
+
+    #[test]
+    fn direct_tcp_endpoints_resolve_with_default_vnc_port() {
+        let plain = RemoteSession::new("vnc://192.168.1.2").unwrap();
+        assert!(plain.is_direct_tcp());
+        assert!(!plain.is_secure());
+        assert_eq!(plain.vnc_socket().unwrap(), "192.168.1.2:5900");
+        let custom = RemoteSession::new("vnc://example:5901").unwrap();
+        assert_eq!(custom.vnc_socket().unwrap(), "example:5901");
+        let ipv6 = RemoteSession::new("vnc://[::1]").unwrap();
+        assert_eq!(ipv6.vnc_socket().unwrap(), "[::1]:5900");
+        let ipv6_port = RemoteSession::new("vnc://[::1]:5901").unwrap();
+        assert_eq!(ipv6_port.vnc_socket().unwrap(), "[::1]:5901");
+        assert!(RemoteSession::new("ws://localhost:8080/vnc").unwrap().vnc_socket().is_err());
+        for endpoint in [
+            "vnc://",
+            "vnc:///",
+            "vnc://:5900",
+            "vnc:///5900",
+            "vnc://host/",
+            "vnc://host:0",
+            "vnc://host:notaport",
+            "vnc://host:99999",
+            "vnc://host:5900/path",
+            "vnc://[::1",
+            "vnc://[::1]extra",
+            "vnc://::1",
+        ] {
+            assert!(RemoteSession::new(endpoint).is_err(), "{endpoint}");
         }
     }
 }
