@@ -1072,6 +1072,92 @@ fn is_running_status(status: &str) -> bool {
     matches!(status, "RUNNING" | "STARTING" | "STOPPING" | "DEGRADED")
 }
 
+/// Start a runtime, retrying the CONFLICT that exkes returns while the
+/// controller is mid-transition. Velink and the controller both move the row
+/// (CREATING -> STARTING) right after creation, so one retry window is
+/// normal; anything else is returned immediately.
+fn start_runtime_retrying<T: velink_runtime::remote::Transport>(
+    client: &velink_runtime::remote::ExkesClient<T>,
+    workspace_id: &str,
+    runtime: velink_runtime::remote::Runtime,
+) -> Result<velink_runtime::remote::Runtime, CliError> {
+    const ATTEMPTS: u32 = 10;
+    let mut last = runtime.clone();
+    for attempt in 0..ATTEMPTS {
+        match client.start_runtime(workspace_id, &last.id) {
+            Ok(started) => return Ok(started),
+            Err(error) if error.is_transition_conflict() => {
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+                // Re-read: the controller may have completed the transition.
+                if let Ok(current) = client.get_runtime(workspace_id, &last.id) {
+                    if is_running_status(&current.status) {
+                        return Ok(current);
+                    }
+                    last = current;
+                }
+                if attempt + 1 == ATTEMPTS {
+                    return Err(error.into());
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(last)
+}
+
+/// Wait until exkes can attach runtimes to the workspace.
+///
+/// A fresh workspace is CREATING until the controller verifies its PVC
+/// placement; a runtime created before that is rejected. Poll the workspace
+/// rather than the runtime so the wait is independent of which application
+/// triggers it. Returns the latest observation even on timeout so the caller
+/// can report the real status.
+fn await_workspace_ready<T: velink_runtime::remote::Transport>(
+    client: &velink_runtime::remote::ExkesClient<T>,
+    workspace: velink_runtime::remote::Workspace,
+    ready_timeout_secs: u64,
+) -> Result<velink_runtime::remote::Workspace, CliError> {
+    use velink_runtime::remote::Workspace;
+
+    fn attachable(workspace: &Workspace) -> bool {
+        workspace.reusable() && workspace.ready()
+    }
+
+    if attachable(&workspace) || ready_timeout_secs == 0 {
+        return Ok(workspace);
+    }
+    println!(
+        "waiting for exkes workspace {} to be ready (up to {ready_timeout_secs}s)...",
+        workspace.name
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(ready_timeout_secs);
+    let mut latest = workspace;
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(
+            WORKSPACE_READY_POLL_MILLIS,
+        ));
+        let observed = client.find_workspaces(&latest.name)?;
+        let Some(observed) = observed
+            .into_iter()
+            .find(|candidate| candidate.id == latest.id)
+        else {
+            return Err(CliError::Message(format!(
+                "exkes workspace {} disappeared while waiting for it",
+                latest.name
+            )));
+        };
+        if attachable(&observed) {
+            return Ok(observed);
+        }
+        latest = observed;
+    }
+    Err(CliError::Message(format!(
+        "exkes workspace {} is still {} after {ready_timeout_secs}s; \
+         run `velink deploy` again once it is READY",
+        latest.name, latest.status
+    )))
+}
+
 /// `velink deploy`: ensure the exkes workspace and a runtime per remote app,
 /// then start it. Desired state only; exkes owns the pods.
 fn deploy(
@@ -1091,6 +1177,12 @@ fn deploy(
     )
 }
 
+/// How long to wait for exkes to finish placing a new Workspace before a
+/// runtime may attach. The controller normally takes a few seconds; the
+/// bound keeps a broken controller from hanging the command forever.
+const WORKSPACE_READY_TIMEOUT_SECS: u64 = 120;
+const WORKSPACE_READY_POLL_MILLIS: u64 = 2000;
+
 fn deploy_with<T: velink_runtime::remote::Transport>(
     dir: &Path,
     application: Option<&str>,
@@ -1098,6 +1190,28 @@ fn deploy_with<T: velink_runtime::remote::Transport>(
     node: Option<&str>,
     dry_run: bool,
     transport: &T,
+) -> Result<(), CliError> {
+    deploy_with_waiter(
+        dir,
+        application,
+        all,
+        node,
+        dry_run,
+        transport,
+        WORKSPACE_READY_TIMEOUT_SECS,
+    )
+}
+
+/// [`deploy_with`] with a configurable readiness wait. Tests pass 0 to make
+/// the wait a no-op and keep the stub response sequence deterministic.
+fn deploy_with_waiter<T: velink_runtime::remote::Transport>(
+    dir: &Path,
+    application: Option<&str>,
+    all: bool,
+    node: Option<&str>,
+    dry_run: bool,
+    transport: &T,
+    ready_timeout_secs: u64,
 ) -> Result<(), CliError> {
     use velink_runtime::remote::{ExkesClient, RemoteConfig, RuntimeRequest};
 
@@ -1152,6 +1266,7 @@ fn deploy_with<T: velink_runtime::remote::Transport>(
             environment.workspace().metadata.name.clone(),
         );
         let workspace = client.ensure_workspace(&workspace_name, &workspace_labels)?;
+        let workspace = await_workspace_ready(&client, workspace, ready_timeout_secs)?;
         println!(
             "exkes workspace {} ({} [{}])",
             workspace.name, workspace.id, workspace.status
@@ -1194,7 +1309,7 @@ fn deploy_with<T: velink_runtime::remote::Transport>(
                 }
             };
             if !is_running_status(&runtime.status) {
-                runtime = client.start_runtime(&workspace.id, &runtime.id)?;
+                runtime = start_runtime_retrying(&client, &workspace.id, runtime)?;
                 println!(
                     "{}: start requested, now [{}]",
                     target.application, runtime.status
@@ -4488,11 +4603,13 @@ spec:
             let response = match (request.method, request.path.as_str()) {
                 ("GET", path) if path.starts_with("/v1/workspaces?name=") => HttpResponse {
                     status: 200,
-                    body: r#"{"items":[],"total":0,"limit":50,"offset":0}"#.to_owned(),
+                    body: format!(
+                        r#"{{"items":[{{"id":"ws-1","name":"hybrid","status":"READY","placementState":"VERIFIED"}}],"total":1,"limit":50,"offset":0}}"#
+                    ),
                 },
                 ("POST", "/v1/workspaces") => HttpResponse {
                     status: 202,
-                    body: r#"{"id":"ws-1","name":"hybrid","status":"CREATING"}"#.to_owned(),
+                    body: r#"{"id":"ws-1","name":"hybrid","status":"READY","placementState":"VERIFIED"}"#.to_owned(),
                 },
                 ("GET", "/v1/workspaces/ws-1/runtimes?limit=200") => HttpResponse {
                     status: 200,
@@ -4544,13 +4661,14 @@ spec:
     #[test]
     fn deploy_creates_starts_and_records_the_runtime() {
         let (workspace, stub) = remote_workspace();
-        deploy_with(
+        deploy_with_waiter(
             workspace.path(),
             Some("remote-job"),
             false,
             None,
             false,
             &stub,
+            0,
         )
         .unwrap();
 
@@ -4560,14 +4678,13 @@ spec:
             paths,
             [
                 "/v1/workspaces?name=hybrid",
-                "/v1/workspaces",
                 "/v1/workspaces/ws-1/runtimes?limit=200",
                 "/v1/workspaces/ws-1/runtimes",
                 "/v1/workspaces/ws-1/runtimes/rt-1/start",
             ]
         );
         // The runtime request names the template from the manifest.
-        let body = seen[3].body.as_deref().expect("body");
+        let body = seen[2].body.as_deref().expect("body");
         assert!(body.contains(r#""templateId":"tpl""#), "{body}");
         assert!(
             body.contains(r#""velink.application":"remote-job""#),
@@ -4612,10 +4729,70 @@ spec:
         add_remote_app(workspace.path());
         lock(workspace.path()).unwrap();
 
-        deploy_with(workspace.path(), None, true, None, false, &Existing).unwrap();
+        deploy_with_waiter(workspace.path(), None, true, None, false, &Existing, 0).unwrap();
         let record = std::fs::read_to_string(workspace.path().join(".velink/remote.json")).unwrap();
         assert!(record.contains("\"rt-9\""), "{record}");
         assert!(record.contains("\"RUNNING\""), "{record}");
+    }
+
+    #[test]
+    fn deploy_waits_for_a_workspace_to_finish_placing() {
+        struct AlwaysCreating;
+        impl Clone for AlwaysCreating {
+            fn clone(&self) -> Self {
+                AlwaysCreating
+            }
+        }
+        impl velink_runtime::remote::Transport for AlwaysCreating {
+            fn send(
+                &self,
+                _config: &velink_runtime::remote::RemoteConfig,
+                _request: &velink_runtime::remote::HttpRequest,
+            ) -> Result<velink_runtime::remote::HttpResponse, String> {
+                use velink_runtime::remote::HttpResponse;
+                Ok(HttpResponse {
+                    status: 200,
+                    body: r#"{"items":[{"id":"ws-1","name":"hybrid","status":"CREATING","placementState":"UNBOUND"}]}"#
+                        .to_owned(),
+                })
+            }
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("hybrid".to_owned())).unwrap();
+        pin_editor(workspace.path());
+        add_remote_app(workspace.path());
+        lock(workspace.path()).unwrap();
+
+        // Always CREATING: the wait must give up with the real status.
+        let error = deploy_with_waiter(
+            workspace.path(),
+            Some("remote-job"),
+            false,
+            None,
+            false,
+            &AlwaysCreating,
+            1,
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("CREATING"), "{message}");
+        assert!(message.contains("velink deploy"), "{message}");
+
+        // A controller that is already READY deploys without waiting.
+        let stub = ExkesStub::new();
+        deploy_with_waiter(
+            workspace.path(),
+            Some("remote-job"),
+            false,
+            None,
+            false,
+            &stub,
+            0,
+        )
+        .unwrap();
+        let seen = stub.seen();
+        assert_eq!(seen[0].path, "/v1/workspaces?name=hybrid");
     }
 
     #[test]

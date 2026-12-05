@@ -202,6 +202,17 @@ impl RemoteError {
                 if message.contains("placement is not verified")
         )
     }
+
+    /// A state transition that exkes refused because the controller (or a
+    /// previous call) is moving the same row. Retrying after a short wait is
+    /// safe: the endpoints are idempotent in the target state.
+    pub fn is_transition_conflict(&self) -> bool {
+        matches!(
+            self,
+            Self::Api { status: 409, message }
+                if message.contains("being modified concurrently")
+        )
+    }
 }
 
 impl std::error::Error for RemoteError {}
@@ -212,12 +223,27 @@ pub struct Workspace {
     pub id: String,
     pub name: String,
     pub status: String,
+    /// Placement verified by the controller: runtimes may attach.
+    #[serde(default)]
+    pub placement_state: Option<String>,
 }
 
 impl Workspace {
     /// A workspace that is being deleted or failed must not be reused.
     pub fn reusable(&self) -> bool {
         !matches!(self.status.as_str(), "DELETING" | "DELETED" | "ERROR")
+    }
+
+    /// True when exkes reports the workspace as READY and its PVC placement
+    /// as VERIFIED. exkes also requires a placement generation, which the
+    /// API does not expose; a 409 from runtime creation remains the final
+    /// authority, so this is only the "worth trying now" gate.
+    pub fn ready(&self) -> bool {
+        self.status == "READY"
+            && self
+                .placement_state
+                .as_deref()
+                .is_none_or(|state| state == "VERIFIED")
     }
 }
 
@@ -618,6 +644,7 @@ mod tests {
             message: "workspace placement is not verified (CONFLICT)".to_owned(),
         };
         assert!(not_ready.is_workspace_not_ready());
+        assert!(!not_ready.is_transition_conflict());
         let other_conflict = RemoteError::Api {
             status: 409,
             message: "workspace name already in use (CONFLICT)".to_owned(),
@@ -628,6 +655,13 @@ mod tests {
             message: "workspace placement is not verified".to_owned(),
         };
         assert!(!wrong_status.is_workspace_not_ready());
+
+        let transition = RemoteError::Api {
+            status: 409,
+            message: "runtime is being modified concurrently: rt-1 (CONFLICT)".to_owned(),
+        };
+        assert!(transition.is_transition_conflict());
+        assert!(!transition.is_workspace_not_ready());
     }
 
     #[test]
