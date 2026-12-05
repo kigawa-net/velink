@@ -70,6 +70,8 @@ pub struct Screen {
     /// Bracketed paste mode (DEC 2004). When the application enables it,
     /// pasted text is wrapped in `ESC [ 200 ~` ... `ESC [ 201 ~`.
     bracketed_paste: bool,
+    /// Cursor visibility (DECTCEM ?25). Full-screen apps hide it.
+    cursor_visible: bool,
     /// Alternate screen grid (DEC 1047/1049). Swapped with `grid`
     /// while active so the main screen is preserved underneath.
     alt_grid: Vec<Vec<Cell>>,
@@ -99,6 +101,7 @@ impl Screen {
             scroll_offset: 0,
             title: None,
             bracketed_paste: false,
+            cursor_visible: true,
             alt_grid: vec![vec![Cell::default(); cols]; rows],
             alt_cursor: Cursor { row: 0, col: 0 },
             use_alt: false,
@@ -116,6 +119,11 @@ impl Screen {
     /// Whether the application enabled bracketed paste (DEC 2004).
     pub fn bracketed_paste(&self) -> bool {
         self.bracketed_paste
+    }
+
+    /// Whether the cursor is shown (DECTCEM ?25, on by default).
+    pub fn cursor_visible(&self) -> bool {
+        self.cursor_visible
     }
 
     /// Lines currently scrolled up from the live view. 0 follows output.
@@ -241,6 +249,9 @@ impl Screen {
             Op::SetScrollRegion { top, bottom } => self.set_scroll_region(*top, *bottom),
             Op::SetAttributes(attrs) => self.attrs = *attrs,
             Op::SetTitle(title) => self.title = Some(title.clone()),
+            Op::SetCursorVisible(visible) => self.cursor_visible = *visible,
+            // The shell answers position reports; the screen keeps state.
+            Op::RequestCursorPosition => {}
             Op::DecSet(modes) => self.dec_set(modes),
             Op::DecReset(modes) => self.dec_reset(modes),
         }
@@ -261,6 +272,7 @@ impl Screen {
                 // Bracketed paste: the shell wraps pasted text so
                 // applications can tell it apart from typed input.
                 2004 => self.bracketed_paste = true,
+                25 => self.cursor_visible = true,
                 _ => {}
             }
         }
@@ -275,6 +287,7 @@ impl Screen {
                 1049 => self.exit_alt(true),
                 1048 => self.cursor = self.saved_cursor,
                 2004 => self.bracketed_paste = false,
+                25 => self.cursor_visible = false,
                 _ => {}
             }
         }
@@ -710,6 +723,19 @@ mod tests {
         assert_eq!(screen.cols(), 6);
         assert_eq!(screen.rows(), 4);
         assert_eq!(screen.visible_text(3), Some(String::new()));
+    }
+
+    #[test]
+    fn cursor_visibility_tracks_dec_25() {
+        let mut screen = Screen::new(10, 2);
+        assert!(screen.cursor_visible());
+        screen.apply_all(&Parser::new().feed(b"\x1b[?25l"));
+        assert!(!screen.cursor_visible());
+        screen.apply_all(&Parser::new().feed(b"\x1b[?25h"));
+        assert!(screen.cursor_visible());
+        // Interleaved modes keep the flag where they say.
+        screen.apply_all(&Parser::new().feed(b"\x1b[?25l\x1b[?1049h"));
+        assert!(!screen.cursor_visible());
     }
 
     #[test]

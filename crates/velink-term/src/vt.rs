@@ -70,8 +70,13 @@ pub enum Op {
     /// Window title from OSC 0/2 (`ESC ] 0 ; text BEL`). The shell shows
     /// it on the terminal tab; empty titles mean "no title".
     SetTitle(String),
+    /// Say whether the terminal cursor is shown (DECTCEM ?25 h/l).
+    SetCursorVisible(bool),
+    /// Report the cursor position (DSR `CSI 6 n`). The shell answers with
+    /// `CSI row ; col R` on the PTY; `row`/`col` are 1-based.
+    RequestCursorPosition,
     /// DEC private mode set (`CSI ? ... h`). Only 1047/1048/1049
-    /// (alternate screen) are acted on; the rest are ignored.
+    /// (alternate screen) and 25 (cursor) are acted on; the rest are ignored.
     DecSet(Vec<u16>),
     /// DEC private mode reset (`CSI ? ... l`). See [`Op::DecSet`].
     DecReset(Vec<u16>),
@@ -348,6 +353,8 @@ impl Parser {
                     b'T' => Some(Op::ScrollDown(csi_count(params, *seen))),
                     b's' => Some(Op::SaveCursor),
                     b'u' => Some(Op::RestoreCursor),
+                    // DSR 6: the shell replies with the cursor position.
+                    b'n' if csi_flag(params, *seen) == 6 => Some(Op::RequestCursorPosition),
                     b'r' => Some(Op::SetScrollRegion {
                         // A bare `CSI r` arrives as `[0]`; both zero
                         // means "reset to the full screen".
@@ -604,6 +611,14 @@ mod tests {
                 Op::Text('Y'),
             ]
         );
+    }
+
+    #[test]
+    fn cursor_report_request_parses() {
+        // DSR 6 asks where the cursor is; 5 (status) is not acted on.
+        assert_eq!(parse(b"\x1b[6n"), vec![Op::RequestCursorPosition]);
+        assert_eq!(parse(b"\x1b[?6n"), vec![Op::RequestCursorPosition]);
+        assert!(parse(b"\x1b[5n").is_empty());
     }
 
     #[test]

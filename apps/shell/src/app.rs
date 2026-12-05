@@ -3189,6 +3189,16 @@ impl Shell {
                 let bytes = state.read();
                 let ops = state.parser.feed(&bytes);
                 state.screen.apply_all(&ops);
+                // DSR: answer the application's cursor-position query so
+                // prompts can redraw correctly. 1-based, `CSI row ; col R`.
+                if ops
+                    .iter()
+                    .any(|op| matches!(op, velink_term::Op::RequestCursorPosition))
+                {
+                    let cursor = state.screen.cursor();
+                    let reply = cursor_position_reply(cursor.row, cursor.col);
+                    let _ = state.write(reply.as_bytes());
+                }
                 if let Some(title) = state.screen.title() {
                     titles.push((id, title.to_owned()));
                 }
@@ -3372,7 +3382,7 @@ impl Shell {
             );
         }
 
-        if focused && state.screen.is_live() {
+        if focused && state.screen.is_live() && state.screen.cursor_visible() {
             let cursor = state.screen.cursor();
             let cursor_rect = Rect::from_min_size(
                 pos2(
@@ -4003,6 +4013,11 @@ fn evdev_button(button: PointerButton) -> u32 {
 /// set, so selection-like highlighting renders without extra state.
 fn resolve_inverse(fg: TermColor, bg: TermColor, inverse: bool) -> (TermColor, TermColor) {
     if inverse { (bg, fg) } else { (fg, bg) }
+}
+
+/// Reply to a DSR 6 query: `CSI row ; col R`, both 1-based.
+fn cursor_position_reply(row: usize, col: usize) -> String {
+    format!("\x1b[{};{}R", row + 1, col + 1)
 }
 
 /// Reduce the text opacity for faint text (SGR 2), leaving the color
@@ -5366,6 +5381,12 @@ mod tests {
         assert!(!ime_composing(&egui::ImeEvent::Disabled, true));
         assert!(ime_composing(&egui::ImeEvent::Enabled, true));
         assert!(!ime_composing(&egui::ImeEvent::Enabled, false));
+    }
+
+    #[test]
+    fn cursor_position_reply_is_one_based() {
+        assert_eq!(cursor_position_reply(0, 0), "\x1b[1;1R");
+        assert_eq!(cursor_position_reply(4, 11), "\x1b[5;12R");
     }
 
     #[test]
