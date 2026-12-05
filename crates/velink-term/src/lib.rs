@@ -9,5 +9,5 @@ pub mod screen;
 pub mod vt;
 
 pub use pty::{PtySession, PtySize};
-pub use screen::{Cell, Color, Cursor, Key, Screen, encode_key};
+pub use screen::{Cell, Color, Cursor, CursorShape, Key, Screen, encode_key};
 pub use vt::{Op, Parser};

@@ -18,7 +18,8 @@ use velink_core::{
     RuntimeInstanceId, SplitAxis, SurfaceId, Tab, TabId, Workspace, WorkspaceId, WorkspaceSet,
 };
 use velink_term::{
-    Color as TermColor, Parser as VtParser, PtySession, PtySize, Screen as TermScreen,
+    Color as TermColor, CursorShape as TermCursorShape, Parser as VtParser, PtySession, PtySize,
+    Screen as TermScreen,
 };
 
 use crate::audit::AuditLog;
@@ -3384,13 +3385,11 @@ impl Shell {
 
         if focused && state.screen.is_live() && state.screen.cursor_visible() {
             let cursor = state.screen.cursor();
-            let cursor_rect = Rect::from_min_size(
-                pos2(
-                    origin.x + cursor.col as f32 * char_width,
-                    origin.y + cursor.row as f32 * row_height,
-                ),
-                vec2(char_width, row_height),
+            let at = pos2(
+                origin.x + cursor.col as f32 * char_width,
+                origin.y + cursor.row as f32 * row_height,
             );
+            let cursor_rect = cursor_rect(at, char_width, row_height, state.screen.cursor_shape());
             ui.painter().rect_filled(
                 cursor_rect,
                 CornerRadius::ZERO,
@@ -4013,6 +4012,18 @@ fn evdev_button(button: PointerButton) -> u32 {
 /// set, so selection-like highlighting renders without extra state.
 fn resolve_inverse(fg: TermColor, bg: TermColor, inverse: bool) -> (TermColor, TermColor) {
     if inverse { (bg, fg) } else { (fg, bg) }
+}
+
+/// Shape the cursor rectangle: a full block, a bottom underline, or a
+/// left bar, matching DECSCUSR.
+fn cursor_rect(at: egui::Pos2, char_width: f32, row_height: f32, shape: TermCursorShape) -> Rect {
+    match shape {
+        TermCursorShape::Block => Rect::from_min_size(at, vec2(char_width, row_height)),
+        TermCursorShape::Underline => {
+            Rect::from_min_size(pos2(at.x, at.y + row_height - 2.0), vec2(char_width, 2.0))
+        }
+        TermCursorShape::Bar => Rect::from_min_size(at, vec2(2.0, row_height)),
+    }
 }
 
 /// Reply to a DSR 6 query: `CSI row ; col R`, both 1-based.
@@ -5381,6 +5392,19 @@ mod tests {
         assert!(!ime_composing(&egui::ImeEvent::Disabled, true));
         assert!(ime_composing(&egui::ImeEvent::Enabled, true));
         assert!(!ime_composing(&egui::ImeEvent::Enabled, false));
+    }
+
+    #[test]
+    fn cursor_rect_matches_shape() {
+        let at = egui::pos2(10.0, 20.0);
+        let block = cursor_rect(at, 8.0, 16.0, TermCursorShape::Block);
+        assert_eq!(block.size(), egui::vec2(8.0, 16.0));
+        let underline = cursor_rect(at, 8.0, 16.0, TermCursorShape::Underline);
+        assert_eq!(underline.size(), egui::vec2(8.0, 2.0));
+        assert_eq!(underline.bottom(), block.bottom());
+        let bar = cursor_rect(at, 8.0, 16.0, TermCursorShape::Bar);
+        assert_eq!(bar.size(), egui::vec2(2.0, 16.0));
+        assert_eq!(bar.min, at);
     }
 
     #[test]

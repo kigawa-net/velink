@@ -21,6 +21,15 @@ pub enum Color {
     Rgb(u8, u8, u8),
 }
 
+/// Cursor rendering shape (DECSCUSR). Blink is accepted but ignored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorShape {
+    #[default]
+    Block,
+    Underline,
+    Bar,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell {
     pub ch: char,
@@ -72,6 +81,10 @@ pub struct Screen {
     bracketed_paste: bool,
     /// Cursor visibility (DECTCEM ?25). Full-screen apps hide it.
     cursor_visible: bool,
+    /// Cursor shape (DECSCUSR). TUI apps switch it per editing mode.
+    cursor_shape: CursorShape,
+    /// Automatic line wrap (DECAWM ?7, on by default).
+    autowrap: bool,
     /// Alternate screen grid (DEC 1047/1049). Swapped with `grid`
     /// while active so the main screen is preserved underneath.
     alt_grid: Vec<Vec<Cell>>,
@@ -102,6 +115,8 @@ impl Screen {
             title: None,
             bracketed_paste: false,
             cursor_visible: true,
+            cursor_shape: CursorShape::Block,
+            autowrap: true,
             alt_grid: vec![vec![Cell::default(); cols]; rows],
             alt_cursor: Cursor { row: 0, col: 0 },
             use_alt: false,
@@ -124,6 +139,16 @@ impl Screen {
     /// Whether the cursor is shown (DECTCEM ?25, on by default).
     pub fn cursor_visible(&self) -> bool {
         self.cursor_visible
+    }
+
+    /// Cursor shape requested by the application (DECSCUSR).
+    pub fn cursor_shape(&self) -> CursorShape {
+        self.cursor_shape
+    }
+
+    /// Whether text wraps at the right edge (DECAWM ?7, on by default).
+    pub fn autowrap(&self) -> bool {
+        self.autowrap
     }
 
     /// Lines currently scrolled up from the live view. 0 follows output.
@@ -250,6 +275,13 @@ impl Screen {
             Op::SetAttributes(attrs) => self.attrs = *attrs,
             Op::SetTitle(title) => self.title = Some(title.clone()),
             Op::SetCursorVisible(visible) => self.cursor_visible = *visible,
+            Op::SetCursorStyle(style) => {
+                self.cursor_shape = match style {
+                    3 | 4 => CursorShape::Underline,
+                    5 | 6 => CursorShape::Bar,
+                    _ => CursorShape::Block,
+                }
+            }
             // The shell answers position reports; the screen keeps state.
             Op::RequestCursorPosition => {}
             Op::DecSet(modes) => self.dec_set(modes),
@@ -273,6 +305,7 @@ impl Screen {
                 // applications can tell it apart from typed input.
                 2004 => self.bracketed_paste = true,
                 25 => self.cursor_visible = true,
+                7 => self.autowrap = true,
                 _ => {}
             }
         }
@@ -288,6 +321,7 @@ impl Screen {
                 1048 => self.cursor = self.saved_cursor,
                 2004 => self.bracketed_paste = false,
                 25 => self.cursor_visible = false,
+                7 => self.autowrap = false,
                 _ => {}
             }
         }
@@ -359,14 +393,23 @@ impl Screen {
 
     fn put(&mut self, ch: char) {
         // Wrap before writing when the cursor ran past the right edge.
+        // With DECAWM off, stay on the last column and overwrite.
         if self.cursor.col >= self.cols {
-            self.cursor.col = 0;
-            self.newline();
+            if self.autowrap {
+                self.cursor.col = 0;
+                self.newline();
+            } else {
+                self.cursor.col = self.cols - 1;
+            }
         }
         let width = ch_width(ch).min(self.cols).max(1);
         if self.cursor.col + width > self.cols {
-            self.cursor.col = 0;
-            self.newline();
+            if self.autowrap {
+                self.cursor.col = 0;
+                self.newline();
+            } else {
+                self.cursor.col = self.cols.saturating_sub(width);
+            }
         }
         // Overwriting half of a wide character orphans the other half:
         // clear a spacer cell and the wide character that owns it.
@@ -723,6 +766,26 @@ mod tests {
         assert_eq!(screen.cols(), 6);
         assert_eq!(screen.rows(), 4);
         assert_eq!(screen.visible_text(3), Some(String::new()));
+    }
+
+    #[test]
+    fn cursor_shape_and_autowrap_track_dec_modes() {
+        let mut screen = Screen::new(5, 2);
+        assert_eq!(screen.cursor_shape(), CursorShape::Block);
+        assert!(screen.autowrap());
+        screen.apply_all(&Parser::new().feed(b"\x1b[4 q"));
+        assert_eq!(screen.cursor_shape(), CursorShape::Underline);
+        screen.apply_all(&Parser::new().feed(b"\x1b[6 q"));
+        assert_eq!(screen.cursor_shape(), CursorShape::Bar);
+        screen.apply_all(&Parser::new().feed(b"\x1b[1 q"));
+        assert_eq!(screen.cursor_shape(), CursorShape::Block);
+        // Autowrap off keeps the cursor on the last column and overwrites.
+        screen.apply_all(&Parser::new().feed(b"\x1b[?7labcdefgh"));
+        assert!(!screen.autowrap());
+        assert_eq!(screen.line_text(0), Some("abcdh".to_owned()));
+        assert_eq!(screen.line_text(1), Some(String::new()));
+        screen.apply_all(&Parser::new().feed(b"\x1b[?7h"));
+        assert!(screen.autowrap());
     }
 
     #[test]

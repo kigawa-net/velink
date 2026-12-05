@@ -72,6 +72,10 @@ pub enum Op {
     SetTitle(String),
     /// Say whether the terminal cursor is shown (DECTCEM ?25 h/l).
     SetCursorVisible(bool),
+    /// Cursor shape from DECSCUSR (`CSI Ps SP q`): 0/1 block, 2 block,
+    /// 3 underline, 4 underline, 5 bar, 6 bar (odd values blink, which
+    /// the shell ignores).
+    SetCursorStyle(u16),
     /// Report the cursor position (DSR `CSI 6 n`). The shell answers with
     /// `CSI row ; col R` on the PTY; `row`/`col` are 1-based.
     RequestCursorPosition,
@@ -353,6 +357,10 @@ impl Parser {
                     b'T' => Some(Op::ScrollDown(csi_count(params, *seen))),
                     b's' => Some(Op::SaveCursor),
                     b'u' => Some(Op::RestoreCursor),
+                    // DECSCUSR arrives as `CSI Ps SP q`.
+                    b'q' if *private == Some(b' ') => {
+                        Some(Op::SetCursorStyle(params.first().copied().unwrap_or(0)))
+                    }
                     // DSR 6: the shell replies with the cursor position.
                     b'n' if csi_flag(params, *seen) == 6 => Some(Op::RequestCursorPosition),
                     b'r' => Some(Op::SetScrollRegion {
@@ -611,6 +619,17 @@ mod tests {
                 Op::Text('Y'),
             ]
         );
+    }
+
+    #[test]
+    fn cursor_style_parses_from_decscusr() {
+        // `CSI Ps SP q`: 3/4 underline, 5/6 bar, everything else block.
+        assert_eq!(parse(b"\x1b[3 q"), vec![Op::SetCursorStyle(3)]);
+        assert_eq!(parse(b"\x1b[5 q"), vec![Op::SetCursorStyle(5)]);
+        assert_eq!(parse(b"\x1b[2 q"), vec![Op::SetCursorStyle(2)]);
+        assert_eq!(parse(b"\x1b[ q"), vec![Op::SetCursorStyle(0)]);
+        // Without the SP intermediate it is not DECSCUSR.
+        assert!(parse(b"\x1b[3q").is_empty());
     }
 
     #[test]
