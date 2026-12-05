@@ -257,6 +257,7 @@ impl Environment {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let workspace_path = root.join("workspace.yaml");
         let workspace = load_workspace(&workspace_path)?;
+        validate_placement("workspace", &workspace.spec.runtime.placement)?;
         let mut applications = BTreeMap::new();
         for reference in &workspace.spec.applications {
             let path = resolve_ref(&root, &reference.reference);
@@ -573,7 +574,7 @@ impl Environment {
             }
         }
         for (name, loaded) in &self.applications {
-            if resolve_placement(name, loaded)? == RuntimePlacement::LocalContainer
+            if self.placement_for(name, loaded)? == RuntimePlacement::LocalContainer
                 && loaded.manifest.spec.image.is_none()
             {
                 level1.push(format!("{name}: local-container requires an image"));
@@ -593,7 +594,7 @@ impl Environment {
             .map(describe_difference)
             .collect();
         for (name, loaded) in &self.applications {
-            if resolve_placement(name, loaded)? != RuntimePlacement::LocalContainer {
+            if self.placement_for(name, loaded)? != RuntimePlacement::LocalContainer {
                 continue;
             }
             let spec = &loaded.manifest.spec;
@@ -700,7 +701,7 @@ impl Environment {
                     container: storage.mount_path.clone(),
                 });
             }
-            let runtime = resolve_placement(name, loaded)?;
+            let runtime = self.placement_for(name, loaded)?;
             applications.push(AppPlan {
                 application: name.clone(),
                 runtime,
@@ -738,7 +739,7 @@ impl Environment {
             .applications
             .get(name)
             .ok_or_else(|| EnvError::NotFound(format!("unknown application {name}")))?;
-        let runtime = resolve_placement(name, loaded)?;
+        let runtime = self.placement_for(name, loaded)?;
         let spec = &loaded.manifest.spec;
         let image = spec.image.as_ref().and_then(|image| {
             if image.repository.contains('@') {
@@ -1025,29 +1026,55 @@ impl Environment {
         fs::copy(&chosen, self.lock_path())?;
         Ok(chosen)
     }
+    /// Effective placement for one application.
+    ///
+    /// Hybrid workspaces mix `local-container` and `remote` applications:
+    /// an explicit application placement always wins, `auto` falls back to
+    /// the workspace default, and two `auto`s infer from the declaration
+    /// (`browser`/`gui` run locally, `image` runs in a container).
+    fn placement_for(
+        &self,
+        name: &str,
+        loaded: &LoadedApplication,
+    ) -> Result<RuntimePlacement, EnvError> {
+        let spec = &loaded.manifest.spec;
+        if spec.runtime.placement.as_str() != "auto" {
+            return parse_placement(name, &spec.runtime.placement);
+        }
+        let workspace_placement = self.workspace.spec.runtime.placement.as_str();
+        if workspace_placement != "auto" {
+            return parse_placement(name, &self.workspace.spec.runtime.placement);
+        }
+        if spec.browser.is_some() || spec.gui.is_some() {
+            return Ok(RuntimePlacement::LocalNative);
+        }
+        if spec.image.is_some() {
+            return Ok(RuntimePlacement::LocalContainer);
+        }
+        Err(EnvError::Invalid(format!(
+            "{name}: runtime placement is auto but neither browser, gui nor image is set"
+        )))
+    }
 }
 
-fn resolve_placement(name: &str, loaded: &LoadedApplication) -> Result<RuntimePlacement, EnvError> {
-    let spec = &loaded.manifest.spec;
-    match spec.runtime.placement.as_str() {
+fn parse_placement(name: &str, placement: &str) -> Result<RuntimePlacement, EnvError> {
+    match placement {
         "local-native" => Ok(RuntimePlacement::LocalNative),
         "local-container" => Ok(RuntimePlacement::LocalContainer),
         "remote" => Ok(RuntimePlacement::Remote),
-        "auto" => {
-            if spec.browser.is_some() {
-                Ok(RuntimePlacement::LocalNative)
-            } else if spec.image.is_some() {
-                Ok(RuntimePlacement::LocalContainer)
-            } else {
-                Err(EnvError::Invalid(format!(
-                    "{name}: runtime placement is auto but neither browser nor image is set"
-                )))
-            }
-        }
         other => Err(EnvError::Invalid(format!(
             "{name}: unknown runtime placement {other}"
         ))),
     }
+}
+
+fn validate_placement(name: &str, placement: &str) -> Result<(), EnvError> {
+    // The workspace may declare `auto` as its default; applications then
+    // infer their placement from the workspace value or their declaration.
+    if placement == "auto" {
+        return Ok(());
+    }
+    parse_placement(name, placement).map(|_| ())
 }
 
 fn storage_host(
@@ -1767,6 +1794,183 @@ spec:
                 "  gui:\n    program: weston-terminal",
                 "  browser: firefox\n  gui:\n    program: weston-terminal",
             ),
+        )
+        .unwrap();
+        assert!(Environment::load(directory.path()).is_err());
+    }
+
+    fn write_hybrid_sample(root: &Path) {
+        fs::create_dir_all(root.join("applications")).unwrap();
+        fs::write(
+            root.join("workspace.yaml"),
+            r#"
+apiVersion: velink.io/v1alpha1
+kind: Workspace
+metadata:
+  name: hybrid
+spec:
+  applications:
+    - ref: applications/editor.yaml
+    - ref: applications/remote-job.yaml
+  runtime:
+    placement: auto
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("applications/editor.yaml"),
+            r#"
+apiVersion: velink.io/v1alpha1
+kind: Application
+metadata:
+  name: editor
+spec:
+  runtime:
+    placement: local-container
+    readOnlyRootFilesystem: true
+  image:
+    repository: docker.io/library/alpine
+    digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+  command: ["/bin/sh"]
+  storage:
+    - name: workspace
+      mountPath: /workspace
+      type: persistent
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("applications/remote-job.yaml"),
+            r#"
+apiVersion: velink.io/v1alpha1
+kind: Application
+metadata:
+  name: remote-job
+spec:
+  runtime:
+    placement: remote
+  image:
+    repository: docker.io/library/alpine
+    digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+  command: ["/bin/sh"]
+  storage:
+    - name: workspace
+      mountPath: /workspace
+      type: persistent
+"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn hybrid_workspace_resolves_mixed_placements() {
+        let directory = tempfile::tempdir().unwrap();
+        write_hybrid_sample(directory.path());
+        let environment = Environment::load(directory.path()).unwrap();
+        assert_eq!(
+            environment.resolve("editor").unwrap().runtime,
+            RuntimePlacement::LocalContainer
+        );
+        assert_eq!(
+            environment.resolve("remote-job").unwrap().runtime,
+            RuntimePlacement::Remote
+        );
+        // Workspace-wide plans cover both sides of the mix.
+        let plan = environment.plan().unwrap();
+        assert_eq!(plan.applications.len(), 2);
+        let lock = environment.computed_lock().unwrap();
+        environment.write_lock(&lock).unwrap();
+        assert!(environment.verify(&lock, false).unwrap().is_empty());
+        // Remote execution state is not a local hardening failure.
+        let levels = environment.reproducibility(&lock, false).unwrap();
+        assert_eq!(levels[0].state, LevelState::Pass);
+        assert_eq!(levels[1].state, LevelState::Pass);
+    }
+
+    #[test]
+    fn auto_placement_falls_back_to_the_workspace_default() {
+        let directory = tempfile::tempdir().unwrap();
+        write_hybrid_sample(directory.path());
+        // The editor declares its own placement; flip it to auto and let
+        // the workspace default (auto -> image inference) decide.
+        let app = directory.path().join("applications/editor.yaml");
+        let text = fs::read_to_string(&app).unwrap();
+        fs::write(
+            &app,
+            text.replace("placement: local-container", "placement: auto"),
+        )
+        .unwrap();
+        let environment = Environment::load(directory.path()).unwrap();
+        assert_eq!(
+            environment.resolve("editor").unwrap().runtime,
+            RuntimePlacement::LocalContainer
+        );
+
+        // A workspace default of remote applies to auto applications.
+        let workspace = directory.path().join("workspace.yaml");
+        let text = fs::read_to_string(&workspace).unwrap();
+        fs::write(
+            &workspace,
+            text.replace("placement: auto", "placement: remote"),
+        )
+        .unwrap();
+        let environment = Environment::load(directory.path()).unwrap();
+        assert_eq!(
+            environment.resolve("editor").unwrap().runtime,
+            RuntimePlacement::Remote
+        );
+        // Explicit application placements still win over the default.
+        assert_eq!(
+            environment.resolve("remote-job").unwrap().runtime,
+            RuntimePlacement::Remote
+        );
+
+        // The same precedence holds the other way: a local-container
+        // default does not pull an explicit remote application local.
+        let text = fs::read_to_string(&workspace).unwrap();
+        fs::write(
+            &workspace,
+            text.replace("placement: remote", "placement: local-container"),
+        )
+        .unwrap();
+        let environment = Environment::load(directory.path()).unwrap();
+        assert_eq!(
+            environment.resolve("editor").unwrap().runtime,
+            RuntimePlacement::LocalContainer
+        );
+        assert_eq!(
+            environment.resolve("remote-job").unwrap().runtime,
+            RuntimePlacement::Remote
+        );
+    }
+
+    #[test]
+    fn auto_placement_infers_gui_as_local_native() {
+        let directory = tempfile::tempdir().unwrap();
+        write_gui_sample(directory.path());
+        let app = directory.path().join("applications/term.yaml");
+        let text = fs::read_to_string(&app).unwrap();
+        fs::write(
+            &app,
+            text.replace("placement: local-native", "placement: auto"),
+        )
+        .unwrap();
+        let environment = Environment::load(directory.path()).unwrap();
+        assert_eq!(
+            environment.resolve("term").unwrap().runtime,
+            RuntimePlacement::LocalNative
+        );
+    }
+
+    #[test]
+    fn invalid_workspace_placement_is_rejected_at_load() {
+        let directory = tempfile::tempdir().unwrap();
+        write_hybrid_sample(directory.path());
+        let workspace = directory.path().join("workspace.yaml");
+        let text = fs::read_to_string(&workspace).unwrap();
+        fs::write(
+            &workspace,
+            text.replace("placement: auto", "placement: moon"),
         )
         .unwrap();
         assert!(Environment::load(directory.path()).is_err());

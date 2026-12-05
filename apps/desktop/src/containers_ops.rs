@@ -59,22 +59,27 @@ pub fn load_status(dir: &Path) -> OpsResult<ContainersStatus> {
     let mut applications = Vec::new();
     for name in environment.application_names() {
         let resolved = environment.resolve(name).map_err(message)?;
-        let running_names: Vec<String> = running
-            .as_ref()
-            .map(|containers| {
-                containers
-                    .iter()
-                    .filter(|container| container.application == name)
-                    .map(|container| format!("{} ({})", container.name, container.id))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let is_remote = matches!(resolved.runtime, RuntimePlacement::Remote);
+        let running_names: Vec<String> = if is_remote {
+            Vec::new()
+        } else {
+            running
+                .as_ref()
+                .map(|containers| {
+                    containers
+                        .iter()
+                        .filter(|container| container.application == name)
+                        .map(|container| format!("{} ({})", container.name, container.id))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         applications.push(AppStatus {
             name: name.to_owned(),
             runtime: resolved.runtime.as_str().to_owned(),
             drifted: drifted.contains(name),
             running: running_names,
-            running_known: running.is_some(),
+            running_known: running.is_some() && !is_remote,
         });
     }
     applications.sort_by(|left, right| left.name.cmp(&right.name));

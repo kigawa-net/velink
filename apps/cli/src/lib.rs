@@ -1016,6 +1016,11 @@ fn repair_with(
         Some(name) => vec![name.to_owned()],
         None => environment.application_names().map(str::to_owned).collect(),
     };
+    // Workspace-wide repair covers a hybrid mix: local applications are
+    // reconciled here, remote ones are skipped (exkes owns them). An
+    // explicitly named remote application is still reported as unresolved
+    // so the caller knows nothing was repaired for it.
+    let explicit_target = application.is_some();
 
     // A missing container CLI means "unknown", not "stopped". Never start
     // something without observing whether it is already running.
@@ -1060,8 +1065,12 @@ fn repair_with(
                 }
             }
             RuntimePlacement::Remote => {
-                println!("{name}: remote (requires exkes; cannot repair here)");
-                unresolved += 1;
+                if explicit_target {
+                    println!("{name}: remote (requires exkes; cannot repair here)");
+                    unresolved += 1;
+                } else {
+                    println!("{name}: remote (skipped; requires exkes)");
+                }
             }
             RuntimePlacement::LocalContainer => {
                 match running
@@ -1699,12 +1708,16 @@ fn control_with(
         targets = apps;
     }
     let mut affected = 0;
+    let mut acted_on: Vec<&str> = Vec::new();
     for target in &targets {
         if !stray {
             let resolved = environment.resolve(target)?;
             if !matches!(resolved.runtime, RuntimePlacement::LocalContainer) {
+                // Hybrid workspaces mix container and remote applications;
+                // workspace-wide control only touches local containers.
                 continue;
             }
+            acted_on.push(target.as_str());
         }
         for name in act(runtime, target)? {
             println!("{past} {name}");
@@ -1717,7 +1730,14 @@ fn control_with(
     velink_env::audit_log(
         dir,
         past,
-        &format!("{affected} container(s): {}", targets.join(", ")),
+        &format!(
+            "{affected} container(s): {}",
+            if stray {
+                targets.join(", ")
+            } else {
+                acted_on.join(", ")
+            }
+        ),
     );
     Ok(())
 }
@@ -1931,6 +1951,8 @@ fn status(dir: &Path, json: bool) -> Result<(), CliError> {
                     println!("  running: {name}");
                 }
             }
+        } else if application.runtime == "remote" {
+            println!("  running: unknown (remote execution; not observed locally)");
         } else {
             println!("  running: unknown (container CLI not available)");
         }
@@ -2001,6 +2023,7 @@ fn assemble_report(
     let mut applications: Vec<StatusApp> = Vec::new();
     for name in environment.application_names() {
         let resolved = environment.resolve(name)?;
+        let is_remote = matches!(resolved.runtime, RuntimePlacement::Remote);
         let locked = current
             .applications
             .get(name)
@@ -2013,16 +2036,23 @@ fn assemble_report(
                 env: Vec::new(),
                 gui: None,
             });
-        let running_names: Vec<String> = running
-            .as_ref()
-            .map(|containers| {
-                containers
-                    .iter()
-                    .filter(|container| container.application == name)
-                    .map(|container| format!("{} ({})", container.name, container.id))
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Remote execution state lives outside this machine (exkes). The
+        // local container list says nothing about it, so a hybrid workspace
+        // reports it as unknown instead of "none observed".
+        let running_names: Vec<String> = if is_remote {
+            Vec::new()
+        } else {
+            running
+                .as_ref()
+                .map(|containers| {
+                    containers
+                        .iter()
+                        .filter(|container| container.application == name)
+                        .map(|container| format!("{} ({})", container.name, container.id))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         applications.push(StatusApp {
             name: name.to_owned(),
             runtime: match resolved.runtime {
@@ -2035,7 +2065,7 @@ fn assemble_report(
             image_digest: locked.image_digest.clone(),
             verified: !drifted.contains(name),
             running: running_names,
-            running_known: running.is_some(),
+            running_known: running.is_some() && !is_remote,
             // Names and sources only. Values are resolved at `velink run`
             // time and must never appear in status output (EC-12).
             env: locked
@@ -3817,6 +3847,99 @@ mod tests {
         .unwrap();
         assert!(!workspace.path().join("data/editor").exists());
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
+    }
+
+    fn add_remote_app(workspace: &Path) {
+        std::fs::write(
+            workspace.join("applications/remote-job.yaml"),
+            r#"apiVersion: velink.io/v1alpha1
+kind: Application
+metadata:
+  name: remote-job
+spec:
+  runtime:
+    placement: remote
+  image:
+    repository: docker.io/library/alpine
+    digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+  command: ["/bin/sh"]
+  storage:
+    - name: workspace
+      mountPath: /workspace
+      type: persistent
+"#,
+        )
+        .unwrap();
+        let path = workspace.join("workspace.yaml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            text.replace(
+                "    - ref: applications/editor.yaml",
+                "    - ref: applications/editor.yaml\n    - ref: applications/remote-job.yaml",
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn hybrid_workspace_repairs_locals_and_skips_remote() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("hybrid".to_owned())).unwrap();
+        pin_editor(workspace.path());
+        add_remote_app(workspace.path());
+        lock(workspace.path()).unwrap();
+        verify(workspace.path(), false, false).unwrap();
+
+        let (_directory, mut runtime, _log) = stub_state_runtime();
+        // Workspace-wide repair succeeds: the local container is reconciled
+        // while the remote application is skipped, not unresolved.
+        repair_with(
+            workspace.path(),
+            None,
+            RepairOptions::default(),
+            &mut runtime,
+        )
+        .unwrap();
+
+        // An explicitly named remote application still reports that local
+        // repair cannot cover it.
+        let error = repair_with(
+            workspace.path(),
+            Some("remote-job"),
+            RepairOptions::default(),
+            &mut runtime,
+        )
+        .unwrap_err();
+        assert!(matches!(error, CliError::RepairIncomplete(1)), "{error:?}");
+    }
+
+    #[test]
+    fn hybrid_status_reports_remote_as_unknown() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("hybrid".to_owned())).unwrap();
+        pin_editor(workspace.path());
+        add_remote_app(workspace.path());
+        lock(workspace.path()).unwrap();
+
+        let environment = Environment::load(workspace.path()).unwrap();
+        let report = assemble_report(&environment, canned_running(true)).unwrap();
+        let remote = report
+            .applications
+            .iter()
+            .find(|application| application.name == "remote-job")
+            .unwrap();
+        assert_eq!(remote.runtime, "remote");
+        assert!(remote.verified);
+        assert!(!remote.running_known);
+        assert!(remote.running.is_empty());
+        // The local side of the mix still observes containers.
+        let editor = report
+            .applications
+            .iter()
+            .find(|application| application.name == "editor")
+            .unwrap();
+        assert!(editor.running_known);
     }
 
     fn canned_running(editor_running: bool) -> Option<Vec<RunningContainer>> {

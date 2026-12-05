@@ -86,6 +86,14 @@
 >   マウント、`spec.env`、network 制限を GUI コンテナと同じ規則で `run -it` に渡す。
 >   Wayland Socket は渡さない。Terminal タブのコマンドはセッションに保存されるため、
 >   再起動時は同じ定義から再実行される。
+> - 追記（2026-12-05）: Hybrid（RT-14）の workspace 操作範囲。アプリ配置は
+>   明示 → Workspace の `spec.runtime.placement` 既定 → 宣言からの推定
+>   （browser/gui→local-native、image→local-container）の順で解決する。
+>   同一 Workspace に `local-container` と `remote` を混在でき、`lock` / `apply` /
+>   `verify` / `diff` / `status` / `export` / `import` は全アプリを扱う。
+>   `repair`（無指定）・`recreate --all`・`stop/suspend/resume --all` はローカル
+>   コンテナだけを操作し remote はスキップ、`status` は remote の実行状態を
+>   unknown としてローカルの観測と混同しない。remote の実実行（exkes）は未対応。
 > - 未着色のまま残る本文の表（§1 の Runtime・CLI 行、§2.4、§2.5、§2.12、
 >   §2.16 の P0 行など）は、スナップショット時点の記述として読むこと。
 
@@ -238,7 +246,7 @@ compositor 側の `Shared` Drop も最終手段として停止する。
 | --- | --- |
 | Local | ✅ ホスト直接実行 |
 | Remote | 🟡 VNC デスクトップのみ。アプリ単位の Remote ではない |
-| Hybrid | ⬜ ローカルとリモートは別バイナリ・別 UI |
+| Hybrid | 🟡 同一 Workspace にローカルコンテナと remote を混在でき、宣言・lock・apply・verify・status・主要操作が通る。remote の実実行（exkes）は未対応 |
 | Distributed | ⬜ 配置判断・スケジューリング無し |
 
 ### 2.9 OS 機能の抽象化（第12章）

@@ -126,12 +126,19 @@ velink run editor --dry-run
 環境変数の値は解決も表示もしません。CI での定義チェックに使えます。
 
 `run` は Manifest の `runtime.placement` に応じてバックエンドを選びます。
+Workspace ごとに `local-container` と `remote` を混在させる運用
+（Hybrid: RT-14 の workspace 操作範囲）を想定しています。
+同一 Workspace に両方の配置を置けます。`lock` / `apply` / `verify` /
+`diff` / `status` は配置を問わず全アプリを扱い、`recreate --all` /
+`stop --all` / `repair`（無指定時）はローカルコンテナだけを操作して
+remote はスキップします。remote の実行自体は未対応のままです。
 
 | placement | 動作 |
 | --- | --- |
+| `auto` | アプリの宣言から推定（`browser`/`gui`→`local-native`、`image`→`local-container`）。アプリが `auto` のときは Workspace の `spec.runtime.placement` が既定値になる。Workspace も `auto` なら同じ推定を使う |
 | `local-native` | 信頼済みホストアプリを起動。`spec.browser` はブラウザ、`spec.gui` は汎用 GUI プログラム |
 | `local-container` | Rootless Podman で OCI コンテナを起動 |
-| `remote` | 未対応（exkes 統合待ち） |
+| `remote` | 未対応（exkes 統合待ち）。宣言・lock・verify・status・export/import は通るが、`run`/`recreate <app>`（単体指定）/`logs`/`exec`/`stop <app>`（単体指定）は配置エラーを返す。workspace 全体操作ではスキップされる |
 
 コンテナ実行には Podman が必要です。別の CLI を使う場合は
 `VELINK_CONTAINER_BIN` を設定してください。Docker のように実行ユーザーを
@@ -166,6 +173,47 @@ spec:
 不可です。`spec.env` は解決して引き渡します。compositor が起動していない場合は
 起動方法を示して終了します。ホスト上で直接動くため隔離境界ではありません。
 信頼できるプログラムだけを宣言してください。
+
+### 5a. Hybrid: コンテナとリモートの混在
+
+同一 Workspace に `local-container` と `remote` を並べられます。
+`workspace.yaml` の `spec.runtime.placement` は `auto` のままにし、
+アプリごとに明示するのが既定の混在形です。
+
+```yaml
+# workspace.yaml
+spec:
+  applications:
+    - ref: applications/editor.yaml      # local-container
+    - ref: applications/remote-job.yaml  # remote
+  runtime:
+    placement: auto
+```
+
+```yaml
+# applications/remote-job.yaml
+spec:
+  runtime:
+    placement: remote
+  image:
+    repository: docker.io/library/alpine
+    digest: sha256:<64 hex>
+  command: ["/bin/sh"]
+```
+
+アプリの `placement: auto` は Workspace の既定値を継承します。
+Workspace も `auto` の場合は宣言から推定します
+（`browser`/`gui`→`local-native`、`image`→`local-container`）。
+Workspace に `placement: remote` を置くと `auto` アプリは一括で remote 扱いに
+なりますが、明示された `local-container` は残るため、混在のまま運用できます。
+
+workspace 全体のコマンドは混在を前提に振る舞います。
+`status` は remote の実行状態を `unknown (remote execution; ...)` と表示し、
+ローカルのコンテナ一覧と混同しません。
+`repair`（アプリ無指定）・`recreate --all`・`stop/suspend/resume --all` は
+ローカルコンテナだけを操作し、remote はスキップします。
+remote 単体を指定した `run` / `recreate` / `logs` / `exec` / `stop` は
+exkes 未対応のエラーを返します。
 
 ### 5b. 環境変数と秘密情報
 
