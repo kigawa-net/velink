@@ -10,7 +10,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
 };
 
@@ -141,53 +141,117 @@ struct StatusSnapshot {
 struct AppRow {
     name: String,
     runtime: String,
+    /// Registry kind used for grouping and the connect hint.
+    kind: AppKind,
     state: String,
     running: Vec<String>,
     is_container: bool,
+    /// Ready-to-use address on the Remote tab (`vnc://host:port` for
+    /// desktop containers, `ws://…`/`https://…` for browser apps).
+    target: Option<String>,
+}
+
+/// How an application is presented, per the user's mental model:
+/// desktop applications containerized and streamed over VNC, remote hosts,
+/// or plain URLs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum AppKind {
+    /// A desktop app in a container (`local-container`, or `remote` with a
+    /// VNC display): connects with `vnc://`.
+    Desktop,
+    /// A browser-backed app: opens a URL.
+    Web,
+    /// A host GUI program (compositor display), not remotely reachable from
+    /// the desktop app yet.
+    HostGui,
+}
+
+impl AppKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Desktop => "Desktop app (VNC)",
+            Self::Web => "Web",
+            Self::HostGui => "Host GUI",
+        }
+    }
+}
+
+fn classify(runtime: &str, browser: Option<&str>, gui: bool) -> AppKind {
+    if browser.is_some() {
+        return AppKind::Web;
+    }
+    if gui {
+        return AppKind::HostGui;
+    }
+    if runtime == "local-container" || runtime == "remote" {
+        return AppKind::Desktop;
+    }
+    AppKind::HostGui
 }
 
 /// Mirror the CLI status states: drifted wins, then container
 /// running/stopped/unknown, anything else is ok.
 fn summarize(status: &ContainersStatus) -> StatusSnapshot {
+    let mut applications: Vec<AppRow> = status
+        .applications
+        .iter()
+        .map(|application| {
+            let is_container = application.runtime == "local-container";
+            let kind = classify(
+                &application.runtime,
+                application.browser.as_deref(),
+                application.gui,
+            );
+            let state = if application.drifted {
+                "drifted".to_owned()
+            } else if is_container {
+                if !application.running_known {
+                    "unknown (no container CLI)".to_owned()
+                } else if application.running.is_empty() {
+                    "stopped".to_owned()
+                } else {
+                    "running".to_owned()
+                }
+            } else if kind == AppKind::Desktop {
+                // Remote desktop apps run on exkes; deploy/stop manage them.
+                "remote (deploy)".to_owned()
+            } else {
+                "ok".to_owned()
+            };
+            AppRow {
+                name: application.name.clone(),
+                runtime: application.runtime.clone(),
+                kind,
+                state,
+                running: application.running.clone(),
+                is_container,
+                target: application.target.clone(),
+            }
+        })
+        .collect();
+    applications.sort_by(|left, right| {
+        left.kind
+            .cmp(&right.kind)
+            .then_with(|| left.name.cmp(&right.name))
+    });
     StatusSnapshot {
         workspace: status.workspace.clone(),
         locked: status.locked,
-        applications: status
-            .applications
-            .iter()
-            .map(|application| {
-                let is_container = application.runtime == "local-container";
-                let state = if application.drifted {
-                    "drifted".to_owned()
-                } else if is_container {
-                    if !application.running_known {
-                        "unknown (no container CLI)".to_owned()
-                    } else if application.running.is_empty() {
-                        "stopped".to_owned()
-                    } else {
-                        "running".to_owned()
-                    }
-                } else {
-                    "ok".to_owned()
-                };
-                AppRow {
-                    name: application.name.clone(),
-                    runtime: application.runtime.clone(),
-                    state,
-                    running: application.running.clone(),
-                    is_container,
-                }
-            })
-            .collect(),
+        applications,
         stray: status.stray.clone(),
     }
 }
 
-/// Turn a raw load failure into guidance. A bare `No such file` means the
-/// folder simply is not a workspace, which is the common case on first
-/// launch from Finder.
+/// Turn a raw load failure into guidance. A missing workspace is the common
+/// case on first launch from Finder or Explorer, so it gets a clear message
+/// instead of the OS wording (which is localized and, before the bundled CJK
+/// font, rendered as tofu boxes).
 fn friendly_error(dir: &str, error: &str) -> String {
-    if error.contains("No such file or directory") {
+    let missing = error.contains("No such file or directory")
+        || error.contains("os error 2")
+        || error.contains("cannot find")
+        || error.contains("見つかりません");
+    if missing {
         format!(
             "No workspace in '{dir}': pick a folder containing workspace.yaml, then press Open."
         )
@@ -239,11 +303,12 @@ struct ContainersSection {
     receiver: mpsc::Receiver<Outcome>,
     register_open: bool,
     reg_name: String,
-    reg_is_browser: bool,
+    reg_mode: RegMode,
     reg_firefox: bool,
     reg_url: String,
     reg_image: String,
     reg_command: String,
+    reg_port: String,
     reg_error: Option<String>,
 }
 
@@ -374,34 +439,71 @@ fn split_command(text: &str) -> Vec<String> {
     text.split_whitespace().map(str::to_owned).collect()
 }
 
+/// What the registration form is creating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegMode {
+    /// Containerized desktop app, streamed over VNC (`vnc://`).
+    Desktop,
+    /// Browser-backed app that opens a URL.
+    Web,
+    /// Container without a display (terminal/service).
+    Container,
+}
+
 /// Build a registration request from the form, with GUI-side checks for
 /// empty fields. Deeper validation lives in `velink_env`.
 fn build_registration(
     name: &str,
-    is_browser: bool,
+    mode: RegMode,
     firefox: bool,
     url: &str,
     image: &str,
     command: &str,
+    port: &str,
 ) -> Result<NewApplication, String> {
     if name.trim().is_empty() {
         return Err("name must not be empty".into());
     }
-    let kind = if is_browser {
-        if url.trim().is_empty() {
-            return Err("URL must not be empty".into());
+    let kind = match mode {
+        RegMode::Web => {
+            if url.trim().is_empty() {
+                return Err("URL must not be empty".into());
+            }
+            NewAppKind::Browser {
+                browser: if firefox { "firefox" } else { "chromium" }.into(),
+                url: url.trim().to_owned(),
+            }
         }
-        NewAppKind::Browser {
-            browser: if firefox { "firefox" } else { "chromium" }.into(),
-            url: url.trim().to_owned(),
-        }
-    } else {
-        if image.trim().is_empty() {
-            return Err("image repository must not be empty".into());
-        }
-        NewAppKind::Container {
-            image: image.trim().to_owned(),
-            command: split_command(command),
+        RegMode::Desktop | RegMode::Container => {
+            if image.trim().is_empty() {
+                return Err("image must not be empty (e.g. docker.io/library/debian:bookworm)".into());
+            }
+            if !image.contains('@') && !image.contains(':') {
+                return Err(
+                    "image needs a tag or digest (e.g. docker.io/library/debian:bookworm)"
+                        .into(),
+                );
+            }
+            let vnc_port = if mode == RegMode::Desktop {
+                let parsed = if port.trim().is_empty() {
+                    5900
+                } else {
+                    port.trim()
+                        .parse::<u16>()
+                        .map_err(|_| format!("port must be 1-65535, got {port:?}"))?
+                };
+                if parsed == 0 {
+                    return Err("port must be 1-65535".into());
+                }
+                Some(parsed)
+            } else {
+                None
+            };
+            NewAppKind::Container {
+                image: image.trim().to_owned(),
+                command: split_command(command),
+                vnc_port,
+            }
         }
     };
     Ok(NewApplication {
@@ -446,7 +548,7 @@ impl BrowserWindow {
             ui.spacing_mut().item_spacing.x = 4.0;
             for (label, page) in [
                 ("Remote", BrowserPage::Remote),
-                ("Containers", BrowserPage::Containers),
+                ("Apps", BrowserPage::Containers),
                 ("Settings", BrowserPage::Settings),
             ] {
                 let text = egui::RichText::new(label).size(14.0);
@@ -618,7 +720,7 @@ impl BrowserWindow {
                 ui.set_width(ui.available_width());
                 ui.label(egui::RichText::new("Register application").strong().size(14.0));
                 ui.label(
-                    egui::RichText::new("Writes applications/<name>.yaml and adds it to workspace.yaml. Containers need Lock afterwards to pin the image.")
+                    egui::RichText::new("Writes applications/<name>.yaml and adds it to workspace.yaml. A desktop app is an image that runs a VNC server; Connect opens vnc://127.0.0.1:<port>.")
                         .weak()
                         .size(12.0),
                 );
@@ -627,14 +729,15 @@ impl BrowserWindow {
                     ui.label("Name");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.containers.reg_name)
-                            .desired_width(220.0)
+                            .desired_width(200.0)
                             .hint_text("my-app"),
                     );
-                    ui.selectable_value(&mut self.containers.reg_is_browser, true, "Browser");
-                    ui.selectable_value(&mut self.containers.reg_is_browser, false, "Container");
+                    ui.selectable_value(&mut self.containers.reg_mode, RegMode::Desktop, "Desktop app (VNC)");
+                    ui.selectable_value(&mut self.containers.reg_mode, RegMode::Web, "Web");
+                    ui.selectable_value(&mut self.containers.reg_mode, RegMode::Container, "Container");
                 });
                 ui.add_space(4.0);
-                if self.containers.reg_is_browser {
+                if self.containers.reg_mode == RegMode::Web {
                     ui.horizontal(|ui| {
                         ui.label("Engine");
                         ui.selectable_value(&mut self.containers.reg_firefox, true, "Firefox");
@@ -654,15 +757,30 @@ impl BrowserWindow {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.containers.reg_image)
                                 .desired_width(ui.available_width().min(420.0))
-                                .hint_text("docker.io/library/nginx"),
+                                .hint_text("docker.io/library/debian:bookworm"),
                         );
                     });
+                    if self.containers.reg_mode == RegMode::Desktop {
+                        ui.horizontal(|ui| {
+                            ui.label("VNC port");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.containers.reg_port)
+                                    .desired_width(80.0)
+                                    .hint_text("5900"),
+                            );
+                            ui.label(
+                                egui::RichText::new("published to 127.0.0.1; the image must serve VNC here")
+                                    .weak()
+                                    .size(11.5),
+                            );
+                        });
+                    }
                     ui.horizontal(|ui| {
                         ui.label("Command");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.containers.reg_command)
                                 .desired_width(ui.available_width().min(420.0))
-                                .hint_text("optional, e.g. /bin/sh -c 'echo hi'"),
+                                .hint_text("optional, e.g. x11vnc -forever -shared"),
                         );
                     });
                 }
@@ -678,11 +796,12 @@ impl BrowserWindow {
                     {
                         match build_registration(
                             &self.containers.reg_name,
-                            self.containers.reg_is_browser,
+                            self.containers.reg_mode,
                             self.containers.reg_firefox,
                             &self.containers.reg_url,
                             &self.containers.reg_image,
                             &self.containers.reg_command,
+                            &self.containers.reg_port,
                         ) {
                             Ok(app) => {
                                 self.containers.reg_error = None;
@@ -790,23 +909,52 @@ impl BrowserWindow {
                         .striped(true)
                         .show(ui, |ui| {
                             ui.label(egui::RichText::new("App").strong().size(12.5));
-                            ui.label(egui::RichText::new("Runtime").strong().size(12.5));
+                            ui.label(egui::RichText::new("Kind").strong().size(12.5));
                             ui.label(egui::RichText::new("State").strong().size(12.5));
                             ui.label(egui::RichText::new("Run").strong().size(12.5));
                             ui.label(egui::RichText::new("Manage").strong().size(12.5));
                             ui.end_row();
                             for app in &snapshot.applications {
-                                ui.label(egui::RichText::new(&app.name).strong());
-                                ui.label(egui::RichText::new(&app.runtime).weak().size(12.5));
+                                ui.vertical(|ui| {
+                                    ui.label(egui::RichText::new(&app.name).strong());
+                                    ui.label(
+                                        egui::RichText::new(&app.runtime).weak().size(11.0),
+                                    );
+                                });
+                                ui.label(
+                                    egui::RichText::new(app.kind.label()).weak().size(12.0),
+                                );
                                 ui.label(
                                     egui::RichText::new(&app.state)
                                         .color(theme::state_color(&app.state))
                                         .strong()
                                         .size(12.5),
                                 );
-                                if ui.add_enabled(!busy, egui::Button::new("Run")).clicked() {
-                                    self.containers.submit(Job::Run(app.name.clone()));
-                                }
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(!busy, egui::Button::new("Run"))
+                                        .clicked()
+                                    {
+                                        self.containers.submit(Job::Run(app.name.clone()));
+                                    }
+                                    // Connect opens the same viewer the Remote
+                                    // tab uses, so the two tabs are one flow.
+                                    if let Some(target) = &app.target {
+                                        if ui
+                                            .add_enabled(!busy, egui::Button::new("Connect"))
+                                            .clicked()
+                                        {
+                                            let config = self.config.clone();
+                                            self.remote.endpoint = target.clone();
+                                            self.remote.error = None;
+                                            self.remote.connect(
+                                                config.as_deref(),
+                                                ui.ctx(),
+                                                &self.exit,
+                                            );
+                                        }
+                                    }
+                                });
                                 ui.horizontal(|ui| {
                                     if app.is_container {
                                         if ui
@@ -1022,14 +1170,14 @@ impl eframe::App for BrowserWindow {
                         BrowserPage::Remote => {
                             "Remote: enter an address and press Connect. (Ctrl+1/2/3 switches tabs)"
                         }
-                        BrowserPage::Containers => "Containers: pick a workspace folder.",
+                        BrowserPage::Containers => "Apps: pick a workspace folder, then Run or Connect.",
                         BrowserPage::Settings => "Settings: saved to the config file.",
                     });
                 }
             });
         });
         egui::CentralPanel::default().show(ctx, |ui| {
-            theme::header(ui, "velink", "Remote desktops and container workspaces");
+            theme::header(ui, "velink", "Remote desktops, containerized apps and settings");
             self.show_tabs(ui);
             ui.separator();
             self.show_address_bar(ui, ctx);
@@ -1153,11 +1301,12 @@ pub fn open(
             receiver,
             register_open: false,
             reg_name: String::new(),
-            reg_is_browser: true,
+            reg_mode: RegMode::Desktop,
             reg_firefox: true,
             reg_url: String::new(),
             reg_image: String::new(),
             reg_command: String::new(),
+            reg_port: "5900".into(),
             reg_error: None,
         },
         settings: SettingsSection::load(&text),
@@ -1192,6 +1341,10 @@ mod tests {
         AppStatus {
             name: name.into(),
             runtime: runtime.into(),
+            browser: None,
+            gui: false,
+            remote: None,
+            target: None,
             drifted,
             running,
             running_known: known,
@@ -1269,7 +1422,16 @@ mod tests {
             split_command("  /bin/sh   -c 'echo hi' "),
             vec!["/bin/sh", "-c", "'echo", "hi'"]
         );
-        let app = build_registration("docs", true, true, "https://example.org", "", "").unwrap();
+        let app = build_registration(
+            "docs",
+            RegMode::Web,
+            true,
+            "https://example.org",
+            "",
+            "",
+            "",
+        )
+        .unwrap();
         assert_eq!(
             app,
             NewApplication {
@@ -1280,34 +1442,77 @@ mod tests {
                 },
             }
         );
+        // Desktop apps publish their VNC port; containers have none.
         let app = build_registration(
-            "job",
-            false,
+            "desk",
+            RegMode::Desktop,
             true,
             "",
-            "docker.io/library/alpine",
-            "/bin/sh",
+            "docker.io/library/debian:bookworm",
+            "x11vnc -forever",
+            "5901",
         )
         .unwrap();
         assert_eq!(
             app,
             NewApplication {
-                name: "job".into(),
+                name: "desk".into(),
                 kind: NewAppKind::Container {
-                    image: "docker.io/library/alpine".into(),
-                    command: vec!["/bin/sh".into()],
+                    image: "docker.io/library/debian:bookworm".into(),
+                    command: vec!["x11vnc".into(), "-forever".into()],
+                    vnc_port: Some(5901),
                 },
             }
         );
-        assert!(build_registration("", true, true, "https://example.org", "", "").is_err());
-        assert!(build_registration("docs", true, true, "", "", "").is_err());
-        assert!(build_registration("job", false, true, "", "", "").is_err());
+        let app = build_registration(
+            "job",
+            RegMode::Container,
+            true,
+            "",
+            "docker.io/library/alpine:3.20",
+            "/bin/sh",
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            app.kind,
+            NewAppKind::Container {
+                image: "docker.io/library/alpine:3.20".into(),
+                command: vec!["/bin/sh".into()],
+                vnc_port: None,
+            }
+        );
+        assert!(build_registration("", RegMode::Web, true, "https://example.org", "", "", "").is_err());
+        assert!(build_registration("docs", RegMode::Web, true, "", "", "", "").is_err());
+        assert!(build_registration("job", RegMode::Container, true, "", "", "", "").is_err());
+        // Images must be tagged or pinned, and desktop ports must parse.
+        assert!(
+            build_registration("job", RegMode::Container, true, "", "alpine", "", "").is_err()
+        );
+        assert!(
+            build_registration(
+                "desk",
+                RegMode::Desktop,
+                true,
+                "",
+                "docker.io/library/debian:bookworm",
+                "",
+                "0"
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn missing_folder_suggests_a_workspace() {
         let error = friendly_error("/home/user", "No such file or directory (os error 2)");
         assert!(error.contains("/home/user"));
+        assert!(error.contains("workspace.yaml"));
+        // Windows localizes the message; the error code is stable.
+        let error = friendly_error(
+            "C:\\Users\\kigaw",
+            "指定されたファイルが見つかりません。 (os error 2)",
+        );
         assert!(error.contains("workspace.yaml"));
         assert_eq!(friendly_error(".", "broken pipe"), "broken pipe");
     }

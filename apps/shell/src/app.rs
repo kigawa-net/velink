@@ -4879,6 +4879,7 @@ mod tests {
             url: String::new(),
             gui: None,
             remote: None,
+            display: velink_env::DisplaySpec::default(),
             mounts: vec![velink_env::MountPlan {
                 host: PathBuf::from("/tmp/work"),
                 container: "/workspace".to_owned(),

@@ -1531,6 +1531,19 @@ fn container_spec(environment: &Environment, application: &str) -> Result<Launch
     for (key, value) in environment.resolve_env(application)? {
         spec = spec.with_env(key, value);
     }
+    // Containerized desktop apps publish their VNC port on loopback so the
+    // viewer can connect with `vnc://127.0.0.1:<port>`.
+    if resolved.display.mode == "vnc" {
+        if let Some(port) = resolved
+            .url
+            .strip_prefix("vnc://")
+            .and_then(|rest| rest.rsplit(':').next())
+            .and_then(|port| port.parse::<u16>().ok())
+            .filter(|port| *port > 0)
+        {
+            spec = spec.with_published_port(port, port);
+        }
+    }
     Ok(with_wayland(spec))
 }
 

@@ -22,8 +22,14 @@ pub enum NewAppKind {
     /// `chromium`; the URL must start with `http://` or `https://`.
     Browser { browser: String, url: String },
     /// OCI container (`local-container` placement). The repository may omit
-    /// the digest; `velink lock` pins it afterwards.
-    Container { image: String, command: Vec<String> },
+    /// the digest; `velink lock` pins it afterwards. `vnc_port` marks a
+    /// containerized desktop app: the image serves VNC on that port, which is
+    /// published to 127.0.0.1 so the viewer can connect with `vnc://`.
+    Container {
+        image: String,
+        command: Vec<String>,
+        vnc_port: Option<u16>,
+    },
 }
 
 /// A registration request: the application name plus its kind.
@@ -93,7 +99,11 @@ fn build_manifest(app: &NewApplication) -> ApplicationManifest {
             spec.browser = Some(browser.to_ascii_lowercase());
             spec.url = Some(url.trim().to_owned());
         }
-        NewAppKind::Container { image, command } => {
+        NewAppKind::Container {
+            image,
+            command,
+            vnc_port,
+        } => {
             spec.runtime = RuntimeSpec {
                 placement: "local-container".into(),
                 read_only_root_filesystem: false,
@@ -110,6 +120,13 @@ fn build_manifest(app: &NewApplication) -> ApplicationManifest {
                 .filter(|part| !part.is_empty())
                 .map(str::to_owned)
                 .collect();
+            // A desktop app needs the network for its VNC server and a
+            // declared VNC address so the viewer can connect to it.
+            if let Some(port) = vnc_port {
+                spec.permissions.network = "host".into();
+                spec.display.mode = "vnc".into();
+                spec.url = Some(format!("vnc://127.0.0.1:{port}"));
+            }
         }
     }
     ApplicationManifest {
@@ -267,6 +284,7 @@ mod tests {
                 kind: NewAppKind::Container {
                     image: "docker.io/library/alpine".into(),
                     command: vec!["/bin/sh".into(), "-c".into(), "echo hi".into()],
+                    vnc_port: None,
                 },
             },
         )
@@ -296,6 +314,30 @@ mod tests {
         assert!(names.contains(&"worker"));
         let resolved = environment.resolve("docs").unwrap();
         assert_eq!(resolved.browser.as_deref(), Some("firefox"));
+    }
+
+    #[test]
+    fn desktop_apps_declare_vnc_display() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        workspace_with_header(root, "");
+        register_application(
+            root,
+            &NewApplication {
+                name: "desk".into(),
+                kind: NewAppKind::Container {
+                    image: "docker.io/library/debian:bookworm".into(),
+                    command: vec!["x11vnc".into(), "-forever".into()],
+                    vnc_port: Some(5901),
+                },
+            },
+        )
+        .unwrap();
+        let environment = Environment::load(root).unwrap();
+        let resolved = environment.resolve("desk").unwrap();
+        assert_eq!(resolved.display.mode, "vnc");
+        assert_eq!(resolved.url, "vnc://127.0.0.1:5901");
+        assert_eq!(resolved.network, "host");
     }
 
     #[test]
@@ -335,6 +377,7 @@ mod tests {
                     kind: NewAppKind::Container {
                         image: "  ".into(),
                         command: Vec::new(),
+                        vnc_port: None,
                     },
                 }
             )

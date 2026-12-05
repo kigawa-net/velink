@@ -24,6 +24,14 @@ fn message(error: impl std::fmt::Display) -> String {
 pub struct AppStatus {
     pub name: String,
     pub runtime: String,
+    /// Declared browser engine, when the app is browser-backed.
+    pub browser: Option<String>,
+    /// Whether the app declares a host GUI program (`spec.gui`).
+    pub gui: bool,
+    /// Declared exkes endpoint (`runtime.remote.endpoint`), if remote.
+    pub remote: Option<String>,
+    /// Address to connect to, when the app is reachable from the desktop app.
+    pub target: Option<String>,
     pub drifted: bool,
     pub running: Vec<String>,
     pub running_known: bool,
@@ -77,6 +85,13 @@ pub fn load_status(dir: &Path) -> OpsResult<ContainersStatus> {
         applications.push(AppStatus {
             name: name.to_owned(),
             runtime: resolved.runtime.as_str().to_owned(),
+            browser: resolved.browser.clone(),
+            gui: resolved.gui.is_some(),
+            remote: resolved
+                .remote
+                .as_ref()
+                .map(|remote| remote.endpoint.clone()),
+            target: connect_target(&resolved),
             drifted: drifted.contains(name),
             running: running_names,
             running_known: running.is_some() && !is_remote,
@@ -101,6 +116,52 @@ pub fn load_status(dir: &Path) -> OpsResult<ContainersStatus> {
         applications,
         stray,
     })
+}
+
+/// Where the desktop app can connect for an application:
+///
+/// - browser apps open their declared `url`;
+/// - container desktop apps are reached over VNC on the published port
+///   (`VELINK_CONTAINER_VNC_PORT`, default 5900), the documented way to view
+///   them from outside (see docs/remote-desktop.md);
+/// - remote desktop apps use their exkes display when declared, otherwise
+///   they are not reachable from here.
+fn connect_target(resolved: &velink_env::ResolvedApp) -> Option<String> {
+    if resolved.browser.is_some() {
+        if resolved.url.starts_with("http://") || resolved.url.starts_with("https://") {
+            return Some(resolved.url.clone());
+        }
+        return None;
+    }
+    if resolved.gui.is_some() {
+        return None;
+    }
+    // A declared display address wins: `url: vnc://…` for a containerized
+    // desktop app, or a browser URL for a web app.
+    if resolved.url.starts_with("vnc://")
+        || resolved.url.starts_with("ws://")
+        || resolved.url.starts_with("wss://")
+        || resolved.url.starts_with("http://")
+        || resolved.url.starts_with("https://")
+    {
+        // An explicit `vnc://127.0.0.1:5901` is published as-is; a bare
+        // `vnc://host` keeps its declared host.
+        return Some(resolved.url.clone());
+    }
+    match resolved.runtime {
+        RuntimePlacement::LocalContainer => {
+            let port = std::env::var("VELINK_CONTAINER_VNC_PORT")
+                .ok()
+                .and_then(|value| value.parse::<u16>().ok())
+                .unwrap_or(5900);
+            Some(format!("vnc://127.0.0.1:{port}"))
+        }
+        RuntimePlacement::Remote => std::env::var("VELINK_REMOTE_DISPLAY_HOST")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .map(|host| format!("vnc://{host}")),
+        _ => None,
+    }
 }
 
 /// Resolve manifests and write velink.lock.
@@ -301,6 +362,19 @@ fn container_spec(environment: &Environment, application: &str) -> OpsResult<Lau
     for (key, value) in environment.resolve_env(application).map_err(message)? {
         spec = spec.with_env(key, value);
     }
+    // A containerized desktop app declares its VNC address; publish that port
+    // on loopback so the viewer can connect with `vnc://127.0.0.1:<port>`.
+    if resolved.display.mode == "vnc" {
+        if let Some(port) = resolved
+            .url
+            .strip_prefix("vnc://")
+            .and_then(|rest| rest.rsplit(':').next())
+            .and_then(|port| port.parse::<u16>().ok())
+            .filter(|port| *port > 0)
+        {
+            spec = spec.with_published_port(port, port);
+        }
+    }
     Ok(with_wayland(spec))
 }
 
@@ -312,12 +386,17 @@ mod tests {
         std::fs::create_dir_all(root.join("applications")).unwrap();
         std::fs::write(
             root.join("workspace.yaml"),
-            "apiVersion: velink.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ops\nspec:\n  applications:\n    - ref: applications/term.yaml\n",
+            "apiVersion: velink.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ops\nspec:\n  applications:\n    - ref: applications/term.yaml\n    - ref: applications/desk.yaml\n",
         )
         .unwrap();
         std::fs::write(
             root.join("applications/term.yaml"),
             "apiVersion: velink.io/v1alpha1\nkind: Application\nmetadata:\n  name: term\nspec:\n  runtime:\n    placement: local-native\n  browser: firefox\n  url: https://example.com\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("applications/desk.yaml"),
+            "apiVersion: velink.io/v1alpha1\nkind: Application\nmetadata:\n  name: desk\nspec:\n  runtime:\n    placement: local-container\n  image:\n    repository: docker.io/library/alpine\n    digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n",
         )
         .unwrap();
     }
@@ -329,12 +408,33 @@ mod tests {
         let status = load_status(dir.path()).unwrap();
         assert_eq!(status.workspace, "ops");
         assert!(!status.locked);
-        assert_eq!(status.applications.len(), 1);
-        assert_eq!(status.applications[0].runtime, "local-native");
-        assert!(!status.applications[0].drifted);
+        assert_eq!(status.applications.len(), 2);
+        let term = status
+            .applications
+            .iter()
+            .find(|app| app.name == "term")
+            .unwrap();
+        assert_eq!(term.runtime, "local-native");
+        assert!(!term.drifted);
+        assert_eq!(term.browser.as_deref(), Some("firefox"));
+        assert_eq!(term.target.as_deref(), Some("https://example.com"));
         lock(dir.path()).unwrap();
         let status = load_status(dir.path()).unwrap();
         assert!(status.locked);
+    }
+
+    #[test]
+    fn container_desktop_apps_expose_a_vnc_target() {
+        let dir = tempfile::tempdir().unwrap();
+        workspace_with_term(dir.path());
+        let status = load_status(dir.path()).unwrap();
+        let desk = status
+            .applications
+            .iter()
+            .find(|app| app.name == "desk")
+            .unwrap();
+        assert_eq!(desk.runtime, "local-container");
+        assert_eq!(desk.target.as_deref(), Some("vnc://127.0.0.1:5900"));
     }
 
     #[test]
@@ -352,6 +452,37 @@ mod tests {
     fn missing_workspace_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         assert!(load_status(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn registered_browser_app_opens_its_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("applications")).unwrap();
+        std::fs::write(
+            root.join("workspace.yaml"),
+            "apiVersion: velink.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ops\nspec:\n  applications: []\n",
+        )
+        .unwrap();
+        register_application(
+            root,
+            &NewApplication {
+                name: "docs".into(),
+                kind: NewAppKind::Browser {
+                    browser: "chromium".into(),
+                    url: "https://example.org/docs".into(),
+                },
+            },
+        )
+        .unwrap();
+        let status = load_status(root).unwrap();
+        let docs = status
+            .applications
+            .iter()
+            .find(|app| app.name == "docs")
+            .unwrap();
+        assert_eq!(docs.target.as_deref(), Some("https://example.org/docs"));
+        assert_eq!(docs.browser.as_deref(), Some("chromium"));
     }
 
     #[test]

@@ -222,6 +222,12 @@ impl ContainerRuntime {
             NetworkPolicy::None => args.push("--network=none".to_owned()),
             NetworkPolicy::Host => args.push("--network=host".to_owned()),
         }
+        // Loopback-only so a desktop app's VNC server is never exposed to the
+        // LAN; the viewer connects to 127.0.0.1.
+        for (host, container) in &spec.publish {
+            args.push("-p".to_owned());
+            args.push(format!("127.0.0.1:{host}:{container}"));
+        }
         for (key, value) in &spec.env {
             args.push("-e".to_owned());
             args.push(format!("{key}={value}"));
@@ -602,6 +608,19 @@ mod tests {
         assert!(capabilities.persistent_storage);
         assert!(!capabilities.snapshot);
         assert!(!capabilities.detach);
+    }
+
+    #[test]
+    fn published_ports_bind_loopback_only() {
+        let image = format!("docker.io/library/alpine@{DIGEST}");
+        let spec = LaunchSpec::oci("desk", &image, vec!["x11vnc".to_owned()])
+            .with_published_port(5901, 5901);
+        let args = runtime().arguments(&spec, "velink-desk-1").unwrap();
+        let position = args
+            .iter()
+            .position(|argument| argument == "-p")
+            .expect("publish flag");
+        assert_eq!(args[position + 1], "127.0.0.1:5901:5901");
     }
 
     #[test]

@@ -507,15 +507,22 @@ VELINK_COMPOSITOR_SOCKET=$XDG_RUNTIME_DIR/velink-compositor.sock velink-shell
 compositor の起動方法を示して終了します。
 
 ## デスクトップアプリからの利用
-`velink-desktop containers [DIR]` でブラウザ風ウィンドウのコンテナタブが開きます。
+`velink-desktop containers [DIR]` でブラウザ風ウィンドウの Apps タブが開きます。
 ターミナルや CLI の別途インストールは不要で、デスクトップ版単体で使えます
 （配布物に CLI 機能を内蔵）。フォルダ欄（アドレスバー）に Workspace ディレクトリを入れ、
 **Browse…**（macOS / Windows は OS 標準ダイアログ、Linux は zenity / kdialog が
 あれば利用可）でも選択できます。Workspace でないフォルダでは案内が表示されます。
 アプリケーションの一覧と状態表示、`Lock` / `Apply`、`Run` / `Stop` / `Logs` を
-備えます。**＋ Register** で新しいアプリを登録できます（名前・種類・URL /
-イメージ・コマンドを入力すると `applications/<name>.yaml` を作成し
+備えます。一覧の `Kind` は用途別に **Desktop app (VNC)** / **Web** / **Host GUI** を
+示し、到達可能なアプリには **Connect** が出ます。**Connect** は Remote タブと同じ
+ビューアを開くので、一覧と接続が 1 つの流れになります。
+**＋ Register** で新しいアプリを登録できます（名前と種類、URL / イメージ /
+コマンドを入力すると `applications/<name>.yaml` を作成し
 `workspace.yaml` に追加。コメント等の書式は保持されます）。
+**Desktop app (VNC)** は「デスクトップアプリをコンテナ化したもの」で、イメージが
+指定ポート（既定 5900）で VNC を配信する前提です。登録時に `spec.display.mode: vnc`
+と `url: vnc://127.0.0.1:<port>` を書き、起動時はそのポートを **ループバック限定**で
+公開します（`-p 127.0.0.1:<port>:<port>`、LAN には出ません）。
 コンテナアプリは digest 未固定で登録されるので、登録後に **Lock** で pin してから
 **Run** してください。実行・停止・ログ取得・登録などの重い処理はワーカースレッドで行い、
 ウィンドウは固まりません。Workspace ディレクトリは設定ファイルの

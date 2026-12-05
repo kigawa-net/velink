@@ -122,6 +122,9 @@ pub struct LaunchSpec {
     pub mounts: Vec<MountSpec>,
     pub read_only_root: bool,
     pub network: NetworkPolicy,
+    /// Host ports to publish as `127.0.0.1:<host>:<container>`. Containerized
+    /// desktop apps publish their VNC port so the viewer can reach it.
+    pub publish: Vec<(u16, u16)>,
 }
 
 impl LaunchSpec {
@@ -137,6 +140,7 @@ impl LaunchSpec {
             mounts: Vec::new(),
             read_only_root: false,
             network: NetworkPolicy::None,
+            publish: Vec::new(),
         }
     }
 
@@ -156,6 +160,7 @@ impl LaunchSpec {
             mounts: Vec::new(),
             read_only_root: true,
             network: NetworkPolicy::None,
+            publish: Vec::new(),
         }
     }
 
@@ -177,6 +182,7 @@ impl LaunchSpec {
             mounts: Vec::new(),
             read_only_root: false,
             network: NetworkPolicy::None,
+            publish: Vec::new(),
         }
     }
 
@@ -210,6 +216,12 @@ impl LaunchSpec {
 
     pub fn with_network(mut self, network: NetworkPolicy) -> Self {
         self.network = network;
+        self
+    }
+
+    /// Publish a container port on `127.0.0.1` (loopback only, never the LAN).
+    pub fn with_published_port(mut self, host: u16, container: u16) -> Self {
+        self.publish.push((host, container));
         self
     }
 }

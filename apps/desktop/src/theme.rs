@@ -4,6 +4,8 @@
 //! style when the user toggles light/dark in the OS). Helpers here keep the
 //! launcher / settings / containers windows visually consistent without
 //! pulling in extra dependencies.
+use std::sync::Arc;
+
 use eframe::egui;
 
 pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x4C, 0x8D, 0xF5);
@@ -11,9 +13,39 @@ pub const SUCCESS: egui::Color32 = egui::Color32::from_rgb(0x2F, 0x9E, 0x5B);
 pub const WARNING: egui::Color32 = egui::Color32::from_rgb(0xC7, 0x7E, 0x1F);
 pub const DANGER: egui::Color32 = egui::Color32::from_rgb(0xC7, 0x3E, 0x3E);
 
+/// Japanese-capable fallback font. egui bundles Latin-only fonts, so CJK text
+/// (Japanese titles, Windows error messages, file names) renders as tofu
+/// boxes without this. Appended *after* the default families so Latin text
+/// keeps the familiar look and only missing glyphs fall back.
+const JP_FONT: &[u8] = include_bytes!("../assets/MPLUS1p-Regular.ttf");
+
+/// Install [`JP_FONT`] once per context. `apply` runs every frame, so this
+/// checks a flag before rebuilding the font atlas.
+fn install_fonts(ctx: &egui::Context) {
+    let key = egui::Id::new("velink-jp-font-installed");
+    if ctx.data(|data| data.get_temp::<bool>(key)).unwrap_or(false) {
+        return;
+    }
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "mplus1p".to_owned(),
+        Arc::new(egui::FontData::from_static(JP_FONT)),
+    );
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push("mplus1p".to_owned());
+    }
+    ctx.set_fonts(fonts);
+    ctx.data_mut(|data| data.insert_temp(key, true));
+}
+
 /// Apply spacing, rounding and widget padding on top of the default visuals.
 /// Respects the OS light/dark choice made by eframe.
 pub fn apply(ctx: &egui::Context) {
+    install_fonts(ctx);
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = egui::vec2(10.0, 8.0);
     style.spacing.button_padding = egui::vec2(14.0, 8.0);

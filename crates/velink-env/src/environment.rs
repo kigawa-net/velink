@@ -126,6 +126,9 @@ pub struct ResolvedApp {
     pub gui: Option<crate::manifest::GuiSpec>,
     /// Declared exkes placement for `remote` applications.
     pub remote: Option<crate::manifest::RemoteSpec>,
+    /// Declared display protocol/mode (`spec.display`). `mode: vnc` with
+    /// `url: vnc://...` marks a containerized desktop app streamed over VNC.
+    pub display: crate::manifest::DisplaySpec,
     pub mounts: Vec<MountPlan>,
     pub read_only_root: bool,
     pub network: String,
@@ -831,6 +834,7 @@ impl Environment {
             url: spec.url.clone().unwrap_or_else(|| "about:blank".to_owned()),
             gui: spec.gui.clone(),
             remote: spec.runtime.remote.clone(),
+            display: spec.display.clone(),
             mounts,
             read_only_root: spec.runtime.read_only_root_filesystem,
             network: spec.permissions.network.clone(),
