@@ -16,9 +16,7 @@ use std::{
 
 use eframe::egui;
 
-use super::containers_ops::{
-    self, AppStatus, ContainersStatus, NewAppKind, NewApplication,
-};
+use super::containers_ops::{self, AppStatus, ContainersStatus, NewAppKind, NewApplication};
 use crate::{
     auth::{self, AuthConfig},
     endpoint, theme,
@@ -48,6 +46,8 @@ pub enum BrowserExit {
 struct RemoteSection {
     endpoint: String,
     password: String,
+    password_saved: bool,
+    recents: Vec<String>,
     error: Option<String>,
 }
 
@@ -70,6 +70,7 @@ impl RemoteSection {
             let password = self.password.trim();
             if !password.is_empty() {
                 updates.push(("vnc_password", password));
+                self.password_saved = true;
             }
             if let Err(error) = endpoint::write_config(path, &updates) {
                 eprintln!(
@@ -77,10 +78,31 @@ impl RemoteSection {
                     path.display()
                 );
             }
+            if let Err(error) = endpoint::remember_recent(path, &url) {
+                eprintln!("velink: warning: cannot save recent endpoints: {error}");
+            } else {
+                self.recents.retain(|item| item != &url);
+                self.recents.insert(0, url.clone());
+                self.recents.truncate(endpoint::MAX_RECENT_ENDPOINTS);
+            }
         }
         self.error = None;
         *exit.borrow_mut() = Some(BrowserExit::Connect(url));
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Delete the saved VNC password so the next `vnc://` connection prompts
+    /// for it (via the password field) instead of reusing the stored one.
+    fn forget_password(&mut self, config: Option<&Path>) {
+        if let Some(path) = config {
+            if let Err(error) = endpoint::delete_keys(path, &["vnc_password"]) {
+                self.error = Some(format!("Could not forget the saved password: {error}"));
+                return;
+            }
+        }
+        self.password.clear();
+        self.password_saved = false;
+        self.error = None;
     }
 }
 
@@ -516,7 +538,22 @@ impl BrowserWindow {
                         .size(12.5),
                 );
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("Password").strong().size(13.0));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Password").strong().size(13.0));
+                    ui.label(
+                        egui::RichText::new(if self.remote.password_saved {
+                            "· saved"
+                        } else {
+                            "· not saved"
+                        })
+                        .weak()
+                        .size(12.0),
+                    );
+                    if self.remote.password_saved && ui.small_button("Forget").clicked() {
+                        let config = self.config.clone();
+                        self.remote.forget_password(config.as_deref());
+                    }
+                });
                 ui.label(
                     egui::RichText::new("Only for vnc:// with auth; saved to the config on Connect.")
                         .weak()
@@ -543,6 +580,29 @@ impl BrowserWindow {
                     self.remote.connect(config.as_deref(), ctx, &mut self.exit);
                 }
             });
+        if !self.remote.recents.is_empty() {
+            ui.add_space(8.0);
+            egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(egui::RichText::new("Recent").strong().size(14.0));
+                    ui.label(
+                        egui::RichText::new("Pick an address to fill it in above.")
+                            .weak()
+                            .size(12.0),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for recent in self.remote.recents.clone() {
+                            if ui.button(&recent).clicked() {
+                                self.remote.endpoint = recent;
+                                self.remote.error = None;
+                            }
+                        }
+                    });
+                });
+        }
         if let Some(error) = self.remote.error.clone() {
             theme::message_banner(ui, &Some(Err(error)));
         }
@@ -658,7 +718,10 @@ impl BrowserWindow {
                 self.containers.submit(Job::Apply);
             }
             if ui
-                .add_enabled(!busy, egui::SelectableLabel::new(self.containers.register_open, "＋ Register"))
+                .add_enabled(
+                    !busy,
+                    egui::SelectableLabel::new(self.containers.register_open, "＋ Register"),
+                )
                 .clicked()
             {
                 self.containers.register_open = !self.containers.register_open;
@@ -1074,6 +1137,9 @@ pub fn open(
         remote: RemoteSection {
             endpoint: endpoint::config_string(&text, "endpoint").unwrap_or_default(),
             password: String::new(),
+            password_saved: endpoint::config_string(&text, "vnc_password")
+                .is_some_and(|saved| !saved.is_empty()),
+            recents: endpoint::recent_endpoints(&text),
             error: remote_error,
         },
         containers: ContainersSection {
@@ -1199,7 +1265,10 @@ mod tests {
 
     #[test]
     fn registration_form_builds_valid_requests() {
-        assert_eq!(split_command("  /bin/sh   -c 'echo hi' "), vec!["/bin/sh", "-c", "'echo", "hi'"]);
+        assert_eq!(
+            split_command("  /bin/sh   -c 'echo hi' "),
+            vec!["/bin/sh", "-c", "'echo", "hi'"]
+        );
         let app = build_registration("docs", true, true, "https://example.org", "", "").unwrap();
         assert_eq!(
             app,
@@ -1211,7 +1280,15 @@ mod tests {
                 },
             }
         );
-        let app = build_registration("job", false, true, "", "docker.io/library/alpine", "/bin/sh").unwrap();
+        let app = build_registration(
+            "job",
+            false,
+            true,
+            "",
+            "docker.io/library/alpine",
+            "/bin/sh",
+        )
+        .unwrap();
         assert_eq!(
             app,
             NewApplication {

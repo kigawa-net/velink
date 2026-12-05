@@ -132,6 +132,72 @@ pub fn write_config(path: &Path, updates: &[(&str, &str)]) -> io::Result<()> {
     Ok(())
 }
 
+/// Remove keys from the config file, keeping every other line byte-identical.
+/// Missing keys are ignored. When nothing changes the file is left untouched.
+pub fn delete_keys(path: &Path, keys: &[&str]) -> io::Result<()> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = dir.unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    // Lock a stable file because renaming the config replaces its file handle.
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("toml.lock"))?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+
+    let previous = read_config(path)?;
+    let mut text = String::with_capacity(previous.len());
+    for line in previous.split_inclusive('\n') {
+        let drop = config_entry(line)
+            .map(|(key, _)| keys.contains(&key))
+            .unwrap_or(false);
+        if !drop {
+            text.push_str(line);
+        }
+    }
+    if text == previous {
+        return Ok(());
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    temp.write_all(text.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Maximum remembered endpoints shown on the Remote tab.
+pub const MAX_RECENT_ENDPOINTS: usize = 8;
+
+/// Recently connected endpoints, most recent first.
+pub fn recent_endpoints(text: &str) -> Vec<String> {
+    config_string(text, "recent_endpoints")
+        .map(|list| {
+            list.split('|')
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Remember a successfully connected endpoint: most recent first,
+/// deduplicated, capped at [`MAX_RECENT_ENDPOINTS`].
+pub fn remember_recent(path: &Path, url: &str) -> io::Result<()> {
+    let text = read_config(path).unwrap_or_default();
+    let mut recents = recent_endpoints(&text);
+    recents.retain(|item| item != url);
+    recents.insert(0, url.to_owned());
+    recents.truncate(MAX_RECENT_ENDPOINTS);
+    write_config(path, &[("recent_endpoints", &recents.join("|"))])
+}
+
 pub fn validate(endpoint: &str) -> Result<String, String> {
     let session = RemoteSession::new(endpoint)?;
     if session.is_direct_tcp() {
@@ -318,6 +384,46 @@ mod tests {
             &mut Vec::new(),
         );
         assert_eq!(endpoint.unwrap(), "ws://example/vnc");
+    }
+
+    #[test]
+    fn delete_keys_removes_only_the_named_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let before =
+            "# keep\nendpoint = \"ws://a/vnc\"\nvnc_password = \"secret\"\n Containers = \"x\"\n";
+        fs::write(&path, before).unwrap();
+        delete_keys(&path, &["vnc_password"]).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# keep\nendpoint = \"ws://a/vnc\"\n Containers = \"x\"\n"
+        );
+        // Missing keys and exact-case matching leave the file untouched.
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        delete_keys(&path, &["missing", "ENDPOINT"]).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+        assert!(delete_keys(&dir.path().join("new.toml"), &["a"]).is_ok());
+    }
+
+    #[test]
+    fn recents_are_deduplicated_capped_and_pipe_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(recent_endpoints("").is_empty());
+        for i in 0..10 {
+            remember_recent(&path, &format!("ws://host{i}/vnc")).unwrap();
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        let recents = recent_endpoints(&text);
+        assert_eq!(recents.len(), MAX_RECENT_ENDPOINTS);
+        assert_eq!(recents[0], "ws://host9/vnc");
+        assert!(!recents.contains(&"ws://host0/vnc".to_owned()));
+        // Reconnecting an old entry moves it to the front without duplication.
+        remember_recent(&path, "ws://host5/vnc").unwrap();
+        let recents = recent_endpoints(&fs::read_to_string(&path).unwrap());
+        assert_eq!(recents[0], "ws://host5/vnc");
+        assert_eq!(recents.len(), MAX_RECENT_ENDPOINTS);
+        assert_eq!(recents.iter().filter(|u| *u == "ws://host5/vnc").count(), 1);
     }
 
     #[test]
