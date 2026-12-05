@@ -21,6 +21,9 @@ pub struct RuntimeSpec {
     pub placement: String,
     #[serde(default)]
     pub read_only_root_filesystem: bool,
+    /// exkes placement for `remote` applications.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteSpec>,
 }
 
 impl Default for RuntimeSpec {
@@ -28,8 +31,28 @@ impl Default for RuntimeSpec {
         Self {
             placement: default_placement(),
             read_only_root_filesystem: false,
+            remote: None,
         }
     }
+}
+
+/// Where and how an application runs on exkes.
+///
+/// Velink only records desired state here; the exkes control plane owns the
+/// runtime rows, Pods and their lifecycle.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteSpec {
+    /// exkes API base URL, for example `https://exkes.kigawa.net`.
+    pub endpoint: String,
+    /// exkes Workspace name. Defaults to this Velink workspace's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// exkes runtime template id (`runtime_templates.id`).
+    pub template: String,
+    /// Runtime TTL in seconds, when the template default is not wanted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
 }
 
 fn default_placement() -> String {
@@ -435,6 +458,55 @@ fn validate_env(path: &Path, spec: &ApplicationSpec) -> Result<(), ManifestError
     Ok(())
 }
 
+/// Structural checks for `runtime.remote`.
+///
+/// A manifest that declares `placement: remote` must say where and under
+/// which template it runs; otherwise the only possible outcome is a late,
+/// less actionable failure in `velink deploy`.
+fn validate_remote(path: &Path, spec: &ApplicationSpec) -> Result<(), ManifestError> {
+    let Some(remote) = &spec.runtime.remote else {
+        if spec.runtime.placement == "remote" {
+            return Err(ManifestError::Invalid(format!(
+                "{}: runtime.placement is remote but runtime.remote is not set",
+                path.display()
+            )));
+        }
+        return Ok(());
+    };
+    let endpoint = remote.endpoint.trim();
+    let valid_scheme = endpoint
+        .strip_prefix("https://")
+        .or_else(|| endpoint.strip_prefix("http://"))
+        .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'));
+    if !valid_scheme {
+        return Err(ManifestError::Invalid(format!(
+            "{}: runtime.remote.endpoint must be an http(s) base URL",
+            path.display()
+        )));
+    }
+    if remote.template.trim().is_empty() {
+        return Err(ManifestError::Invalid(format!(
+            "{}: runtime.remote.template must not be empty",
+            path.display()
+        )));
+    }
+    if let Some(workspace) = &remote.workspace {
+        if workspace.trim().is_empty() {
+            return Err(ManifestError::Invalid(format!(
+                "{}: runtime.remote.workspace must not be empty",
+                path.display()
+            )));
+        }
+    }
+    if remote.ttl_seconds == Some(0) {
+        return Err(ManifestError::Invalid(format!(
+            "{}: runtime.remote.ttlSeconds must be positive",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 pub fn load_application(
     path: &Path,
     expected_name: Option<&str>,
@@ -473,6 +545,7 @@ pub fn load_application(
         }
     }
     validate_env(path, &manifest.spec)?;
+    validate_remote(path, &manifest.spec)?;
     if let Some(gui) = &manifest.spec.gui {
         if gui.program.trim().is_empty() {
             return Err(ManifestError::Invalid(format!(

@@ -131,14 +131,14 @@ Workspace ごとに `local-container` と `remote` を混在させる運用
 同一 Workspace に両方の配置を置けます。`lock` / `apply` / `verify` /
 `diff` / `status` は配置を問わず全アプリを扱い、`recreate --all` /
 `stop --all` / `repair`（無指定時）はローカルコンテナだけを操作して
-remote はスキップします。remote の実行自体は未対応のままです。
+remote はスキップします。remote への配置は `velink deploy` で行います。
 
 | placement | 動作 |
 | --- | --- |
 | `auto` | アプリの宣言から推定（`browser`/`gui`→`local-native`、`image`→`local-container`）。アプリが `auto` のときは Workspace の `spec.runtime.placement` が既定値になる。Workspace も `auto` なら同じ推定を使う |
 | `local-native` | 信頼済みホストアプリを起動。`spec.browser` はブラウザ、`spec.gui` は汎用 GUI プログラム |
 | `local-container` | Rootless Podman で OCI コンテナを起動 |
-| `remote` | 未対応（exkes 統合待ち）。宣言・lock・verify・status・export/import は通るが、`run`/`recreate <app>`（単体指定）/`logs`/`exec`/`stop <app>`（単体指定）は配置エラーを返す。workspace 全体操作ではスキップされる |
+| `remote` | exkes 上で実行（`velink deploy`）。`runtime.remote` で endpoint / template を宣言する。表示（VDSP）は未実装 |
 
 コンテナ実行には Podman が必要です。別の CLI を使う場合は
 `VELINK_CONTAINER_BIN` を設定してください。Docker のように実行ユーザーを
@@ -213,7 +213,7 @@ workspace 全体のコマンドは混在を前提に振る舞います。
 `repair`（アプリ無指定）・`recreate --all`・`stop/suspend/resume --all` は
 ローカルコンテナだけを操作し、remote はスキップします。
 remote 単体を指定した `run` / `recreate` / `logs` / `exec` / `stop` は
-exkes 未対応のエラーを返します。
+ローカル操作のエラーを返します。remote は `velink deploy` / `velink remote ...` で扱います。
 
 ### 5b. 環境変数と秘密情報
 
@@ -262,6 +262,58 @@ velink cp ./assets editor:/workspace/assets
 - ファイルのコピー先が既存ディレクトリなら、その中へ同じファイル名で置く
 - マウント外のパス、`..` による脱出、マウント内のシンボリックリンクは拒否する
 - コピーは監査ログに記録する
+
+### 5d. exkes へのデプロイ（Remote 実行）
+
+`placement: remote` のアプリは exkes 上で実行します。Velink は desired state
+（Workspace と Runtime の作成・起動依頼）だけを書き、Pod の生成・監視は exkes が行います。
+
+```yaml
+spec:
+  runtime:
+    placement: remote
+    remote:
+      endpoint: https://exkes.kigawa.net
+      template: tpl-dev            # exkes runtime_templates.id
+      workspace: dev               # 省略時は Velink の Workspace 名
+      ttlSeconds: 3600
+```
+
+`runtime.remote` は `placement: remote` のときに必須で、`endpoint` は http(s) URL、
+`template` は空でないこと、`ttlSeconds` は正の値を検証します（違反は `velink lock` 前の
+読み込みで失敗）。endpoint / template / workspace は秘密ではないため `velink.lock` に
+そのまま記録し、変更は `verify` の `remote` 差分として検出します。
+
+```sh
+velink deploy editor          # 単体。exkes workspace → runtime → start
+velink deploy --all           # workspace 内の remote アプリ全部
+velink deploy editor --node https://exkes-stg.kigawa.net
+velink deploy editor --dry-run
+```
+
+- 同じ名前の exkes Workspace が生きた状態（`DELETING`/`DELETED`/`ERROR` 以外）なら再利用し、
+  なければ `POST /v1/workspaces` で作成する
+- `velink.application` ラベルが一致する生きた Runtime があれば再利用する。
+  `STOPPED` は再 `start`、`FAILED`/`EXPIRED`/`DELETING`/`DELETED` は作り直す
+- Runtime の作成には `Idempotency-Key` を付けない（exkes はキーを永続するため、後の
+  `deploy` で新しい Runtime を作れなくなる）。Workspace 作成だけ固定キーを使う
+- 作成・起動した Runtime の id と状態を `.velink/remote.json` に記録する（値は id と状態のみ）
+
+```sh
+velink remote status editor
+velink remote stop editor
+velink remote delete editor
+velink remote status --all
+```
+
+`remote status` は exkes に問い合わせて状態を表示します（`status` はローカルだけで完結し、
+remote は unknown 表示のまま）。`stop` は exkes が非同期に確定するため、`STOPPING`/`STOPPED`
+を表示して終わります。`stop`/`delete` は監査ログに残ります。
+
+`velink run <remote-app>` は表示経路（VDSP）が未実装のためエラーにします。`velink deploy`
+を使ってください。認証は現在の exkes API が未認証のため、`VELINK_EXKES_TOKEN` を設定した
+ときだけ `Authorization: Bearer` を付けます（将来の互換用）。HTTP は `curl`
+（`VELINK_CURL_BIN` で差し替え可）で行います。
 
 ### 6. スナップショット
 
@@ -452,7 +504,6 @@ VELINK_COMPOSITOR_SOCKET=$XDG_RUNTIME_DIR/velink-compositor.sock velink-shell
 compositor の起動方法を示して終了します。
 
 ## デスクトップアプリからの利用
-
 `velink-desktop containers [DIR]` でブラウザ風ウィンドウのコンテナタブが開きます。
 ターミナルや CLI の別途インストールは不要で、デスクトップ版単体で使えます
 （配布物に CLI 機能を内蔵）。フォルダ欄（アドレスバー）に Workspace ディレクトリを入れ、
@@ -480,13 +531,14 @@ macOS では `podman machine` を起動した Podman か、`VELINK_CONTAINER_BIN
 .app を自動検出）。`verify` / `diff` / `snapshot` / `repair` などの高度な操作は
 CLI のままです。
 
-## まだ実装していないコマンド
+## まだ実装していないもの
 
-| コマンド | 理由 |
+| 項目 | 理由 |
 | --- | --- |
-| `velink deploy --node` | exkes / Kubernetes 連携が未実装 |
+| Remote アプリの表示（VDSP） | exkes への配置・起動は `velink deploy` で可能。画面転送と入力転送は未実装 |
+| プロセス状態の移行 | CRIU（Level 5、P3） |
 
-終了コード 2 で、未対応であることを明示します。
+`velink run <remote-app>` は、deploy を案内するメッセージを出して終了コード 3 で失敗します。
 
 ## 環境変数
 
@@ -494,6 +546,8 @@ CLI のままです。
 | --- | --- |
 | `VELINK_CONTAINER_BIN` | コンテナ CLI（既定: `podman`） |
 | `VELINK_CONTAINER_LOG` | 設定するとコンテナの stderr を表示 |
+| `VELINK_EXKES_TOKEN` | 設定すると exkes への要求に `Authorization: Bearer` を付ける |
+| `VELINK_CURL_BIN` | exkes への HTTP に使う curl（既定: `curl`） |
 | `WAYLAND_DISPLAY` | コンテナへ渡す Wayland Display |
 | `XDG_RUNTIME_DIR` | Wayland Socket の親ディレクトリ |
 

@@ -94,6 +94,12 @@
 >   `repair`（無指定）・`recreate --all`・`stop/suspend/resume --all` はローカル
 >   コンテナだけを操作し remote はスキップ、`status` は remote の実行状態を
 >   unknown としてローカルの観測と混同しない。remote の実実行（exkes）は未対応。
+> - 追記（2026-12-06）: M4 の第一段。`runtime.remote`（endpoint / workspace /
+>   template / TTL）を宣言・lock・verify に載せ、exkes API
+>   （`/v1/workspaces`、`/v1/workspaces/{id}/runtimes`、`start`/`stop`/`delete`）に
+>   対して `velink deploy` と `velink remote status|stop|delete` を実装。desired state
+>   だけを書き、Pod は exkes が管理する。配置済み Runtime は `.velink/remote.json` に
+>   記録する。表示転送（VDSP）は未実装なので `velink run` は deploy を案内して失敗する。
 > - 未着色のまま残る本文の表（§1 の Runtime・CLI 行、§2.4、§2.5、§2.12、
 >   §2.16 の P0 行など）は、スナップショット時点の記述として読むこと。
 
@@ -245,7 +251,7 @@ compositor 側の `Shared` Drop も最終手段として停止する。
 | モード | 状態 |
 | --- | --- |
 | Local | ✅ ホスト直接実行 |
-| Remote | 🟡 VNC デスクトップのみ。アプリ単位の Remote ではない |
+| Remote | 🟡 `velink deploy` で exkes に Workspace / Runtime を作成・起動できる（アプリ単位）。画面・入力転送（VDSP）は未実装 |
 | Hybrid | 🟡 同一 Workspace にローカルコンテナと remote を混在でき、宣言・lock・apply・verify・status・主要操作が通る。remote の実実行（exkes）は未対応 |
 | Distributed | ⬜ 配置判断・スケジューリング無し |
 

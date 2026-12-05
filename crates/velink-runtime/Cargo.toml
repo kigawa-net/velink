@@ -7,6 +7,8 @@ rust-version.workspace = true
 
 [dependencies]
 libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
 velink-core.workspace = true
 
 [dev-dependencies]

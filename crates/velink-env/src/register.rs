@@ -11,7 +11,7 @@ use std::{
 
 use super::environment::EnvError;
 use super::manifest::{
-    API_VERSION, ApplicationManifest, ApplicationSpec, AppRef, ImageSpec, Metadata, RuntimeSpec,
+    API_VERSION, AppRef, ApplicationManifest, ApplicationSpec, ImageSpec, Metadata, RuntimeSpec,
     WorkspaceManifest,
 };
 
@@ -88,6 +88,7 @@ fn build_manifest(app: &NewApplication) -> ApplicationManifest {
             spec.runtime = RuntimeSpec {
                 placement: "local-native".into(),
                 read_only_root_filesystem: false,
+                remote: None,
             };
             spec.browser = Some(browser.to_ascii_lowercase());
             spec.url = Some(url.trim().to_owned());
@@ -96,6 +97,7 @@ fn build_manifest(app: &NewApplication) -> ApplicationManifest {
             spec.runtime = RuntimeSpec {
                 placement: "local-container".into(),
                 read_only_root_filesystem: false,
+                remote: None,
             };
             spec.image = Some(ImageSpec {
                 repository: image.trim().to_owned(),
@@ -165,9 +167,7 @@ pub fn register_application(root: &Path, app: &NewApplication) -> Result<PathBuf
     let relative = format!("applications/{name}.yaml");
     let manifest_path = root.join(&relative);
     if manifest_path.exists() {
-        return Err(EnvError::Invalid(format!(
-            "{relative} already exists"
-        )));
+        return Err(EnvError::Invalid(format!("{relative} already exists")));
     }
     // Fail early on duplicates instead of writing an unloadable workspace.
     if let Ok(text) = fs::read_to_string(&workspace_path) {
@@ -198,8 +198,10 @@ pub fn register_application(root: &Path, app: &NewApplication) -> Result<PathBuf
     let updated = match insert_ref(&previous, &relative) {
         Some(text) => text,
         None => {
-            let mut workspace: WorkspaceManifest = serde_yaml::from_str(&previous)
-                .map_err(|error| EnvError::Invalid(format!("could not parse workspace.yaml: {error}")))?;
+            let mut workspace: WorkspaceManifest =
+                serde_yaml::from_str(&previous).map_err(|error| {
+                    EnvError::Invalid(format!("could not parse workspace.yaml: {error}"))
+                })?;
             workspace.spec.applications.push(AppRef {
                 reference: relative.clone(),
             });

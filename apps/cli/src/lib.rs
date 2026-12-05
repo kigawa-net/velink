@@ -198,16 +198,68 @@ pub enum Command {
         #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// Place the environment on another node (requires exkes).
+    /// Deploy remote applications to exkes (create workspace/runtime, start).
+    #[command(name = "deploy")]
     Deploy {
+        /// Application to deploy. Omitted with `--all`.
+        application: Option<String>,
+        /// Deploy every remote application in the workspace.
         #[arg(long)]
-        node: String,
+        all: bool,
+        /// exkes API base URL. Defaults to runtime.remote.endpoint.
+        #[arg(long)]
+        node: Option<String>,
+        /// Show what would be created without contacting exkes.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Inspect or stop runtimes that `velink deploy` created on exkes.
+    Remote {
+        #[command(subcommand)]
+        command: RemoteCommand,
     },
     /// Show desired state, lockfile digests and running containers.
     Status {
         /// Emit machine-readable JSON instead of a table.
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RemoteCommand {
+    /// Show the exkes status of deployed remote applications.
+    Status {
+        /// Application to inspect. Omitted with `--all`.
+        application: Option<String>,
+        /// Inspect every remote application in the workspace.
+        #[arg(long)]
+        all: bool,
+        /// exkes API base URL. Defaults to runtime.remote.endpoint.
+        #[arg(long)]
+        node: Option<String>,
+    },
+    /// Stop a deployed runtime (exkes confirms asynchronously).
+    Stop {
+        /// Application to stop. Omitted with `--all`.
+        application: Option<String>,
+        /// Stop every remote application in the workspace.
+        #[arg(long)]
+        all: bool,
+        /// exkes API base URL. Defaults to runtime.remote.endpoint.
+        #[arg(long)]
+        node: Option<String>,
+    },
+    /// Stop and delete a deployed runtime.
+    Delete {
+        /// Application to delete. Omitted with `--all`.
+        application: Option<String>,
+        /// Delete every remote application in the workspace.
+        #[arg(long)]
+        all: bool,
+        /// exkes API base URL. Defaults to runtime.remote.endpoint.
+        #[arg(long)]
+        node: Option<String>,
     },
 }
 
@@ -260,6 +312,12 @@ impl From<velink_runtime::RuntimeError> for CliError {
 impl From<io::Error> for CliError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
+    }
+}
+
+impl From<velink_runtime::remote::RemoteError> for CliError {
+    fn from(error: velink_runtime::remote::RemoteError) -> Self {
+        Self::Message(error.to_string())
     }
 }
 
@@ -355,9 +413,19 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
             env,
             command,
         } => launch_host(&cli.dir, socket.as_deref(), &application, &env, &command),
-        Command::Deploy { node } => Err(CliError::Unsupported(format!(
-            "deploy --node {node} requires the exkes remote runtime, which is not configured"
-        ))),
+        Command::Deploy {
+            application,
+            all,
+            node,
+            dry_run,
+        } => deploy(
+            &cli.dir,
+            application.as_deref(),
+            all,
+            node.as_deref(),
+            dry_run,
+        ),
+        Command::Remote { command } => remote(&cli.dir, command),
         Command::Status { json } => status(&cli.dir, json),
     }
 }
@@ -788,8 +856,9 @@ fn run(dir: &Path, application: &str, detach: bool, dry_run: bool) -> Result<(),
             }
         }
         RuntimePlacement::Remote => {
-            return Err(CliError::Unsupported(format!(
-                "{application}: remote placement requires exkes, which is not configured"
+            return Err(CliError::Message(format!(
+                "{application}: remote placement is deployed with `velink deploy {application}`; \
+                 interactive display (VDSP) is not implemented yet"
             )));
         }
     }
@@ -853,9 +922,21 @@ fn run_dry(environment: &Environment, application: &str) -> Result<(), CliError>
             }
         }
         RuntimePlacement::Remote => {
-            return Err(CliError::Unsupported(format!(
-                "{application}: remote placement requires exkes, which is not configured"
-            )));
+            let remote = resolved.remote.as_ref().ok_or_else(|| {
+                CliError::Message(format!(
+                    "{application}: runtime placement is remote but runtime.remote is not set"
+                ))
+            })?;
+            println!("would deploy {application} (remote)");
+            println!("  endpoint: {}", remote.endpoint);
+            println!("  template: {}", remote.template);
+            if let Some(workspace) = &remote.workspace {
+                println!("  workspace: {workspace}");
+            }
+            if let Some(ttl) = remote.ttl_seconds {
+                println!("  ttl: {ttl}s");
+            }
+            println!("  next: velink deploy {application}");
         }
     }
     if !env.is_empty() {
@@ -890,6 +971,400 @@ fn run_gui(
         &env,
     )?;
     velink_env::audit_log(dir, "run", &format!("started {application} (gui)"));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// exkes remote placement
+// ---------------------------------------------------------------------------
+
+/// One remote application selected for a command.
+struct RemoteTarget {
+    application: String,
+    remote: velink_env::RemoteSpec,
+}
+
+/// Resolve `[APP]` / `--all` into remote-placed applications. Naming a
+/// non-remote application is an error; `--all` silently skips them, which is
+/// what a hybrid workspace needs.
+fn remote_targets(
+    environment: &Environment,
+    application: Option<&str>,
+    all: bool,
+) -> Result<Vec<RemoteTarget>, CliError> {
+    use velink_env::RuntimePlacement;
+
+    if !all && application.is_none() {
+        return Err(CliError::Message(
+            "specify an application, or select every remote application with --all".to_owned(),
+        ));
+    }
+    let names: Vec<String> = match application {
+        Some(name) => vec![name.to_owned()],
+        None => environment.application_names().map(str::to_owned).collect(),
+    };
+    let mut targets = Vec::new();
+    for name in names {
+        let resolved = environment.resolve(&name)?;
+        if resolved.runtime != RuntimePlacement::Remote {
+            if application.is_some() {
+                return Err(CliError::Message(format!(
+                    "{name} does not use the remote runtime (placement: {})",
+                    resolved.runtime.as_str()
+                )));
+            }
+            continue;
+        }
+        let Some(remote) = resolved.remote.clone() else {
+            return Err(CliError::Message(format!(
+                "{name}: runtime placement is remote but runtime.remote is not set"
+            )));
+        };
+        targets.push(RemoteTarget {
+            application: name,
+            remote,
+        });
+    }
+    Ok(targets)
+}
+
+/// exkes workspace name for an application: its own override, else the
+/// Velink workspace name so one Velink workspace maps to one exkes workspace.
+fn remote_workspace_name(environment: &Environment, remote: &velink_env::RemoteSpec) -> String {
+    remote
+        .workspace
+        .clone()
+        .unwrap_or_else(|| environment.workspace().metadata.name.clone())
+}
+
+fn remote_labels(
+    environment: &Environment,
+    application: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let mut labels = std::collections::BTreeMap::new();
+    labels.insert(
+        "velink.workspace".to_owned(),
+        environment.workspace().metadata.name.clone(),
+    );
+    labels.insert("velink.application".to_owned(), application.to_owned());
+    labels
+}
+
+/// A runtime that still represents the application. STOPPED is reusable
+/// (start it again); FAILED/EXPIRED/DELETING/DELETED are not.
+fn reusable_runtime<'a>(
+    runtimes: &'a [velink_runtime::remote::Runtime],
+    application: &str,
+) -> Option<&'a velink_runtime::remote::Runtime> {
+    runtimes.iter().find(|runtime| {
+        runtime
+            .labels
+            .get("velink.application")
+            .is_some_and(|value| value == application)
+            && !matches!(
+                runtime.status.as_str(),
+                "FAILED" | "EXPIRED" | "DELETING" | "DELETED"
+            )
+    })
+}
+
+fn is_running_status(status: &str) -> bool {
+    matches!(status, "RUNNING" | "STARTING" | "STOPPING" | "DEGRADED")
+}
+
+/// `velink deploy`: ensure the exkes workspace and a runtime per remote app,
+/// then start it. Desired state only; exkes owns the pods.
+fn deploy(
+    dir: &Path,
+    application: Option<&str>,
+    all: bool,
+    node: Option<&str>,
+    dry_run: bool,
+) -> Result<(), CliError> {
+    deploy_with(
+        dir,
+        application,
+        all,
+        node,
+        dry_run,
+        &velink_runtime::remote::CurlTransport::from_env(),
+    )
+}
+
+fn deploy_with<T: velink_runtime::remote::Transport>(
+    dir: &Path,
+    application: Option<&str>,
+    all: bool,
+    node: Option<&str>,
+    dry_run: bool,
+    transport: &T,
+) -> Result<(), CliError> {
+    use velink_runtime::remote::{ExkesClient, RemoteConfig, RuntimeRequest};
+
+    let environment = Environment::load(dir)?;
+    let mut targets = remote_targets(&environment, application, all)?;
+    if targets.is_empty() {
+        println!("no remote applications");
+        return Ok(());
+    }
+    if let Some(node) = node {
+        for target in &mut targets {
+            target.remote.endpoint = node.to_owned();
+        }
+    }
+    // One exkes workspace per (endpoint, workspace name).
+    let mut groups: std::collections::BTreeMap<(String, String), Vec<RemoteTarget>> =
+        std::collections::BTreeMap::new();
+    for target in targets {
+        let key = (
+            target.remote.endpoint.clone(),
+            remote_workspace_name(&environment, &target.remote),
+        );
+        groups.entry(key).or_default().push(target);
+    }
+
+    // Local layers are needed for export/cp even when the app runs remotely.
+    if !dry_run {
+        environment.apply()?;
+    }
+
+    let mut deployed = Vec::new();
+    for ((endpoint, workspace_name), group) in groups {
+        if dry_run {
+            println!("would deploy to {endpoint} (exkes workspace {workspace_name})");
+            for target in &group {
+                let ttl = target
+                    .remote
+                    .ttl_seconds
+                    .map(|ttl| format!(" ttl={ttl}s"))
+                    .unwrap_or_default();
+                println!(
+                    "  {} template={}{ttl}",
+                    target.application, target.remote.template
+                );
+            }
+            continue;
+        }
+        let client = ExkesClient::new(RemoteConfig::new(&endpoint), transport.clone());
+        let mut workspace_labels = std::collections::BTreeMap::new();
+        workspace_labels.insert(
+            "velink.workspace".to_owned(),
+            environment.workspace().metadata.name.clone(),
+        );
+        let workspace = client.ensure_workspace(&workspace_name, &workspace_labels)?;
+        println!(
+            "exkes workspace {} ({} [{}])",
+            workspace.name, workspace.id, workspace.status
+        );
+        let existing = client.list_runtimes(&workspace.id)?;
+        for target in &group {
+            let labels = remote_labels(&environment, &target.application);
+            let mut runtime = match reusable_runtime(&existing, &target.application) {
+                Some(runtime) => {
+                    println!(
+                        "{}: reusing runtime {} [{}]",
+                        target.application, runtime.id, runtime.status
+                    );
+                    runtime.clone()
+                }
+                None => {
+                    let request = RuntimeRequest {
+                        template_id: target.remote.template.clone(),
+                        ttl_seconds: target.remote.ttl_seconds,
+                        labels,
+                    };
+                    // No Idempotency-Key: exkes stores keys permanently, so a
+                    // later deploy must be able to create a fresh runtime.
+                    let runtime = client.create_runtime(&workspace.id, &request, None)?;
+                    println!(
+                        "{}: created runtime {} [{}]",
+                        target.application, runtime.id, runtime.status
+                    );
+                    runtime
+                }
+            };
+            if !is_running_status(&runtime.status) {
+                runtime = client.start_runtime(&workspace.id, &runtime.id)?;
+                println!(
+                    "{}: start requested, now [{}]",
+                    target.application, runtime.status
+                );
+            }
+            deployed.push((
+                endpoint.clone(),
+                workspace.name.clone(),
+                workspace.id.clone(),
+                target.application.clone(),
+                runtime.id.clone(),
+                runtime.status.clone(),
+            ));
+        }
+    }
+    if dry_run {
+        println!("dry run: nothing was sent to exkes");
+        return Ok(());
+    }
+    write_remote_record(dir, &deployed)?;
+    velink_env::audit_log(
+        dir,
+        "deploy",
+        &format!("deployed {} application(s) to exkes", deployed.len()),
+    );
+    Ok(())
+}
+
+/// Remember the runtimes this workspace deployed so `velink status` can show
+/// them without calling exkes. Only ids and statuses are stored.
+fn write_remote_record(
+    dir: &Path,
+    deployed: &[(String, String, String, String, String, String)],
+) -> Result<(), CliError> {
+    let path = dir.join(".velink").join("remote.json");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut deployments = serde_json::Map::new();
+    for (endpoint, workspace_name, workspace_id, application, runtime_id, status) in deployed {
+        let key = format!("{endpoint}#{workspace_name}");
+        let entry = deployments.entry(key).or_insert_with(|| {
+            serde_json::json!({
+                "endpoint": endpoint,
+                "workspaceName": workspace_name,
+                "workspaceId": workspace_id,
+                "applications": {},
+            })
+        });
+        entry["applications"][application] = serde_json::json!({
+            "runtimeId": runtime_id,
+            "status": status,
+        });
+    }
+    let document = serde_json::json!({ "deployments": deployments });
+    let text = serde_json::to_string_pretty(&document)
+        .map_err(|error| CliError::Message(error.to_string()))?;
+    fs::write(&path, format!("{text}\n"))?;
+    Ok(())
+}
+
+/// `velink remote ...`: inspect and stop what `deploy` created. These are the
+/// only commands that talk to exkes, so `status` stays local and fast.
+fn remote(dir: &Path, command: RemoteCommand) -> Result<(), CliError> {
+    remote_with(
+        dir,
+        command,
+        &velink_runtime::remote::CurlTransport::from_env(),
+    )
+}
+
+fn remote_with<T: velink_runtime::remote::Transport>(
+    dir: &Path,
+    command: RemoteCommand,
+    transport: &T,
+) -> Result<(), CliError> {
+    use velink_runtime::remote::{ExkesClient, RemoteConfig};
+
+    let (application, all, node, action) = match command {
+        RemoteCommand::Status {
+            application,
+            all,
+            node,
+        } => (application, all, node, "status"),
+        RemoteCommand::Stop {
+            application,
+            all,
+            node,
+        } => (application, all, node, "stop"),
+        RemoteCommand::Delete {
+            application,
+            all,
+            node,
+        } => (application, all, node, "delete"),
+    };
+    let environment = Environment::load(dir)?;
+    let mut targets = remote_targets(&environment, application.as_deref(), all)?;
+    if targets.is_empty() {
+        println!("no remote applications");
+        return Ok(());
+    }
+    if let Some(node) = node {
+        for target in &mut targets {
+            target.remote.endpoint = node.clone();
+        }
+    }
+    let mut changed = 0;
+    for target in &targets {
+        let workspace_name = remote_workspace_name(&environment, &target.remote);
+        let client = ExkesClient::new(
+            RemoteConfig::new(&target.remote.endpoint),
+            transport.clone(),
+        );
+        let workspaces = client.find_workspaces(&workspace_name)?;
+        let Some(workspace) = workspaces
+            .into_iter()
+            .find(|workspace| workspace.reusable())
+        else {
+            println!(
+                "{}: no exkes workspace {workspace_name} at {}",
+                target.application, target.remote.endpoint
+            );
+            continue;
+        };
+        let runtimes = client.list_runtimes(&workspace.id)?;
+        let Some(runtime) = reusable_runtime(&runtimes, &target.application) else {
+            println!(
+                "{}: no runtime in exkes workspace {}",
+                target.application, workspace.name
+            );
+            continue;
+        };
+        match action {
+            "status" => println!(
+                "{}: {} [{}]{}",
+                target.application,
+                runtime.id,
+                runtime.status,
+                runtime
+                    .pod_name
+                    .as_deref()
+                    .map(|pod| format!(" pod={pod}"))
+                    .unwrap_or_default()
+            ),
+            "stop" => {
+                if matches!(runtime.status.as_str(), "STOPPED" | "STOPPING") {
+                    println!(
+                        "{}: already {} [{}]",
+                        target.application, runtime.status, runtime.id
+                    );
+                } else {
+                    let stopped = client.stop_runtime(&workspace.id, &runtime.id)?;
+                    println!(
+                        "{}: stop requested, now [{}] ({})",
+                        target.application, stopped.status, stopped.id
+                    );
+                    changed += 1;
+                }
+            }
+            _ => {
+                let deleted = client.delete_runtime(&workspace.id, &runtime.id)?;
+                println!(
+                    "{}: delete requested, now [{}] ({})",
+                    target.application, deleted.status, deleted.id
+                );
+                changed += 1;
+            }
+        }
+    }
+    if changed > 0 {
+        let verbs: Vec<&str> = targets
+            .iter()
+            .map(|target| target.application.as_str())
+            .collect();
+        velink_env::audit_log(
+            dir,
+            action,
+            &format!("{changed} remote runtime(s): {}", verbs.join(", ")),
+        );
+    }
     Ok(())
 }
 
@@ -1943,6 +2418,9 @@ fn status(dir: &Path, json: bool) -> Result<(), CliError> {
         if let Some(gui) = &application.gui {
             println!("  gui: {gui}");
         }
+        if let Some(remote) = &application.remote {
+            println!("  remote: {remote}");
+        }
         if application.running_known {
             if application.running.is_empty() {
                 println!("  running: none observed");
@@ -2035,6 +2513,7 @@ fn assemble_report(
                 data_digest: None,
                 env: Vec::new(),
                 gui: None,
+                remote: None,
             });
         // Remote execution state lives outside this machine (exkes). The
         // local container list says nothing about it, so a hybrid workspace
@@ -2080,6 +2559,17 @@ fn assemble_report(
                 for arg in &gui.args {
                     rendered.push(' ');
                     rendered.push_str(arg);
+                }
+                rendered
+            }),
+            // Declared exkes placement: endpoint + template are not secrets.
+            remote: locked.remote.as_ref().map(|remote| {
+                let mut rendered = format!("{} template={}", remote.endpoint, remote.template);
+                if let Some(workspace) = &remote.workspace {
+                    rendered.push_str(&format!(" workspace={workspace}"));
+                }
+                if let Some(ttl) = remote.ttl_seconds {
+                    rendered.push_str(&format!(" ttl={ttl}s"));
                 }
                 rendered
             }),
@@ -2181,6 +2671,14 @@ fn render_status_json(report: &StatusReport) -> String {
                 .unwrap_or_else(|| "null".to_owned())
         ));
         output.push_str(&format!(
+            "      \"remote\": {},\n",
+            application
+                .remote
+                .as_deref()
+                .map(|remote| format!("\"{}\"", escape_json(remote)))
+                .unwrap_or_else(|| "null".to_owned())
+        ));
+        output.push_str(&format!(
             "      \"running_known\": {},\n",
             application.running_known
         ));
@@ -2220,6 +2718,8 @@ struct StatusApp {
     env: Vec<String>,
     /// Declared host GUI program as `program args...`, when present.
     gui: Option<String>,
+    /// Declared exkes placement as `endpoint template=... workspace=...`.
+    remote: Option<String>,
 }
 
 fn short_digest(digest: &str) -> String {
@@ -3859,6 +4359,9 @@ metadata:
 spec:
   runtime:
     placement: remote
+    remote:
+      endpoint: https://exkes.test
+      template: tpl
   image:
     repository: docker.io/library/alpine
     digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
@@ -3940,6 +4443,221 @@ spec:
             .find(|application| application.name == "editor")
             .unwrap();
         assert!(editor.running_known);
+        assert_eq!(
+            remote.remote.as_deref(),
+            Some("https://exkes.test template=tpl")
+        );
+    }
+
+    // exkes stub: routes by method + path and records what it saw.
+    #[derive(Clone)]
+    struct ExkesStub {
+        seen: std::rc::Rc<std::cell::RefCell<Vec<velink_runtime::remote::HttpRequest>>>,
+    }
+
+    impl ExkesStub {
+        fn new() -> Self {
+            Self {
+                seen: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            }
+        }
+
+        fn seen(&self) -> Vec<velink_runtime::remote::HttpRequest> {
+            self.seen.borrow().clone()
+        }
+    }
+
+    impl velink_runtime::remote::Transport for ExkesStub {
+        fn send(
+            &self,
+            _config: &velink_runtime::remote::RemoteConfig,
+            request: &velink_runtime::remote::HttpRequest,
+        ) -> Result<velink_runtime::remote::HttpResponse, String> {
+            use velink_runtime::remote::HttpResponse;
+            self.seen.borrow_mut().push(request.clone());
+            let response = match (request.method, request.path.as_str()) {
+                ("GET", path) if path.starts_with("/v1/workspaces?name=") => HttpResponse {
+                    status: 200,
+                    body: r#"{"items":[],"total":0,"limit":50,"offset":0}"#.to_owned(),
+                },
+                ("POST", "/v1/workspaces") => HttpResponse {
+                    status: 202,
+                    body: r#"{"id":"ws-1","name":"hybrid","status":"CREATING"}"#.to_owned(),
+                },
+                ("GET", "/v1/workspaces/ws-1/runtimes?limit=200") => HttpResponse {
+                    status: 200,
+                    body: r#"{"items":[],"total":0,"limit":50,"offset":0}"#.to_owned(),
+                },
+                ("POST", "/v1/workspaces/ws-1/runtimes") => HttpResponse {
+                    status: 202,
+                    body: r#"{"id":"rt-1","status":"CREATING","templateId":"tpl","labels":{"velink.application":"remote-job"}}"#
+                        .to_owned(),
+                },
+                ("POST", "/v1/workspaces/ws-1/runtimes/rt-1/start") => HttpResponse {
+                    status: 202,
+                    body: r#"{"id":"rt-1","status":"STARTING","templateId":"tpl","labels":{"velink.application":"remote-job"}}"#
+                        .to_owned(),
+                },
+                (method, path) => {
+                    return Err(format!("unexpected {method} {path}"));
+                }
+            };
+            Ok(response)
+        }
+    }
+
+    fn remote_workspace() -> (tempfile::TempDir, ExkesStub) {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("hybrid".to_owned())).unwrap();
+        pin_editor(workspace.path());
+        add_remote_app(workspace.path());
+        lock(workspace.path()).unwrap();
+        (workspace, ExkesStub::new())
+    }
+
+    #[test]
+    fn deploy_dry_run_contacts_nothing() {
+        let (workspace, stub) = remote_workspace();
+        deploy_with(
+            workspace.path(),
+            Some("remote-job"),
+            false,
+            None,
+            true,
+            &stub,
+        )
+        .unwrap();
+        assert!(stub.seen().is_empty(), "{:?}", stub.seen());
+        assert!(!workspace.path().join(".velink/remote.json").exists());
+    }
+
+    #[test]
+    fn deploy_creates_starts_and_records_the_runtime() {
+        let (workspace, stub) = remote_workspace();
+        deploy_with(
+            workspace.path(),
+            Some("remote-job"),
+            false,
+            None,
+            false,
+            &stub,
+        )
+        .unwrap();
+
+        let seen = stub.seen();
+        let paths: Vec<&str> = seen.iter().map(|request| request.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/v1/workspaces?name=hybrid",
+                "/v1/workspaces",
+                "/v1/workspaces/ws-1/runtimes?limit=200",
+                "/v1/workspaces/ws-1/runtimes",
+                "/v1/workspaces/ws-1/runtimes/rt-1/start",
+            ]
+        );
+        // The runtime request names the template from the manifest.
+        let body = seen[3].body.as_deref().expect("body");
+        assert!(body.contains(r#""templateId":"tpl""#), "{body}");
+        assert!(
+            body.contains(r#""velink.application":"remote-job""#),
+            "{body}"
+        );
+
+        let record = std::fs::read_to_string(workspace.path().join(".velink/remote.json")).unwrap();
+        assert!(record.contains("\"rt-1\""), "{record}");
+        assert!(record.contains("\"workspaceId\": \"ws-1\""), "{record}");
+    }
+
+    #[test]
+    fn deploy_reuses_a_running_runtime() {
+        #[derive(Clone)]
+        struct Existing;
+        impl velink_runtime::remote::Transport for Existing {
+            fn send(
+                &self,
+                _config: &velink_runtime::remote::RemoteConfig,
+                request: &velink_runtime::remote::HttpRequest,
+            ) -> Result<velink_runtime::remote::HttpResponse, String> {
+                use velink_runtime::remote::HttpResponse;
+                let body = match (request.method, request.path.as_str()) {
+                    ("GET", "/v1/workspaces?name=hybrid") => {
+                        r#"{"items":[{"id":"ws-1","name":"hybrid","status":"READY"}]}"#
+                    }
+                    ("GET", "/v1/workspaces/ws-1/runtimes?limit=200") => {
+                        r#"{"items":[{"id":"rt-9","status":"RUNNING","labels":{"velink.application":"remote-job"}}]}"#
+                    }
+                    (method, path) => return Err(format!("unexpected {method} {path}")),
+                };
+                Ok(HttpResponse {
+                    status: 200,
+                    body: body.to_owned(),
+                })
+            }
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("hybrid".to_owned())).unwrap();
+        pin_editor(workspace.path());
+        add_remote_app(workspace.path());
+        lock(workspace.path()).unwrap();
+
+        deploy_with(workspace.path(), None, true, None, false, &Existing).unwrap();
+        let record = std::fs::read_to_string(workspace.path().join(".velink/remote.json")).unwrap();
+        assert!(record.contains("\"rt-9\""), "{record}");
+        assert!(record.contains("\"RUNNING\""), "{record}");
+    }
+
+    #[test]
+    fn deploy_rejects_a_non_remote_application() {
+        let (workspace, stub) = remote_workspace();
+        let error =
+            deploy_with(workspace.path(), Some("editor"), false, None, false, &stub).unwrap_err();
+        assert!(matches!(error, CliError::Message(_)), "{error:?}");
+        assert!(stub.seen().is_empty());
+    }
+
+    #[test]
+    fn remote_status_reports_the_runtime() {
+        #[derive(Clone)]
+        struct Running;
+        impl velink_runtime::remote::Transport for Running {
+            fn send(
+                &self,
+                _config: &velink_runtime::remote::RemoteConfig,
+                request: &velink_runtime::remote::HttpRequest,
+            ) -> Result<velink_runtime::remote::HttpResponse, String> {
+                use velink_runtime::remote::HttpResponse;
+                let body = match (request.method, request.path.as_str()) {
+                    ("GET", "/v1/workspaces?name=hybrid") => {
+                        r#"{"items":[{"id":"ws-1","name":"hybrid","status":"READY"}]}"#
+                    }
+                    ("GET", "/v1/workspaces/ws-1/runtimes?limit=200") => {
+                        r#"{"items":[{"id":"rt-9","status":"RUNNING","podName":"pod-9","labels":{"velink.application":"remote-job"}}]}"#
+                    }
+                    (method, path) => return Err(format!("unexpected {method} {path}")),
+                };
+                Ok(HttpResponse {
+                    status: 200,
+                    body: body.to_owned(),
+                })
+            }
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("hybrid".to_owned())).unwrap();
+        pin_editor(workspace.path());
+        add_remote_app(workspace.path());
+        lock(workspace.path()).unwrap();
+        remote_with(
+            workspace.path(),
+            RemoteCommand::Status {
+                application: Some("remote-job".to_owned()),
+                all: false,
+                node: None,
+            },
+            &Running,
+        )
+        .unwrap();
     }
 
     fn canned_running(editor_running: bool) -> Option<Vec<RunningContainer>> {

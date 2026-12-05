@@ -36,6 +36,19 @@ pub struct LockedGui {
     pub args: Vec<String>,
 }
 
+/// Declared exkes placement. Like `gui` this is a declaration of intent, not
+/// a value: the endpoint, workspace name and template are all non-secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockedRemote {
+    pub endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    pub template: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LockedApplication {
@@ -55,6 +68,9 @@ pub struct LockedApplication {
     /// rather than a reproducible artifact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gui: Option<LockedGui>,
+    /// Declared exkes placement (endpoint / workspace / template / TTL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<LockedRemote>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +124,8 @@ pub struct ResolvedApp {
     /// Declared host GUI program for `local-native` applications without
     /// a browser. Run through the compositor, not executed directly.
     pub gui: Option<crate::manifest::GuiSpec>,
+    /// Declared exkes placement for `remote` applications.
+    pub remote: Option<crate::manifest::RemoteSpec>,
     pub mounts: Vec<MountPlan>,
     pub read_only_root: bool,
     pub network: String,
@@ -332,6 +350,13 @@ impl Environment {
                         program: gui.program.clone(),
                         args: gui.args.clone(),
                     }),
+                    remote: loaded
+                        .manifest
+                        .spec
+                        .runtime
+                        .remote
+                        .as_ref()
+                        .map(locked_remote),
                 },
             );
             platform.get_or_insert_with(|| {
@@ -536,6 +561,42 @@ impl Environment {
                     field: "gui",
                     expected: Some(render(&expected_gui)),
                     actual: Some(render(&current_gui)),
+                    kind: DifferenceKind::Changed,
+                });
+            }
+            // Declared exkes placement. Also a declaration: a changed
+            // endpoint/template is drift the operator must see.
+            let current_remote = loaded
+                .manifest
+                .spec
+                .runtime
+                .remote
+                .as_ref()
+                .map(locked_remote);
+            let expected_remote = lock
+                .applications
+                .get(name)
+                .and_then(|locked| locked.remote.clone());
+            if expected_remote != current_remote {
+                let render = |remote: &Option<LockedRemote>| match remote {
+                    Some(remote) => {
+                        let workspace = remote
+                            .workspace
+                            .as_deref()
+                            .map(|value| format!(" workspace={value}"))
+                            .unwrap_or_default();
+                        format!(
+                            "{} template={}{workspace}",
+                            remote.endpoint, remote.template
+                        )
+                    }
+                    None => "<none>".to_owned(),
+                };
+                differences.push(Difference {
+                    application: name.clone(),
+                    field: "remote",
+                    expected: Some(render(&expected_remote)),
+                    actual: Some(render(&current_remote)),
                     kind: DifferenceKind::Changed,
                 });
             }
@@ -769,6 +830,7 @@ impl Environment {
             browser: spec.browser.clone(),
             url: spec.url.clone().unwrap_or_else(|| "about:blank".to_owned()),
             gui: spec.gui.clone(),
+            remote: spec.runtime.remote.clone(),
             mounts,
             read_only_root: spec.runtime.read_only_root_filesystem,
             network: spec.permissions.network.clone(),
@@ -1127,6 +1189,16 @@ fn describe_difference(difference: &Difference) -> String {
             "{}.{} carries a secret inline; use valueFrom.env or valueFrom.file",
             difference.application, difference.field
         ),
+    }
+}
+
+/// Lockfile view of a declared exkes placement.
+fn locked_remote(remote: &crate::manifest::RemoteSpec) -> LockedRemote {
+    LockedRemote {
+        endpoint: remote.endpoint.clone(),
+        workspace: remote.workspace.clone(),
+        template: remote.template.clone(),
+        ttl_seconds: remote.ttl_seconds,
     }
 }
 
@@ -1849,6 +1921,9 @@ metadata:
 spec:
   runtime:
     placement: remote
+    remote:
+      endpoint: https://exkes.test
+      template: tpl
   image:
     repository: docker.io/library/alpine
     digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
@@ -1971,6 +2046,77 @@ spec:
         fs::write(
             &workspace,
             text.replace("placement: auto", "placement: moon"),
+        )
+        .unwrap();
+        assert!(Environment::load(directory.path()).is_err());
+    }
+
+    #[test]
+    fn remote_placement_locks_and_detects_drift() {
+        let directory = tempfile::tempdir().unwrap();
+        write_hybrid_sample(directory.path());
+        let environment = Environment::load(directory.path()).unwrap();
+        let resolved = environment.resolve("remote-job").unwrap();
+        let remote = resolved.remote.expect("remote declaration");
+        assert_eq!(remote.endpoint, "https://exkes.test");
+        assert_eq!(remote.template, "tpl");
+
+        let lock = environment.computed_lock().unwrap();
+        environment.write_lock(&lock).unwrap();
+        let locked = lock.applications["remote-job"]
+            .remote
+            .as_ref()
+            .expect("locked remote");
+        assert_eq!(locked.endpoint, "https://exkes.test");
+        assert_eq!(locked.template, "tpl");
+        assert!(environment.verify(&lock, false).unwrap().is_empty());
+
+        // Changing the template is declaration drift, not silent.
+        let app = directory.path().join("applications/remote-job.yaml");
+        let text = fs::read_to_string(&app).unwrap();
+        fs::write(&app, text.replace("template: tpl", "template: tpl-v2")).unwrap();
+        let environment = Environment::load(directory.path()).unwrap();
+        let differences = environment.verify(&lock, false).unwrap();
+        assert!(
+            differences.iter().any(|difference| {
+                difference.application == "remote-job"
+                    && difference.field == "remote"
+                    && difference.kind == DifferenceKind::Changed
+            }),
+            "{differences:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_remote_declarations_are_rejected_at_load() {
+        let directory = tempfile::tempdir().unwrap();
+        write_hybrid_sample(directory.path());
+        let app = directory.path().join("applications/remote-job.yaml");
+        let valid = fs::read_to_string(&app).unwrap();
+
+        // Remote placement without any runtime.remote block.
+        fs::write(
+            &app,
+            valid.replace(
+                "    remote:\n      endpoint: https://exkes.test\n      template: tpl\n",
+                "",
+            ),
+        )
+        .unwrap();
+        assert!(Environment::load(directory.path()).is_err());
+
+        // A non-URL endpoint.
+        fs::write(
+            &app,
+            valid.replace("endpoint: https://exkes.test", "endpoint: exkes.test"),
+        )
+        .unwrap();
+        assert!(Environment::load(directory.path()).is_err());
+
+        // A zero TTL would expire immediately.
+        fs::write(
+            &app,
+            valid.replace("template: tpl", "template: tpl\n      ttlSeconds: 0"),
         )
         .unwrap();
         assert!(Environment::load(directory.path()).is_err());
