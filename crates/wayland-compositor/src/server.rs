@@ -129,6 +129,11 @@ struct State {
     /// surface state on commit, so keep a handle for deferred capture when a
     /// hidden window is shown again.
     last_buffers: HashMap<u64, wl_buffer::WlBuffer>,
+    /// X11 override-redirect windows. Their flag can arrive after the
+    /// wl_surface association, so remember it and convert on either event.
+    x11_override: HashSet<u32>,
+    /// Override-redirect surfaces whose parent is not registered yet.
+    pending_x11_popups: Vec<(WlSurface, X11Surface)>,
 }
 
 impl State {
@@ -352,7 +357,50 @@ impl State {
         if self.x11_windows.contains_key(&x11) {
             return;
         }
+        // Override-redirect windows are menus, tooltips and dropdowns. They
+        // are not toplevels: attach them to their transient parent as an
+        // overlay instead of giving them a tab. XWayland may associate the
+        // child before the parent, so keep it pending until the parent has a
+        // window entry.
+        if self.is_x11_override(&surface) {
+            match self.x11_popup_parent(&surface) {
+                Some(parent) => self.register_x11_popup(wl_surface, surface, parent),
+                None => self.pending_x11_popups.push((wl_surface, surface)),
+            }
+            return;
+        }
         let id = self.shared.open_window();
+        self.bind_x11_surface(wl_surface, surface, id);
+        self.flush_pending_x11_popups();
+    }
+
+    fn is_x11_override(&self, surface: &X11Surface) -> bool {
+        surface.is_override_redirect() || self.x11_override.contains(&surface.window_id())
+    }
+
+    /// Parent window for an X11 override-redirect window. Most menus set a
+    /// transient hint; tooltips often do not, so fall back to the focused
+    /// X11 toplevel.
+    fn x11_popup_parent(&self, surface: &X11Surface) -> Option<u64> {
+        surface
+            .is_transient_for()
+            .and_then(|parent| self.x11_windows.get(&parent).copied())
+            .or_else(|| {
+                self.focused_window
+                    .filter(|id| self.x11_surfaces.contains_key(id))
+            })
+    }
+
+    fn register_x11_popup(&mut self, wl_surface: WlSurface, surface: X11Surface, parent: u64) {
+        let (x, y) = self.x11_popup_offset(&surface, parent);
+        let Some(id) = self.shared.open_popup(parent, x, y) else {
+            return;
+        };
+        self.bind_x11_surface(wl_surface, surface, id);
+    }
+
+    fn bind_x11_surface(&mut self, wl_surface: WlSurface, surface: X11Surface, id: u64) {
+        let x11 = surface.window_id();
         self.shared.set_title(id, &surface.title());
         self.surfaces.insert(wl_surface.clone(), id);
         self.x11_windows.insert(x11, id);
@@ -374,6 +422,43 @@ impl State {
             }
         }
         self.capture_current(&wl_surface, id);
+    }
+
+    /// Try to attach override-redirect windows that arrived before their
+    /// parent. Repeats so nested submenus resolve in one pass.
+    fn flush_pending_x11_popups(&mut self) {
+        loop {
+            let mut progress = false;
+            let pending = std::mem::take(&mut self.pending_x11_popups);
+            for (wl_surface, surface) in pending {
+                if self.x11_windows.contains_key(&surface.window_id()) {
+                    progress = true;
+                    continue;
+                }
+                match self.x11_popup_parent(&surface) {
+                    Some(parent) => {
+                        self.register_x11_popup(wl_surface, surface, parent);
+                        progress = true;
+                    }
+                    None => self.pending_x11_popups.push((wl_surface, surface)),
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+
+    /// Position of an X11 override-redirect window relative to its parent.
+    fn x11_popup_offset(&self, surface: &X11Surface, parent: u64) -> (i32, i32) {
+        let geometry = surface.geometry();
+        match self.x11_surfaces.get(&parent) {
+            Some(parent) => {
+                let base = parent.geometry();
+                (geometry.loc.x - base.loc.x, geometry.loc.y - base.loc.y)
+            }
+            None => (geometry.loc.x, geometry.loc.y),
+        }
     }
 
     /// Copy a whole buffer into the window table.
@@ -481,6 +566,8 @@ impl State {
         self.x11_windows
             .retain(|_, window| !removed.contains(window));
         self.last_buffers.retain(|id, _| !removed.contains(id));
+        self.x11_override
+            .retain(|x11| self.x11_windows.contains_key(x11));
     }
 
     fn read_client_clipboard(&mut self) {
@@ -702,7 +789,9 @@ impl XwmHandler for State {
 
     fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
 
-    fn new_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
+    fn new_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.x11_override.insert(window.window_id());
+    }
 
     fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
         let id = self.x11_windows.get(&window.window_id()).copied();
@@ -717,7 +806,29 @@ impl XwmHandler for State {
         }
     }
 
-    fn mapped_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
+    fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.x11_override.insert(window.window_id());
+        // The association may have happened before the override flag was
+        // known. Convert the existing tab entry into a popup overlay.
+        let Some(id) = self.x11_windows.get(&window.window_id()).copied() else {
+            return;
+        };
+        if self.shared.is_popup(id) {
+            return;
+        }
+        let parent = window
+            .is_transient_for()
+            .and_then(|parent| self.x11_windows.get(&parent).copied())
+            .or_else(|| {
+                self.focused_window
+                    .filter(|id| self.x11_surfaces.contains_key(id))
+            });
+        if let Some(parent) = parent {
+            let (x, y) = self.x11_popup_offset(&window, parent);
+            self.shared.make_popup(id, parent, x, y);
+        }
+        self.flush_pending_x11_popups();
+    }
 
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
         if let Some(id) = self.x11_windows.get(&window.window_id()).copied() {
@@ -752,10 +863,23 @@ impl XwmHandler for State {
     fn configure_notify(
         &mut self,
         _xwm: XwmId,
-        _window: X11Surface,
+        window: X11Surface,
         _geometry: Rectangle<i32, smithay::utils::Logical>,
         _above: Option<u32>,
     ) {
+        if !window.is_override_redirect() {
+            return;
+        }
+        // Menus move themselves when the selection changes; keep the overlay
+        // offset in sync without giving them a toplevel.
+        let Some(id) = self.x11_windows.get(&window.window_id()).copied() else {
+            return;
+        };
+        let Some(parent) = self.shared.parent_of(id) else {
+            return;
+        };
+        let (x, y) = self.x11_popup_offset(&window, parent);
+        self.shared.move_popup(id, x, y);
     }
 
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
@@ -871,6 +995,8 @@ impl CompositorHandler for State {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.pending_x11_buffers.remove(surface);
+        self.pending_x11_popups
+            .retain(|(pending, _)| pending != surface);
         if let Some(id) = self.surfaces.remove(surface) {
             let removed = self.shared.remove_window(id);
             self.drop_windows(&removed);
@@ -1367,6 +1493,8 @@ fn run(
         pending_frame_callbacks: Vec::new(),
         hidden: HashSet::new(),
         last_buffers: HashMap::new(),
+        x11_override: HashSet::new(),
+        pending_x11_popups: Vec::new(),
     };
     let socket = match socket_name.as_deref() {
         Some(name) => ListeningSocket::bind(name),

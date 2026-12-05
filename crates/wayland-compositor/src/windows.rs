@@ -188,6 +188,29 @@ impl WindowTable {
         self.windows.get(&id)?.parent
     }
 
+    pub fn is_popup(&self, id: u64) -> bool {
+        self.windows.get(&id).is_some_and(|window| window.popup)
+    }
+
+    /// Re-target an already registered window as a popup child.
+    pub fn make_popup(&mut self, id: u64, parent: u64, x: i32, y: i32) -> bool {
+        if id == parent || !self.windows.contains_key(&parent) {
+            return false;
+        }
+        match self.windows.get_mut(&id) {
+            Some(window) if !window.popup => {
+                window.parent = Some(parent);
+                window.x = x;
+                window.y = y;
+                window.popup = true;
+                window.dialog = false;
+                window.modal = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn set_grabbed(&mut self, id: u64, grabbed: bool) -> bool {
         match self.windows.get_mut(&id) {
             Some(window) if window.popup => {
@@ -884,6 +907,17 @@ impl Shared {
 
     pub fn parent_of(&self, id: u64) -> Option<u64> {
         self.table.lock().expect("window table").parent_of(id)
+    }
+
+    pub fn is_popup(&self, id: u64) -> bool {
+        self.table.lock().expect("window table").is_popup(id)
+    }
+
+    pub fn make_popup(&self, id: u64, parent: u64, x: i32, y: i32) -> bool {
+        self.table
+            .lock()
+            .expect("window table")
+            .make_popup(id, parent, x, y)
     }
 
     pub fn set_title(&self, id: u64, title: &str) {

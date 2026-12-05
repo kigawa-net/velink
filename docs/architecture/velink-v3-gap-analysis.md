@@ -86,6 +86,11 @@
 >   マウント、`spec.env`、network 制限を GUI コンテナと同じ規則で `run -it` に渡す。
 >   Wayland Socket は渡さない。Terminal タブのコマンドはセッションに保存されるため、
 >   再起動時は同じ定義から再実行される。
+> - 追記（2026-12-06）: X11 の override-redirect ウィンドウ（メニュー・ツールチップ）を
+>   タブではなく親ウィンドウのポップアップとして重ねるようにした。XWayland は子を親より
+>   先に associate することがあるため、親の登録まで保留し、登録後にオフセットを確定する。
+>   親は透明ヒント（WM_TRANSIENT_FOR）、無ければフォーカス中の X11 ウィンドウを使う。
+>   検証: `tests/xwayland_popup.rs`（python-xlib でメニューを作成）。
 > - 追記（2026-12-05）: Hybrid（RT-14）の workspace 操作範囲。アプリ配置は
 >   明示 → Workspace の `spec.runtime.placement` 既定 → 宣言からの推定
 >   （browser/gui→local-native、image→local-container）の順で解決する。
@@ -178,7 +183,7 @@ Snap 版ブラウザは仮想ソケットに到達できないため明示的に
 | GPU Compositor | 🟡 | 最終合成は glow(OpenGL)。コンテンツは CPU の SHM コピー |
 | ウィンドウ単位の描画 | ✅ | ウィンドウごとのテクスチャ。クライアントの damage 領域だけを転送し、非表示ウィンドウは更新を止める |
 | 複数ウィンドウ・タブ | ✅ | タブ、Split View（入れ子可）、ポップアップ |
-| ポップアップ・ダイアログ | ✅ | xdg_popup の親子・オフセット・グラブに加え、xdg-dialog の modal と親付き toplevel を親タブ上の中央オーバーレイとして表示。Modal 中は背後の入力を遮断 |
+| ポップアップ・ダイアログ | ✅ | xdg_popup の親子・オフセット・グラブに加え、xdg-dialog の modal と親付き toplevel を親タブ上の中央オーバーレイとして表示。Modal 中は背後の入力を遮断。X11 の override-redirect（メニュー・ツールチップ）も親ウィンドウに重ねる |
 | キーボード・マウス | ✅ | evdev キーコード、修飾キー、ポインタ、ホイール |
 | タッチ | 🟡 | IPC `Touch` → compositor の `wl_touch` 転送を実装。実機確認は残る |
 | IME | ✅ | egui の IME イベントを text-input プロトコルで転送（実ブラウザ確認は残る） |

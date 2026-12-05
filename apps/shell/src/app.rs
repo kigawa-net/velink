@@ -2314,7 +2314,7 @@ impl Shell {
             windows.iter().map(|window| (window.id, window)).collect();
         for window in &windows {
             live.insert(window.id);
-            if !window.popup {
+            if !window.popup || !window.mapped {
                 continue;
             } // Flatten nested popups (submenus) onto the owning toplevel.
             let mut x = window.x;
