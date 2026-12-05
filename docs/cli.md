@@ -298,6 +298,9 @@ velink deploy editor --dry-run
 - Runtime の作成には `Idempotency-Key` を付けない（exkes はキーを永続するため、後の
   `deploy` で新しい Runtime を作れなくなる）。Workspace 作成だけ固定キーを使う
 - 作成・起動した Runtime の id と状態を `.velink/remote.json` に記録する（値は id と状態のみ）
+- 新しい exkes Workspace は最初 `CREATING`（placement 未検証）で、その間の Runtime 作成は
+  409 になる。`deploy` はこれを検出して「Workspace が READY になったら再実行」と案内する
+  （自動待機はしない）
 
 ```sh
 velink remote status editor

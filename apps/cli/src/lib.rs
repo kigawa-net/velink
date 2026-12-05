@@ -1175,7 +1175,17 @@ fn deploy_with<T: velink_runtime::remote::Transport>(
                     };
                     // No Idempotency-Key: exkes stores keys permanently, so a
                     // later deploy must be able to create a fresh runtime.
-                    let runtime = client.create_runtime(&workspace.id, &request, None)?;
+                    let runtime = match client.create_runtime(&workspace.id, &request, None) {
+                        Ok(runtime) => runtime,
+                        Err(error) if error.is_workspace_not_ready() => {
+                            return Err(CliError::Message(format!(
+                                "{endpoint}: exkes workspace {workspace_name} is still being \
+                                 prepared (status {}) — run `velink deploy` again once it is READY",
+                                workspace.status
+                            )));
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
                     println!(
                         "{}: created runtime {} [{}]",
                         target.application, runtime.id, runtime.status

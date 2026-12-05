@@ -191,6 +191,19 @@ impl std::fmt::Display for RemoteError {
     }
 }
 
+impl RemoteError {
+    /// A Workspace that exkes has not finished placing yet. exkes wants the
+    /// controller to observe READY + VERIFIED before a runtime may attach, so
+    /// the actionable advice is "retry shortly", not "fix the manifest".
+    pub fn is_workspace_not_ready(&self) -> bool {
+        matches!(
+            self,
+            Self::Api { status: 409, message }
+                if message.contains("placement is not verified")
+        )
+    }
+}
+
 impl std::error::Error for RemoteError {}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -596,6 +609,25 @@ mod tests {
             }
             other => panic!("unexpected error: {other}"),
         }
+    }
+
+    #[test]
+    fn only_placement_conflicts_count_as_workspace_not_ready() {
+        let not_ready = RemoteError::Api {
+            status: 409,
+            message: "workspace placement is not verified (CONFLICT)".to_owned(),
+        };
+        assert!(not_ready.is_workspace_not_ready());
+        let other_conflict = RemoteError::Api {
+            status: 409,
+            message: "workspace name already in use (CONFLICT)".to_owned(),
+        };
+        assert!(!other_conflict.is_workspace_not_ready());
+        let wrong_status = RemoteError::Api {
+            status: 500,
+            message: "workspace placement is not verified".to_owned(),
+        };
+        assert!(!wrong_status.is_workspace_not_ready());
     }
 
     #[test]
