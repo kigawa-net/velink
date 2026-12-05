@@ -128,11 +128,9 @@ impl TerminalState {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         match &mut self.backend {
             TerminalBackend::Local(pty) => pty.write(bytes),
-            TerminalBackend::Remote(connection) => {
-                connection
-                    .send_input(&String::from_utf8_lossy(bytes))
-                    .map_err(std::io::Error::other)
-            }
+            TerminalBackend::Remote(connection) => connection
+                .send_input(&String::from_utf8_lossy(bytes))
+                .map_err(std::io::Error::other),
         }
     }
 
@@ -471,8 +469,7 @@ impl Shell {
         environment_root: &str,
         application: &str,
     ) -> Result<(), String> {
-        let connection =
-            environment_remote_terminal(Path::new(environment_root), application)?;
+        let connection = environment_remote_terminal(Path::new(environment_root), application)?;
         let mut state = TerminalState {
             backend: TerminalBackend::Remote(connection),
             parser: VtParser::new(),
@@ -4356,7 +4353,10 @@ fn environment_remote_terminal(
     let workspaces = client
         .find_workspaces(&workspace_name)
         .map_err(|error| format!("{application}: {error}"))?;
-    let Some(workspace) = workspaces.into_iter().find(|workspace| workspace.reusable()) else {
+    let Some(workspace) = workspaces
+        .into_iter()
+        .find(|workspace| workspace.reusable())
+    else {
         return Err(format!(
             "{application}: no exkes workspace {workspace_name} at {}",
             remote.endpoint
@@ -5083,6 +5083,37 @@ mod tests {
             dialog: false,
             modal: false,
         }
+    }
+
+    #[test]
+    fn remote_placement_is_detected_from_the_manifest() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(directory.path().join("applications")).unwrap();
+        std::fs::write(
+            directory.path().join("workspace.yaml"),
+            "apiVersion: velink.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: tab\nspec:\n  applications:\n    - ref: applications/job.yaml\n    - ref: applications/editor.yaml\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("applications/job.yaml"),
+            "apiVersion: velink.io/v1alpha1\nkind: Application\nmetadata:\n  name: job\nspec:\n  runtime:\n    placement: remote\n    remote:\n      endpoint: https://exkes.test\n      template: tpl\n  image:\n    repository: x\n    digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("applications/editor.yaml"),
+            "apiVersion: velink.io/v1alpha1\nkind: Application\nmetadata:\n  name: editor\nspec:\n  runtime:\n    placement: local-container\n  image:\n    repository: x\n    digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n",
+        )
+        .unwrap();
+
+        assert!(is_remote_application(directory.path(), "job"));
+        assert!(!is_remote_application(directory.path(), "editor"));
+        // Unknown applications and unreadable workspaces fall through to the
+        // existing launch paths, which report the real error.
+        assert!(!is_remote_application(directory.path(), "missing"));
+        assert!(!is_remote_application(
+            &directory.path().join("nope"),
+            "job"
+        ));
     }
 
     #[test]

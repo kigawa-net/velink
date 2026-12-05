@@ -114,13 +114,25 @@ pub struct ResourcesSpec {
     pub memory: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DisplaySpec {
     #[serde(default = "default_protocol")]
     pub protocol: String,
     #[serde(default = "default_display_mode")]
     pub mode: String,
+}
+
+/// Not `derive(Default)`: that would yield empty strings instead of the
+/// documented defaults (`wayland` / `window`), so `resolved.display.mode`
+/// would silently disagree with a manifest that omits `display`.
+impl Default for DisplaySpec {
+    fn default() -> Self {
+        Self {
+            protocol: default_protocol(),
+            mode: default_display_mode(),
+        }
+    }
 }
 
 fn default_protocol() -> String {
