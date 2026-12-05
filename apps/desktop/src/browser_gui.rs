@@ -153,17 +153,19 @@ struct AppRow {
 
 /// How an application is presented, per the user's mental model:
 /// desktop applications containerized and streamed over VNC, remote hosts,
-/// or plain URLs.
+/// plain URLs, or headless containers used from a terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum AppKind {
-    /// A desktop app in a container (`local-container`, or `remote` with a
-    /// VNC display): connects with `vnc://`.
+    /// A desktop app in a container (`display.mode: vnc`): connects with
+    /// `vnc://` and the port is published on loopback.
     Desktop,
     /// A browser-backed app: opens a URL.
     Web,
     /// A host GUI program (compositor display), not remotely reachable from
     /// the desktop app yet.
     HostGui,
+    /// A headless container (terminal/service): Run and Logs only.
+    Container,
 }
 
 impl AppKind {
@@ -172,19 +174,25 @@ impl AppKind {
             Self::Desktop => "Desktop app (VNC)",
             Self::Web => "Web",
             Self::HostGui => "Host GUI",
+            Self::Container => "Container (terminal)",
         }
     }
 }
 
-fn classify(runtime: &str, browser: Option<&str>, gui: bool) -> AppKind {
+/// Containerized desktop apps declare `spec.display.mode: vnc`; everything
+/// else in a container is a headless terminal/service.
+fn classify(runtime: &str, browser: Option<&str>, gui: bool, display_mode: &str) -> AppKind {
     if browser.is_some() {
         return AppKind::Web;
     }
     if gui {
         return AppKind::HostGui;
     }
-    if runtime == "local-container" || runtime == "remote" {
+    if display_mode == "vnc" {
         return AppKind::Desktop;
+    }
+    if runtime == "local-container" || runtime == "remote" {
+        return AppKind::Container;
     }
     AppKind::HostGui
 }
@@ -201,6 +209,7 @@ fn summarize(status: &ContainersStatus) -> StatusSnapshot {
                 &application.runtime,
                 application.browser.as_deref(),
                 application.gui,
+                &application.display_mode,
             );
             let state = if application.drifted {
                 "drifted".to_owned()
@@ -212,8 +221,8 @@ fn summarize(status: &ContainersStatus) -> StatusSnapshot {
                 } else {
                     "running".to_owned()
                 }
-            } else if kind == AppKind::Desktop {
-                // Remote desktop apps run on exkes; deploy/stop manage them.
+            } else if application.runtime == "remote" {
+                // Remote apps run on exkes; deploy/stop manage them.
                 "remote (deploy)".to_owned()
             } else {
                 "ok".to_owned()
@@ -1215,12 +1224,15 @@ fn pick_folder() -> Option<String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let script = "Add-Type -AssemblyName System.Windows.Forms; \
+        // `-Sta` is required by the WinForms dialog; UTF-8 output keeps
+        // non-ASCII paths (Japanese user names) intact.
+        let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+            Add-Type -AssemblyName System.Windows.Forms; \
             $dialog = New-Object System.Windows.Forms.FolderBrowserDialog; \
-            $dialog.Description = 'Choose a velink workspace folder'; \
+            $dialog.Description = 'velink workspace folder'; \
             if ($dialog.ShowDialog() -eq 'OK') { $dialog.SelectedPath }";
         let output = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Sta", "-NonInteractive", "-Command", script])
+            .args(["-NoProfile", "-Sta", "-Command", script])
             .output()
             .ok()?;
         if !output.status.success() {
@@ -1344,6 +1356,7 @@ mod tests {
             browser: None,
             gui: false,
             remote: None,
+            display_mode: "window".into(),
             target: None,
             drifted,
             running,
@@ -1389,6 +1402,26 @@ mod tests {
         assert_eq!(state("browser"), "ok");
         assert_eq!(state("drifted"), "drifted");
         assert_eq!(state("nocli"), "unknown (no container CLI)");
+    }
+
+    #[test]
+    fn only_vnc_displays_are_desktop_apps() {
+        let mut terminal = app("term", "local-container", false, Vec::new(), true);
+        terminal.display_mode = "window".into();
+        let mut desktop = app("desk", "local-container", false, Vec::new(), true);
+        desktop.display_mode = "vnc".into();
+        desktop.target = Some("vnc://127.0.0.1:5901".into());
+        let snapshot = summarize(&status(vec![terminal, desktop]));
+        let kind = |name: &str| {
+            snapshot
+                .applications
+                .iter()
+                .find(|app| app.name == name)
+                .unwrap()
+                .kind
+        };
+        assert_eq!(kind("term"), AppKind::Container);
+        assert_eq!(kind("desk"), AppKind::Desktop);
     }
 
     #[test]

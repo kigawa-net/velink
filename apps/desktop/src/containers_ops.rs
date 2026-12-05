@@ -30,6 +30,9 @@ pub struct AppStatus {
     pub gui: bool,
     /// Declared exkes endpoint (`runtime.remote.endpoint`), if remote.
     pub remote: Option<String>,
+    /// Declared display mode (`spec.display.mode`): `vnc` marks a
+    /// containerized desktop app.
+    pub display_mode: String,
     /// Address to connect to, when the app is reachable from the desktop app.
     pub target: Option<String>,
     pub drifted: bool,
@@ -91,6 +94,7 @@ pub fn load_status(dir: &Path) -> OpsResult<ContainersStatus> {
                 .remote
                 .as_ref()
                 .map(|remote| remote.endpoint.clone()),
+            display_mode: resolved.display.mode.clone(),
             target: connect_target(&resolved),
             drifted: drifted.contains(name),
             running: running_names,
@@ -121,46 +125,39 @@ pub fn load_status(dir: &Path) -> OpsResult<ContainersStatus> {
 /// Where the desktop app can connect for an application:
 ///
 /// - browser apps open their declared `url`;
-/// - container desktop apps are reached over VNC on the published port
-///   (`VELINK_CONTAINER_VNC_PORT`, default 5900), the documented way to view
-///   them from outside (see docs/remote-desktop.md);
-/// - remote desktop apps use their exkes display when declared, otherwise
-///   they are not reachable from here.
+/// - containerized desktop apps (`display.mode: vnc`) are reached over VNC at
+///   the declared address (the port is published on loopback by `run`);
+/// - remote apps use their declared `url`, or `VELINK_REMOTE_DISPLAY_HOST`;
+/// - headless containers and host GUI apps have no address.
 fn connect_target(resolved: &velink_env::ResolvedApp) -> Option<String> {
+    let web = |url: &str| {
+        (url.starts_with("http://") || url.starts_with("https://")).then(|| url.to_owned())
+    };
     if resolved.browser.is_some() {
-        if resolved.url.starts_with("http://") || resolved.url.starts_with("https://") {
-            return Some(resolved.url.clone());
-        }
-        return None;
+        return web(&resolved.url);
     }
     if resolved.gui.is_some() {
         return None;
     }
-    // A declared display address wins: `url: vnc://…` for a containerized
-    // desktop app, or a browser URL for a web app.
-    if resolved.url.starts_with("vnc://")
-        || resolved.url.starts_with("ws://")
-        || resolved.url.starts_with("wss://")
-        || resolved.url.starts_with("http://")
-        || resolved.url.starts_with("https://")
-    {
-        // An explicit `vnc://127.0.0.1:5901` is published as-is; a bare
-        // `vnc://host` keeps its declared host.
-        return Some(resolved.url.clone());
+    if resolved.display.mode == "vnc" {
+        if resolved.url.starts_with("vnc://") {
+            return Some(resolved.url.clone());
+        }
+        let port = std::env::var("VELINK_CONTAINER_VNC_PORT")
+            .ok()
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|port| *port > 0)
+            .unwrap_or(5900);
+        return Some(format!("vnc://127.0.0.1:{port}"));
     }
     match resolved.runtime {
-        RuntimePlacement::LocalContainer => {
-            let port = std::env::var("VELINK_CONTAINER_VNC_PORT")
+        RuntimePlacement::Remote => web(&resolved.url).or_else(|| {
+            std::env::var("VELINK_REMOTE_DISPLAY_HOST")
                 .ok()
-                .and_then(|value| value.parse::<u16>().ok())
-                .unwrap_or(5900);
-            Some(format!("vnc://127.0.0.1:{port}"))
-        }
-        RuntimePlacement::Remote => std::env::var("VELINK_REMOTE_DISPLAY_HOST")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .map(|host| format!("vnc://{host}")),
-        _ => None,
+                .filter(|host| !host.is_empty())
+                .map(|host| format!("vnc://{host}"))
+        }),
+        RuntimePlacement::LocalContainer | RuntimePlacement::LocalNative => None,
     }
 }
 

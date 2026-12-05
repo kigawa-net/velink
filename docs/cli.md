@@ -531,9 +531,11 @@ compositor の起動方法を示して終了します。
 **Browse…**（macOS / Windows は OS 標準ダイアログ、Linux は zenity / kdialog が
 あれば利用可）でも選択できます。Workspace でないフォルダでは案内が表示されます。
 アプリケーションの一覧と状態表示、`Lock` / `Apply`、`Run` / `Stop` / `Logs` を
-備えます。一覧の `Kind` は用途別に **Desktop app (VNC)** / **Web** / **Host GUI** を
-示し、到達可能なアプリには **Connect** が出ます。**Connect** は Remote タブと同じ
-ビューアを開くので、一覧と接続が 1 つの流れになります。
+備えます。一覧の `Kind` は用途別に **Desktop app (VNC)** / **Web** / **Host GUI** /
+**Container (terminal)** を示し、到達可能なアプリには **Connect** が出ます。**Connect** は
+Remote タブと同じビューアを開くので、一覧と接続が 1 つの流れになります。
+`Desktop app (VNC)` は `spec.display.mode: vnc` を宣言したコンテナだけで、
+それ以外のコンテナは `Container (terminal)`（Run / Logs のみ）です。
 **＋ Register** で新しいアプリを登録できます（名前と種類、URL / イメージ /
 コマンドを入力すると `applications/<name>.yaml` を作成し
 `workspace.yaml` に追加。コメント等の書式は保持されます）。
