@@ -318,6 +318,24 @@ remote は unknown 表示のまま）。`stop` は exkes が非同期に確定�
 ときだけ `Authorization: Bearer` を付けます（将来の互換用）。HTTP は `curl`
 （`VELINK_CURL_BIN` で差し替え可）で行います。
 
+### 5e. リモートランタイムの端末
+
+exkes の terminal gateway 経由で、デプロイ済み Runtime のシェルに入れます。
+
+```sh
+velink remote shell editor
+velink remote shell editor --command "uname -a"
+velink remote shell editor --cols 120 --rows 40
+```
+
+- Runtime が RUNNING であることが必要です（それ以外は待つよう案内します）
+- `POST /v1/runtimes/{id}/terminal-sessions` で単回使用トークンを発行し、gateway の
+  `/v1/terminal` へ最初のフレームで認証します（URL・ヘッダにトークンを載せない）
+- 入力・出力は JSON フレーム（`input` / `output` / `resize` / `exit` / `error`）。
+  この層は `velink-runtime::terminal` にあり、将来の端末タブも同じ実装を使います
+- `--command` はコマンドを送って出力を表示し、シェル終了で戻ります
+- 接続と実行は監査ログ（`remote-shell`）に残ります。トークンと入出力の内容は残しません
+
 ### 6. スナップショット
 
 ```sh

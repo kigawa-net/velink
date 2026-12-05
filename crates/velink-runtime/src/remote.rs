@@ -267,6 +267,18 @@ pub struct Runtime {
     pub labels: BTreeMap<String, String>,
 }
 
+/// `POST /v1/runtimes/{id}/terminal-sessions` response.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalSessionResponse {
+    pub id: String,
+    pub runtime_id: String,
+    pub token: String,
+    /// Absolute expiry; the gateway enforces it.
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct RuntimeList {
     pub items: Vec<Runtime>,
@@ -460,6 +472,56 @@ impl<T: Transport> ExkesClient<T> {
         serde_json::from_str::<Runtime>(&response)
             .map_err(|error| RemoteError::Parse(error.to_string()))
     }
+
+    /// Issue a single-use terminal session token. This is the only credential
+    /// the gateway accepts, and only as the first WebSocket frame.
+    pub fn create_terminal_session(
+        &self,
+        runtime_id: &str,
+    ) -> Result<TerminalSessionResponse, RemoteError> {
+        let path = format!(
+            "/v1/runtimes/{}/terminal-sessions",
+            percent_encode(runtime_id)
+        );
+        let response = self.send("POST", path, None, None)?;
+        serde_json::from_str::<TerminalSessionResponse>(&response)
+            .map_err(|error| RemoteError::Parse(error.to_string()))
+    }
+}
+
+/// The terminal gateway WebSocket endpoint for an exkes API base URL.
+///
+/// The gateway is a separate service from the API. Operators can point it
+/// elsewhere with `VELINK_EXKES_GATEWAY` (for example a port-forward); the
+/// default assumes it shares the API's host at `/v1/terminal`, which is what
+/// a single ingress route would expose.
+pub fn terminal_gateway_url(endpoint: &str) -> String {
+    if let Ok(url) = std::env::var("VELINK_EXKES_GATEWAY") {
+        let trimmed = url.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            // Accept http(s) for convenience; WebSocket needs ws(s).
+            let base = if let Some(rest) = trimmed.strip_prefix("https://") {
+                format!("wss://{rest}")
+            } else if let Some(rest) = trimmed.strip_prefix("http://") {
+                format!("ws://{rest}")
+            } else {
+                trimmed.to_owned()
+            };
+            return if base.ends_with("/v1/terminal") {
+                base
+            } else {
+                format!("{base}/v1/terminal")
+            };
+        }
+    }
+    let trimmed = endpoint.trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}/v1/terminal")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{rest}/v1/terminal")
+    } else {
+        format!("{trimmed}/v1/terminal")
+    }
 }
 
 /// Percent-encode a path segment or query value. Only unreserved characters
@@ -482,7 +544,6 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
-
     /// Records requests and returns canned responses in order.
     #[derive(Clone)]
     struct Stub {
@@ -674,6 +735,41 @@ mod tests {
             config.url("/v1/workspaces"),
             "https://exkes.test/v1/workspaces"
         );
+    }
+
+    #[test]
+    fn terminal_gateway_url_maps_the_scheme() {
+        // The env override is process-global; keep this test scoped to the
+        // default mapping.
+        assert!(std::env::var_os("VELINK_EXKES_GATEWAY").is_none());
+        assert_eq!(
+            terminal_gateway_url("https://exkes.kigawa.net"),
+            "wss://exkes.kigawa.net/v1/terminal"
+        );
+        assert_eq!(
+            terminal_gateway_url("https://exkes.kigawa.net/"),
+            "wss://exkes.kigawa.net/v1/terminal"
+        );
+        assert_eq!(
+            terminal_gateway_url("http://127.0.0.1:18080"),
+            "ws://127.0.0.1:18080/v1/terminal"
+        );
+    }
+
+    #[test]
+    fn terminal_session_is_issued_per_runtime() {
+        let client = client(vec![HttpResponse {
+            status: 201,
+            body: r#"{"id":"s1","runtimeId":"rt-1","status":"ISSUED","token":"tok-123","issuedAt":"2026-12-06T00:00:00Z","expiresAt":"2026-12-06T00:05:00Z"}"#
+                .to_owned(),
+        }]);
+        let issued = client.create_terminal_session("rt-1").expect("issue");
+        assert_eq!(issued.token, "tok-123");
+        assert_eq!(issued.runtime_id, "rt-1");
+        let seen = client.transport.seen();
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(seen[0].path, "/v1/runtimes/rt-1/terminal-sessions");
+        assert!(seen[0].body.is_none());
     }
 
     #[test]

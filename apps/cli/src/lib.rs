@@ -261,6 +261,23 @@ pub enum RemoteCommand {
         #[arg(long)]
         node: Option<String>,
     },
+    /// Open an interactive terminal on a deployed runtime.
+    Shell {
+        /// Application whose runtime to enter. Omitted with `--all` when
+        /// exactly one remote application exists.
+        application: Option<String>,
+        /// exkes API base URL. Defaults to runtime.remote.endpoint.
+        #[arg(long)]
+        node: Option<String>,
+        /// Terminal size.
+        #[arg(long, default_value_t = 80)]
+        cols: u16,
+        #[arg(long, default_value_t = 24)]
+        rows: u16,
+        /// Connect, run the command, then exit. Reads stdin only if piped.
+        #[arg(long)]
+        command: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -317,6 +334,12 @@ impl From<io::Error> for CliError {
 
 impl From<velink_runtime::remote::RemoteError> for CliError {
     fn from(error: velink_runtime::remote::RemoteError) -> Self {
+        Self::Message(error.to_string())
+    }
+}
+
+impl From<velink_runtime::terminal::TerminalError> for CliError {
+    fn from(error: velink_runtime::terminal::TerminalError) -> Self {
         Self::Message(error.to_string())
     }
 }
@@ -1404,6 +1427,22 @@ fn remote_with<T: velink_runtime::remote::Transport>(
             all,
             node,
         } => (application, all, node, "delete"),
+        RemoteCommand::Shell {
+            application,
+            node,
+            cols,
+            rows,
+            command,
+        } => {
+            return remote_shell(
+                dir,
+                application.as_deref(),
+                node.as_deref(),
+                cols,
+                rows,
+                command.as_deref(),
+            );
+        }
     };
     let environment = Environment::load(dir)?;
     let mut targets = remote_targets(&environment, application.as_deref(), all)?;
@@ -1491,6 +1530,85 @@ fn remote_with<T: velink_runtime::remote::Transport>(
         );
     }
     Ok(())
+}
+
+/// `velink remote shell`: open a terminal on a deployed runtime.
+///
+/// exkes issues a single-use token; the gateway relays the WebSocket to the
+/// runtime agent. This is the first working path from Velink into a remote
+/// runtime (screen transport is still VDSP work).
+fn remote_shell(
+    dir: &Path,
+    application: Option<&str>,
+    node: Option<&str>,
+    cols: u16,
+    rows: u16,
+    command: Option<&str>,
+) -> Result<(), CliError> {
+    use velink_runtime::remote::{ExkesClient, RemoteConfig};
+    use velink_runtime::terminal;
+
+    let environment = Environment::load(dir)?;
+    let mut targets = remote_targets(&environment, application, false)?;
+    if targets.len() != 1 {
+        return Err(CliError::Message(
+            "specify one remote application to open a shell on".to_owned(),
+        ));
+    }
+    let mut target = targets.remove(0);
+    if let Some(node) = node {
+        target.remote.endpoint = node.to_owned();
+    }
+    let workspace_name = remote_workspace_name(&environment, &target.remote);
+    let client = ExkesClient::new(
+        RemoteConfig::new(&target.remote.endpoint),
+        velink_runtime::remote::CurlTransport::from_env(),
+    );
+    let workspaces = client.find_workspaces(&workspace_name)?;
+    let Some(workspace) = workspaces
+        .into_iter()
+        .find(|workspace| workspace.reusable())
+    else {
+        return Err(CliError::Message(format!(
+            "{}: no exkes workspace {workspace_name} at {}",
+            target.application, target.remote.endpoint
+        )));
+    };
+    let runtimes = client.list_runtimes(&workspace.id)?;
+    let Some(runtime) = reusable_runtime(&runtimes, &target.application) else {
+        return Err(CliError::Message(format!(
+            "{}: no runtime in exkes workspace {}; run `velink deploy {}` first",
+            target.application, workspace.name, target.application
+        )));
+    };
+    if runtime.status != "RUNNING" {
+        return Err(CliError::Message(format!(
+            "{}: runtime {} is {}; wait for RUNNING before opening a shell",
+            target.application, runtime.id, runtime.status
+        )));
+    }
+
+    let issued = client.create_terminal_session(&runtime.id)?;
+    let session = terminal::TerminalSession {
+        token: issued.token,
+        expires_in_secs: None,
+    };
+    let gateway = velink_runtime::remote::terminal_gateway_url(&target.remote.endpoint);
+    let connection = terminal::connect(&gateway, &session, (cols, rows))?;
+    let code = terminal::run_once(&connection, command, std::time::Duration::from_millis(10))?;
+    velink_env::audit_log(
+        dir,
+        "remote-shell",
+        &format!("{} runtime {}", target.application, runtime.id),
+    );
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(CliError::Message(format!(
+            "{}: remote shell exited with {code}",
+            target.application
+        )))
+    }
 }
 
 fn with_wayland(spec: LaunchSpec) -> LaunchSpec {
@@ -4616,9 +4734,8 @@ spec:
             let response = match (request.method, request.path.as_str()) {
                 ("GET", path) if path.starts_with("/v1/workspaces?name=") => HttpResponse {
                     status: 200,
-                    body: format!(
-                        r#"{{"items":[{{"id":"ws-1","name":"hybrid","status":"READY","placementState":"VERIFIED"}}],"total":1,"limit":50,"offset":0}}"#
-                    ),
+                    body: r#"{"items":[{"id":"ws-1","name":"hybrid","status":"READY","placementState":"VERIFIED"}],"total":1,"limit":50,"offset":0}"#
+                        .to_owned(),
                 },
                 ("POST", "/v1/workspaces") => HttpResponse {
                     status: 202,

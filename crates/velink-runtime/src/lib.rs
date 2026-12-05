@@ -12,6 +12,7 @@
 
 pub mod container;
 pub mod remote;
+pub mod terminal;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -20,6 +21,7 @@ use velink_core::{BrowserKind, BrowserLaunch, BrowserProcess, launch_local_brows
 
 pub use container::{ContainerConfig, ContainerRuntime};
 pub use remote::{ExkesClient, RemoteConfig, RuntimeRequest};
+pub use terminal::{AgentFrame, TerminalConnection, TerminalError, TerminalEvent, TerminalSession};
 
 /// Where an application is executed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
