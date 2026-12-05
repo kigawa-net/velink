@@ -72,15 +72,89 @@ struct ClosedTab {
     index: usize,
 }
 
-/// Live state for one terminal tab: the PTY process, the incremental VT
-/// parser and the screen model. Dropped when the tab closes; the child
-/// process is terminated with it.
+/// Where a terminal tab reads and writes.
+enum TerminalBackend {
+    /// A local process on a PTY.
+    Local(PtySession),
+    /// An exkes runtime relayed through the terminal gateway.
+    Remote(velink_runtime::TerminalConnection),
+}
+
+/// Live state for one terminal tab: the backend, the incremental VT parser
+/// and the screen model. Dropped when the tab closes; a local child is
+/// terminated with it and a remote session is closed politely.
 struct TerminalState {
-    pty: PtySession,
+    backend: TerminalBackend,
     parser: VtParser,
     screen: TermScreen,
     /// Uncommitted IME composition, drawn at the cursor while composing.
     preedit: String,
+    /// Set once a remote session reported exit/close.
+    finished: bool,
+}
+
+impl TerminalState {
+    fn read(&mut self) -> Vec<u8> {
+        match &mut self.backend {
+            TerminalBackend::Local(pty) => pty.read().unwrap_or_default(),
+            TerminalBackend::Remote(connection) => {
+                let mut bytes = Vec::new();
+                while let Ok(Some(event)) = connection.try_next() {
+                    match event {
+                        velink_runtime::TerminalEvent::Output(data) => {
+                            bytes.extend_from_slice(data.as_bytes())
+                        }
+                        velink_runtime::TerminalEvent::Exit(_) => {
+                            self.finished = true;
+                            break;
+                        }
+                        velink_runtime::TerminalEvent::Error(message) => {
+                            bytes.extend_from_slice(message.as_bytes());
+                            bytes.extend_from_slice(b"\r\n");
+                            self.finished = true;
+                            break;
+                        }
+                        velink_runtime::TerminalEvent::Closed(_) => {
+                            self.finished = true;
+                            break;
+                        }
+                    }
+                }
+                bytes
+            }
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        match &mut self.backend {
+            TerminalBackend::Local(pty) => pty.write(bytes),
+            TerminalBackend::Remote(connection) => {
+                connection
+                    .send_input(&String::from_utf8_lossy(bytes))
+                    .map_err(std::io::Error::other)
+            }
+        }
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) {
+        match &mut self.backend {
+            TerminalBackend::Local(pty) => {
+                let _ = pty.resize(PtySize::new(cols, rows));
+            }
+            TerminalBackend::Remote(connection) => {
+                let _ = connection.resize(cols, rows);
+            }
+        }
+    }
+
+    /// Whether the tab is done: a local child exited, or a remote session
+    /// reported exit/close.
+    fn exited(&mut self) -> bool {
+        match &mut self.backend {
+            TerminalBackend::Local(pty) => matches!(pty.try_wait(), Ok(Some(_))),
+            TerminalBackend::Remote(_) => self.finished,
+        }
+    }
 }
 
 struct PopupView {
@@ -293,6 +367,36 @@ impl Shell {
                 shell.closed_tabs.insert(tab);
             }
         }
+        // Remote terminals reconnect through their environment; the runtime
+        // keeps running between restarts, so this is a fresh session, not a
+        // restore of process state.
+        let remote_tabs: Vec<(TabId, String, String)> = shell
+            .workspaces
+            .iter()
+            .flat_map(|workspace| {
+                workspace
+                    .browser
+                    .tabs()
+                    .filter_map(|tab| match &tab.target {
+                        ContentTarget::RemoteTerminal {
+                            environment,
+                            application,
+                        } => Some((tab.id, environment.clone(), application.clone())),
+                        _ => None,
+                    })
+            })
+            .collect();
+        for (tab, environment, application) in remote_tabs {
+            if shell.closed_tabs.contains(&tab) {
+                continue;
+            }
+            if shell
+                .connect_remote_terminal(tab, &environment, &application)
+                .is_err()
+            {
+                shell.closed_tabs.insert(tab);
+            }
+        }
         shell
     }
 
@@ -328,6 +432,61 @@ impl Shell {
         id
     }
 
+    /// Open a terminal tab on an exkes runtime.
+    ///
+    /// The runtime and its single-use token are resolved here, not persisted:
+    /// on restart the tab reconnects through the same environment/application
+    /// pair. `velink deploy` must already have the runtime RUNNING.
+    fn open_remote_terminal(&mut self, environment_root: &str, application: &str) -> TabId {
+        self.next_tab_id += 1;
+        self.next_content_id += 1;
+        let id = TabId(self.next_tab_id);
+        let tab = Tab {
+            id,
+            content_id: ContentId(self.next_content_id),
+            title: application.to_owned(),
+            target: ContentTarget::RemoteTerminal {
+                environment: environment_root.to_owned(),
+                application: application.to_owned(),
+            },
+        };
+        self.workspaces
+            .active_mut()
+            .expect("the shell always has an active workspace")
+            .browser
+            .add_tab(tab)
+            .expect("tab IDs are allocated monotonically");
+        if let Err(error) = self.connect_remote_terminal(id, environment_root, application) {
+            self.closed_tabs.insert(id);
+            self.toast(error);
+        }
+        self.activate_tab(id);
+        id
+    }
+
+    /// Connect a remote terminal tab (first open or after a restart).
+    fn connect_remote_terminal(
+        &mut self,
+        tab: TabId,
+        environment_root: &str,
+        application: &str,
+    ) -> Result<(), String> {
+        let connection =
+            environment_remote_terminal(Path::new(environment_root), application)?;
+        let mut state = TerminalState {
+            backend: TerminalBackend::Remote(connection),
+            parser: VtParser::new(),
+            screen: TermScreen::new(80, 24),
+            preedit: String::new(),
+            finished: false,
+        };
+        let banner = state.read();
+        let ops = state.parser.feed(&banner);
+        state.screen.apply_all(&ops);
+        self.terminals.insert(tab, state);
+        Ok(())
+    }
+
     /// Start (or restart) the PTY behind a terminal tab.
     fn spawn_terminal(&mut self, tab: TabId, command: &[String]) -> Result<(), String> {
         let argv: Vec<&str> = command.iter().map(String::as_str).collect();
@@ -344,10 +503,11 @@ impl Shell {
         self.terminals.insert(
             tab,
             TerminalState {
-                pty,
+                backend: TerminalBackend::Local(pty),
                 parser,
                 screen,
                 preedit: String::new(),
+                finished: false,
             },
         );
         Ok(())
@@ -1068,6 +1228,18 @@ impl Shell {
     }
 
     fn launch_environment_app(&mut self, environment: &str, application: &str) {
+        // Remote applications get a terminal tab: screen transport (VDSP) is
+        // not implemented, and the gateway already gives us an interactive
+        // session.
+        if is_remote_application(Path::new(environment), application) {
+            self.open_remote_terminal(environment, application);
+            self.audit.log(
+                "environment_remote_terminal",
+                &format!("{application} ({environment})"),
+            );
+            self.chrome_hold_until = self.now + 1.5;
+            return;
+        }
         // CLI-only container apps run in a terminal tab instead of waiting
         // for a Wayland window that will never appear.
         match self.environment_terminal_command(environment, application) {
@@ -2018,7 +2190,9 @@ impl Shell {
                     window_id,
                     ..
                 } => Some((tab.id, launch_request_id.0, window_id.map(|id| id.0))),
-                ContentTarget::InternalPage { .. } | ContentTarget::Terminal { .. } => None,
+                ContentTarget::InternalPage { .. }
+                | ContentTarget::Terminal { .. }
+                | ContentTarget::RemoteTerminal { .. } => None,
             })
             .collect();
         let visible: HashSet<TabId> = self
@@ -2499,7 +2673,7 @@ impl Shell {
             return;
         }
         if let Some(state) = self.terminals.get_mut(&tab) {
-            let _ = state.pty.write(&output);
+            let _ = state.write(&output);
         }
     }
 
@@ -2908,9 +3082,11 @@ impl Shell {
                     ContentTarget::InternalPage { url } => {
                         PaneContent::Internal { url: url.clone() }
                     }
-                    ContentTarget::Terminal { .. } => PaneContent::Terminal {
-                        closed: self.closed_tabs.contains(&tab.id),
-                    },
+                    ContentTarget::Terminal { .. } | ContentTarget::RemoteTerminal { .. } => {
+                        PaneContent::Terminal {
+                            closed: self.closed_tabs.contains(&tab.id),
+                        }
+                    }
                     ContentTarget::ExternalBrowser {
                         url,
                         window_id,
@@ -3013,13 +3189,13 @@ impl Shell {
                 let Some(state) = self.terminals.get_mut(&id) else {
                     continue;
                 };
-                let bytes = state.pty.read().unwrap_or_default();
+                let bytes = state.read();
                 let ops = state.parser.feed(&bytes);
                 state.screen.apply_all(&ops);
                 if let Some(title) = state.screen.title() {
                     titles.push((id, title.to_owned()));
                 }
-                matches!(state.pty.try_wait(), Ok(Some(_)))
+                state.exited()
             };
             if exited {
                 self.terminals.remove(&id);
@@ -3080,7 +3256,7 @@ impl Shell {
         let rows = ((rect.height() - 8.0) / row_height).floor().max(1.0) as usize;
         if cols != state.screen.cols() || rows != state.screen.rows() {
             state.screen.resize(cols, rows);
-            let _ = state.pty.resize(PtySize::new(cols as u16, rows as u16));
+            state.resize(cols as u16, rows as u16);
         }
 
         let origin = pos2(rect.left() + 4.0, rect.top() + 4.0);
@@ -4130,6 +4306,96 @@ fn texture_evictions(
         total = total.saturating_sub(pixels);
     }
     evicted
+}
+
+/// Whether an environment application is declared with `placement: remote`.
+/// Unreadable manifests are treated as "not remote" so the existing launch
+/// path reports the error.
+fn is_remote_application(root: &Path, application: &str) -> bool {
+    velink_env::Environment::load(root)
+        .and_then(|environment| environment.resolve(application))
+        .map(|resolved| resolved.runtime == velink_env::RuntimePlacement::Remote)
+        .unwrap_or(false)
+}
+
+/// Open a terminal session on a deployed exkes runtime.
+///
+/// Mirrors `velink remote shell`: resolve the application's `runtime.remote`,
+/// find the live workspace/runtime, issue a single-use token, then connect to
+/// the gateway. Only the environment root and app name are persisted.
+fn environment_remote_terminal(
+    root: &Path,
+    application: &str,
+) -> Result<velink_runtime::TerminalConnection, String> {
+    use velink_runtime::remote::{ExkesClient, RemoteConfig};
+
+    let environment =
+        velink_env::Environment::load(root).map_err(|error| format!("{application}: {error}"))?;
+    let resolved = environment
+        .resolve(application)
+        .map_err(|error| format!("{application}: {error}"))?;
+    if resolved.runtime != velink_env::RuntimePlacement::Remote {
+        return Err(format!(
+            "{application}: not a remote application (placement: {})",
+            resolved.runtime.as_str()
+        ));
+    }
+    let Some(remote) = resolved.remote else {
+        return Err(format!(
+            "{application}: runtime.remote is not set; add endpoint and template"
+        ));
+    };
+    let workspace_name = remote
+        .workspace
+        .clone()
+        .unwrap_or_else(|| environment.workspace().metadata.name.clone());
+    let client = ExkesClient::new(
+        RemoteConfig::new(&remote.endpoint),
+        velink_runtime::remote::CurlTransport::from_env(),
+    );
+    let workspaces = client
+        .find_workspaces(&workspace_name)
+        .map_err(|error| format!("{application}: {error}"))?;
+    let Some(workspace) = workspaces.into_iter().find(|workspace| workspace.reusable()) else {
+        return Err(format!(
+            "{application}: no exkes workspace {workspace_name} at {}",
+            remote.endpoint
+        ));
+    };
+    let runtimes = client
+        .list_runtimes(&workspace.id)
+        .map_err(|error| format!("{application}: {error}"))?;
+    let Some(runtime) = runtimes.iter().find(|runtime| {
+        runtime
+            .labels
+            .get("velink.application")
+            .is_some_and(|value| value == application)
+            && !matches!(
+                runtime.status.as_str(),
+                "FAILED" | "EXPIRED" | "DELETING" | "DELETED"
+            )
+    }) else {
+        return Err(format!(
+            "{application}: no runtime in exkes workspace {}; run `velink deploy {application}`",
+            workspace.name
+        ));
+    };
+    if runtime.status != "RUNNING" {
+        return Err(format!(
+            "{application}: runtime is {}; wait for RUNNING (velink remote status {application})",
+            runtime.status
+        ));
+    }
+    let issued = client
+        .create_terminal_session(&runtime.id)
+        .map_err(|error| format!("{application}: {error}"))?;
+    let session = velink_runtime::TerminalSession {
+        token: issued.token,
+        expires_in_secs: None,
+    };
+    let gateway = velink_runtime::remote::terminal_gateway_url(&remote.endpoint);
+    velink_runtime::terminal::connect(&gateway, &session, (80, 24))
+        .map_err(|error| format!("{application}: {error}"))
 }
 
 /// A terminal command for a CLI-only container application, if the manifest

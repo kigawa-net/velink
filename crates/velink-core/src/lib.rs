@@ -76,6 +76,13 @@ pub enum ContentTarget {
     /// A local terminal backed by a PTY. The shell owns the process; only the
     /// command line is persisted, so restarts respawn a fresh shell.
     Terminal { command: Vec<String> },
+    /// A terminal on an exkes runtime, relayed over the terminal gateway. Only
+    /// the environment root and application name are persisted; the runtime
+    /// and its single-use token are resolved at (re)connect time.
+    RemoteTerminal {
+        environment: String,
+        application: String,
+    },
 }
 
 impl ContentTarget {
@@ -83,7 +90,7 @@ impl ContentTarget {
         match self {
             Self::InternalPage { url } => Some(url),
             Self::ExternalBrowser { url, .. } => Some(url),
-            Self::Terminal { .. } => None,
+            Self::Terminal { .. } | Self::RemoteTerminal { .. } => None,
         }
     }
 }

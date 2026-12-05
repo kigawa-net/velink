@@ -56,6 +56,8 @@ pub enum TabKind {
     Internal,
     Browser,
     Terminal,
+    /// A terminal relayed from an exkes runtime.
+    RemoteTerminal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +208,17 @@ pub fn snapshot(
                             command.clone(),
                             None,
                         ),
+                        ContentTarget::RemoteTerminal {
+                            environment,
+                            application,
+                        } => (
+                            TabKind::RemoteTerminal,
+                            format!("velink://remote/{application}"),
+                            None,
+                            None,
+                            Vec::new(),
+                            Some((environment.clone(), application.clone())),
+                        ),
                     };
                     TabSnapshot {
                         id: tab.id.0,
@@ -322,6 +335,16 @@ pub fn restore(snapshot: &SessionSnapshot) -> Option<Restored> {
                         } else {
                             tab.command.clone()
                         },
+                    }
+                }
+                TabKind::RemoteTerminal => {
+                    let (environment, application) = tab
+                        .environment_app
+                        .clone()
+                        .unwrap_or_else(|| (String::new(), "remote".to_owned()));
+                    ContentTarget::RemoteTerminal {
+                        environment,
+                        application,
                     }
                 }
             };
@@ -477,6 +500,42 @@ mod tests {
             &tab.target,
             ContentTarget::Terminal { command }
             if command == &vec!["fish".to_owned(), "-l".to_owned()]
+        ));
+    }
+
+    #[test]
+    fn remote_terminal_tabs_round_trip_with_their_environment() {
+        let mut set = WorkspaceSet::with_default();
+        set.active_mut()
+            .unwrap()
+            .browser
+            .add_tab(Tab {
+                id: TabId(11),
+                content_id: ContentId(11),
+                title: "remote-job".into(),
+                target: ContentTarget::RemoteTerminal {
+                    environment: "/tmp/env".into(),
+                    application: "remote-job".into(),
+                },
+            })
+            .unwrap();
+        let snapshot = snapshot(&set, Some(TabId(11)), 12, 12);
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let decoded: SessionSnapshot = serde_json::from_str(&json).unwrap();
+        let restored = restore(&decoded).unwrap();
+        let tab = restored
+            .workspaces
+            .active()
+            .unwrap()
+            .browser
+            .tab(TabId(11))
+            .unwrap();
+        // The runtime and its token are never persisted; only the pair used
+        // to resolve them again.
+        assert!(matches!(
+            &tab.target,
+            ContentTarget::RemoteTerminal { environment, application }
+            if environment == "/tmp/env" && application == "remote-job"
         ));
     }
 

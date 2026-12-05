@@ -393,7 +393,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             root.join("applications/desk.yaml"),
-            "apiVersion: velink.io/v1alpha1\nkind: Application\nmetadata:\n  name: desk\nspec:\n  runtime:\n    placement: local-container\n  image:\n    repository: docker.io/library/alpine\n    digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n",
+            "apiVersion: velink.io/v1alpha1\nkind: Application\nmetadata:\n  name: desk\nspec:\n  runtime:\n    placement: local-container\n  image:\n    repository: docker.io/library/alpine\n    digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n  display:\n    mode: vnc\n  url: vnc://127.0.0.1:5901\n",
         )
         .unwrap();
     }
@@ -415,6 +415,12 @@ mod tests {
         assert!(!term.drifted);
         assert_eq!(term.browser.as_deref(), Some("firefox"));
         assert_eq!(term.target.as_deref(), Some("https://example.com"));
+        let desk = status
+            .applications
+            .iter()
+            .find(|app| app.name == "desk")
+            .unwrap();
+        assert_eq!(desk.display_mode, "vnc");
         lock(dir.path()).unwrap();
         let status = load_status(dir.path()).unwrap();
         assert!(status.locked);
@@ -431,7 +437,33 @@ mod tests {
             .find(|app| app.name == "desk")
             .unwrap();
         assert_eq!(desk.runtime, "local-container");
-        assert_eq!(desk.target.as_deref(), Some("vnc://127.0.0.1:5900"));
+        assert_eq!(desk.display_mode, "vnc");
+        assert_eq!(desk.target.as_deref(), Some("vnc://127.0.0.1:5901"));
+    }
+
+    #[test]
+    fn headless_containers_have_no_connect_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("applications")).unwrap();
+        std::fs::write(
+            root.join("workspace.yaml"),
+            "apiVersion: velink.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ops\nspec:\n  applications:\n    - ref: applications/job.yaml\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("applications/job.yaml"),
+            "apiVersion: velink.io/v1alpha1\nkind: Application\nmetadata:\n  name: job\nspec:\n  runtime:\n    placement: local-container\n  image:\n    repository: docker.io/library/alpine\n    digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n",
+        )
+        .unwrap();
+        let status = load_status(root).unwrap();
+        let job = status
+            .applications
+            .iter()
+            .find(|app| app.name == "job")
+            .unwrap();
+        assert_eq!(job.display_mode, "window");
+        assert_eq!(job.target, None);
     }
 
     #[test]
