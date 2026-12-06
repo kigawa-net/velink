@@ -251,6 +251,11 @@ pub struct Shell {
     settings_search: SearchEngine,
     fullscreen: bool,
     pending_launches: HashMap<TabId, f64>,
+    /// Remote terminals still connecting, one background attempt per tab.
+    pending_remote: HashMap<
+        TabId,
+        std::sync::mpsc::Receiver<Result<velink_runtime::TerminalConnection, String>>,
+    >,
     closed_history: Vec<ClosedTab>,
     audit: AuditLog,
 }
@@ -330,6 +335,7 @@ impl Shell {
             visible_windows: None,
             next_visibility_check: 0.0,
             pending_launches: HashMap::new(),
+            pending_remote: HashMap::new(),
             closed_history: Vec::new(),
             audit: AuditLog::new(),
         };
@@ -389,12 +395,7 @@ impl Shell {
             if shell.closed_tabs.contains(&tab) {
                 continue;
             }
-            if shell
-                .connect_remote_terminal(tab, &environment, &application)
-                .is_err()
-            {
-                shell.closed_tabs.insert(tab);
-            }
+            shell.start_remote_terminal(tab, &environment, &application);
         }
         shell
     }
@@ -455,34 +456,56 @@ impl Shell {
             .browser
             .add_tab(tab)
             .expect("tab IDs are allocated monotonically");
-        if let Err(error) = self.connect_remote_terminal(id, environment_root, application) {
-            self.closed_tabs.insert(id);
-            self.toast(error);
-        }
+        self.start_remote_terminal(id, environment_root, application);
         self.activate_tab(id);
         id
     }
 
-    /// Connect a remote terminal tab (first open or after a restart).
-    fn connect_remote_terminal(
-        &mut self,
-        tab: TabId,
-        environment_root: &str,
-        application: &str,
-    ) -> Result<(), String> {
-        let connection = environment_remote_terminal(Path::new(environment_root), application)?;
-        let mut state = TerminalState {
-            backend: TerminalBackend::Remote(connection),
-            parser: VtParser::new(),
-            screen: TermScreen::new(80, 24),
-            preedit: String::new(),
-            finished: false,
-        };
-        let banner = state.read();
-        let ops = state.parser.feed(&banner);
-        state.screen.apply_all(&ops);
-        self.terminals.insert(tab, state);
-        Ok(())
+    /// Connect in the background so a slow exkes never blocks the UI.
+    ///
+    /// The attempt runs on a worker thread and lands in `pending_remote`;
+    /// `pump_terminals` adopts it on the next frame. Failures close the tab
+    /// with a toast, matching the local spawn path.
+    fn start_remote_terminal(&mut self, tab: TabId, environment_root: &str, application: &str) {
+        let root = environment_root.to_owned();
+        let app = application.to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(environment_remote_terminal(Path::new(&root), &app));
+        });
+        self.pending_remote.insert(tab, rx);
+    }
+
+    /// Adopt finished connection attempts. Returns the application name when
+    /// a tab failed, so the caller can close it.
+    fn drain_remote_terminal(&mut self) {
+        let finished: Vec<(TabId, Result<velink_runtime::TerminalConnection, String>)> = self
+            .pending_remote
+            .iter()
+            .filter_map(|(tab, rx)| rx.try_recv().ok().map(|result| (*tab, result)))
+            .collect();
+        for (tab, result) in finished {
+            self.pending_remote.remove(&tab);
+            match result {
+                Ok(connection) => {
+                    let mut state = TerminalState {
+                        backend: TerminalBackend::Remote(connection),
+                        parser: VtParser::new(),
+                        screen: TermScreen::new(80, 24),
+                        preedit: String::new(),
+                        finished: false,
+                    };
+                    let banner = state.read();
+                    let ops = state.parser.feed(&banner);
+                    state.screen.apply_all(&ops);
+                    self.terminals.insert(tab, state);
+                }
+                Err(error) => {
+                    self.closed_tabs.insert(tab);
+                    self.toast(error);
+                }
+            }
+        }
     }
 
     /// Start (or restart) the PTY behind a terminal tab.
@@ -1455,6 +1478,9 @@ impl Shell {
         self.last_resize.remove(&id);
         self.closed_tabs.remove(&id);
         self.pending_launches.remove(&id);
+        // Dropping the receiver makes the still-running connect thread's send
+        // fail silently; the session is discarded with the tab.
+        self.pending_remote.remove(&id);
         self.window_tabs.retain(|_, tab| *tab != id);
         // Dropping the state terminates the PTY child process.
         self.terminals.remove(&id);
@@ -3180,6 +3206,7 @@ impl Shell {
     /// whose process exited. Runs once per frame, before input and drawing.
     /// Returns true while at least one terminal is still running.
     fn pump_terminals(&mut self) -> bool {
+        self.drain_remote_terminal();
         let ids: Vec<TabId> = self.terminals.keys().copied().collect();
         let mut titles: Vec<(TabId, String)> = Vec::new();
         for id in ids {
@@ -3235,7 +3262,7 @@ impl Shell {
                 }
             }
         }
-        !self.terminals.is_empty()
+        !self.terminals.is_empty() || !self.pending_remote.is_empty()
     }
 
     fn draw_terminal_pane(
@@ -3247,7 +3274,10 @@ impl Shell {
         closed: bool,
     ) {
         let Some(state) = self.terminals.get_mut(&tab).filter(|_| !closed) else {
-            draw_terminal_exited(ui, rect);
+            // A remote tab with no session yet is still connecting; a closed
+            // one is done and only offers a reopen.
+            let connecting = !closed && self.pending_remote.contains_key(&tab);
+            draw_terminal_exited(ui, rect, connecting);
             return;
         };
         ui.painter()
@@ -4094,13 +4124,18 @@ fn ansi_color(color: TermColor, bold: bool) -> Color32 {
     }
 }
 
-fn draw_terminal_exited(ui: &mut Ui, rect: Rect) {
+fn draw_terminal_exited(ui: &mut Ui, rect: Rect, connecting: bool) {
     ui.painter()
         .rect_filled(rect, CornerRadius::ZERO, theme::page_bg());
+    let text = if connecting {
+        "connecting to the remote runtime…"
+    } else {
+        "terminal exited — reopen it from the palette"
+    };
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
-        "terminal exited — reopen it from the palette",
+        text,
         egui::FontId::monospace(13.0),
         Color32::from_rgb(150, 150, 150),
     );
@@ -5140,6 +5175,29 @@ mod tests {
             &directory.path().join("nope"),
             "job"
         ));
+    }
+
+    #[test]
+    fn remote_terminal_connect_fails_cleanly_when_unreachable() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(directory.path().join("applications")).unwrap();
+        std::fs::write(
+            directory.path().join("workspace.yaml"),
+            "apiVersion: velink.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: tab\nspec:\n  applications:\n    - ref: applications/job.yaml\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("applications/job.yaml"),
+            "apiVersion: velink.io/v1alpha1\nkind: Application\nmetadata:\n  name: job\nspec:\n  runtime:\n    placement: remote\n    remote:\n      endpoint: http://127.0.0.1:1\n      template: tpl\n  image:\n    repository: x\n    digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n",
+        )
+        .unwrap();
+        // An unreachable gateway must be an error the UI can show, never a
+        // panic: this runs on a worker thread inside the shell.
+        let error = match environment_remote_terminal(directory.path(), "job") {
+            Err(error) => error,
+            Ok(_) => panic!("an unreachable gateway must not connect"),
+        };
+        assert!(!error.is_empty());
     }
 
     #[test]
