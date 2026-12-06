@@ -256,6 +256,12 @@ impl From<io::Error> for EnvError {
     }
 }
 
+impl From<crate::secrets::SecretError> for EnvError {
+    fn from(error: crate::secrets::SecretError) -> Self {
+        Self::Invalid(error.to_string())
+    }
+}
+
 impl From<ManifestError> for EnvError {
     fn from(error: ManifestError) -> Self {
         Self::Manifest(error)
@@ -895,6 +901,18 @@ impl Environment {
                             )));
                         }
                     }
+                } else if let Some(secret) = &from.secret {
+                    let store = crate::secrets::SecretStore::load(&self.root)?;
+                    match store.get(secret) {
+                        Some(value) => resolved.push((var.name.clone(), value.to_owned())),
+                        None => {
+                            return Err(EnvError::Invalid(format!(
+                                "{name}: env.{} needs secret {secret:?} \
+                                 (set it with `velink secret set {secret}`)",
+                                var.name
+                            )));
+                        }
+                    }
                 } else if let Some(file) = &from.file {
                     let path =
                         crate::signature::resolve_key(&self.root, file).ok_or_else(|| {
@@ -1214,6 +1232,9 @@ fn env_source(var: &crate::manifest::EnvVar) -> String {
     match var.value_from.as_ref() {
         Some(from) if from.env.is_some() => {
             format!("env:{}", from.env.as_deref().unwrap_or_default())
+        }
+        Some(from) if from.secret.is_some() => {
+            format!("secret:{}", from.secret.as_deref().unwrap_or_default())
         }
         Some(from) => format!("file:{}", from.file.as_deref().unwrap_or_default()),
         None => "literal".to_owned(),
@@ -1608,6 +1629,86 @@ spec:
 "#,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn secret_values_resolve_from_the_store() {
+        let directory = tempfile::tempdir().unwrap();
+        write_env_sample(directory.path());
+        let app = directory.path().join("applications/app.yaml");
+        let text = fs::read_to_string(&app).unwrap();
+        fs::write(
+            &app,
+            text.replace(
+                "    - name: DB_PASSWORD\n      valueFrom:\n        file: secrets/db.txt\n",
+                "    - name: DB_PASSWORD\n      valueFrom:\n        secret: DB_PASSWORD\n",
+            ),
+        )
+        .unwrap();
+        let mut store = crate::secrets::SecretStore::default();
+        store
+            .set(directory.path(), "DB_PASSWORD", "s3cr3t")
+            .unwrap();
+
+        let environment = Environment::load(directory.path()).unwrap();
+        let lock = environment.computed_lock().unwrap();
+        assert_eq!(lock.applications["app"].env[2].source, "secret:DB_PASSWORD");
+        // The lockfile records the name, never the value.
+        environment.write_lock(&lock).unwrap();
+        let written = fs::read_to_string(environment.lock_path()).unwrap();
+        assert!(!written.contains("s3cr3t"), "{written}");
+        assert!(environment.verify(&lock, false).unwrap().is_empty());
+
+        let lookup = |key: &str| (key == "TEST_VELINK_API_TOKEN").then(|| "tok-123".to_owned());
+        let resolved = environment.resolve_env_with("app", &lookup).unwrap();
+        assert_eq!(
+            resolved,
+            [
+                ("LOG_LEVEL".to_owned(), "debug".to_owned()),
+                ("API_TOKEN".to_owned(), "tok-123".to_owned()),
+                ("DB_PASSWORD".to_owned(), "s3cr3t".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_secret_names_the_command_to_set_it() {
+        let directory = tempfile::tempdir().unwrap();
+        write_env_sample(directory.path());
+        let app = directory.path().join("applications/app.yaml");
+        let text = fs::read_to_string(&app).unwrap();
+        fs::write(
+            &app,
+            text.replace(
+                "    - name: DB_PASSWORD\n      valueFrom:\n        file: secrets/db.txt\n",
+                "    - name: DB_PASSWORD\n      valueFrom:\n        secret: DB_PASSWORD\n",
+            ),
+        )
+        .unwrap();
+        let environment = Environment::load(directory.path()).unwrap();
+        let lookup = |key: &str| (key == "TEST_VELINK_API_TOKEN").then(|| "tok".to_owned());
+        let error = environment.resolve_env_with("app", &lookup).unwrap_err();
+        assert!(
+            error.to_string().contains("velink secret set DB_PASSWORD"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn value_from_needs_exactly_one_source() {
+        let directory = tempfile::tempdir().unwrap();
+        write_env_sample(directory.path());
+        let app = directory.path().join("applications/app.yaml");
+        let text = fs::read_to_string(&app).unwrap();
+        fs::write(
+            &app,
+            text.replace(
+                "    - name: DB_PASSWORD\n      valueFrom:\n        file: secrets/db.txt\n",
+                "    - name: DB_PASSWORD\n      valueFrom:\n        file: secrets/db.txt\n        secret: DB_PASSWORD\n",
+            ),
+        )
+        .unwrap();
+        assert!(Environment::load(directory.path()).is_err());
     }
 
     #[test]

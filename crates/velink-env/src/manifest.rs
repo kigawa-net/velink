@@ -238,6 +238,10 @@ pub struct EnvValueFrom {
     /// Read at `velink run` time; never stored in the manifest or lockfile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    /// Name of a secret in the workspace secret store (`.velink/secrets.json`,
+    /// written by `velink secret set`). Only the name reaches the lockfile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -436,35 +440,51 @@ fn validate_env(path: &Path, spec: &ApplicationSpec) -> Result<(), ManifestError
                 )));
             }
             (Some(_), None) => {}
-            (None, Some(from)) => match (&from.env, &from.file) {
-                (Some(_), Some(_)) | (None, None) => {
+            (None, Some(from)) => {
+                let sources = [
+                    from.env.is_some(),
+                    from.file.is_some(),
+                    from.secret.is_some(),
+                ]
+                .iter()
+                .filter(|present| **present)
+                .count();
+                if sources != 1 {
                     return Err(ManifestError::Invalid(format!(
-                        "{where_}: valueFrom needs exactly one of env or file"
+                        "{where_}: valueFrom needs exactly one of env, file or secret"
                     )));
                 }
-                (Some(name), None) if name.is_empty() => {
-                    return Err(ManifestError::Invalid(format!(
-                        "{where_}: valueFrom.env must not be empty"
-                    )));
-                }
-                (None, Some(file)) => {
-                    let relative = Path::new(file);
-                    if file.is_empty()
-                        || relative.is_absolute()
-                        || relative.components().any(|component| {
-                            matches!(
-                                component,
-                                std::path::Component::ParentDir | std::path::Component::Prefix(_)
-                            )
-                        })
-                    {
+                match (&from.env, &from.file, &from.secret) {
+                    (Some(name), None, None) if name.is_empty() => {
                         return Err(ManifestError::Invalid(format!(
-                            "{where_}: valueFrom.file must stay inside the workspace"
+                            "{where_}: valueFrom.env must not be empty"
                         )));
                     }
+                    (None, None, Some(name)) if name.trim().is_empty() => {
+                        return Err(ManifestError::Invalid(format!(
+                            "{where_}: valueFrom.secret must not be empty"
+                        )));
+                    }
+                    (None, Some(file), None) => {
+                        let relative = Path::new(file);
+                        if file.is_empty()
+                            || relative.is_absolute()
+                            || relative.components().any(|component| {
+                                matches!(
+                                    component,
+                                    std::path::Component::ParentDir
+                                        | std::path::Component::Prefix(_)
+                                )
+                            })
+                        {
+                            return Err(ManifestError::Invalid(format!(
+                                "{where_}: valueFrom.file must stay inside the workspace"
+                            )));
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
         }
     }
     Ok(())

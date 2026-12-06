@@ -91,6 +91,11 @@
 >   先に associate することがあるため、親の登録まで保留し、登録後にオフセットを確定する。
 >   親は透明ヒント（WM_TRANSIENT_FOR）、無ければフォーカス中の X11 ウィンドウを使う。
 >   検証: `tests/xwayland_popup.rs`（python-xlib でメニューを作成）。
+> - 追記（2026-12-06）: Secret Store（SE-08 / EC-12）。`valueFrom.secret: NAME` で
+>   `.velink/secrets.json`（0600、export 対象外）から値を解決する。CLI は
+>   `velink secret set`（値は標準入力）/ `list`（名前のみ）/ `rm`。lockfile には
+>   `secret:NAME` の出所だけが載り、監査ログにも値は残らない。未登録の名前は
+>   `run` を起動せず `velink secret set` を案内する。実機でコンテナ内への注入を確認。
 > - 追記（2026-12-06）: ショートカットの再設定（UI-10）。設定ダイアログに
 >   アクション別の入力を追加し、`settings.json` の `shortcuts` に
 >   `{"tab.new": "Ctrl+J"}` の形で保存する。空白は既定、解析できない値は
@@ -296,7 +301,7 @@ compositor 側の `Shared` Drop も最終手段として停止する。
 | デバイス許可 | ⬜ | 無し |
 | 認証 | 🟡 | `wss://` の Remote のみ OIDC。ローカルは無し |
 | 認可 | 🟡 | Remote の `X-Forwarded-User` 許可リストのみ |
-| Secret Store | ⬜ | トークンをファイル保存。OpenBao 等は無し |
+| Secret Store | 🟡 | ワークスペースの `.velink/secrets.json`（0600）に保存し、`valueFrom.secret` で名前参照（SE-08 / EC-12）。`velink secret set/list/rm`。OS 資格情報ストアや OpenBao は未対応 |
 | イメージ署名 | ⬜ | コンテナ自体が無い |
 | 通信暗号化 | 🟡 | Remote は前段 TLS。ローカルは Unix Socket (0600) |
 | 監査 | ✅ | Shell の操作・URL と CLI の変更操作を JSONL 記録。CLI は `.velink/audit.log` に追記（秘密値は記録しない） |
