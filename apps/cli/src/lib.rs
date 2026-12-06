@@ -149,6 +149,10 @@ pub enum Command {
         source: String,
         /// Host path, or `application:/mount/path`.
         destination: String,
+        /// Copy through the running container instead of its declared
+        /// storage layer (paths outside the mounts, live apps).
+        #[arg(long)]
+        live: bool,
     },
     /// Restore a previous velink.lock from history.
     Rollback {
@@ -422,7 +426,8 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
         Command::Cp {
             source,
             destination,
-        } => cp(&cli.dir, &source, &destination),
+            live,
+        } => cp(&cli.dir, &source, &destination, live),
         Command::Rollback { to } => rollback(&cli.dir, to),
         Command::Export {
             file,
@@ -2004,7 +2009,69 @@ fn recreate_with(
 /// Copy a file or directory between the host and an application's declared
 /// storage mount. The container path is never interpreted as a host path, so
 /// `..` and symlinks cannot escape the mount.
-fn cp(dir: &Path, source: &str, destination: &str) -> Result<(), CliError> {
+fn cp(dir: &Path, source: &str, destination: &str, live: bool) -> Result<(), CliError> {
+    if live {
+        return cp_live(dir, source, destination, &ContainerRuntime::from_env());
+    }
+    cp_layer(dir, source, destination)
+}
+
+/// Copy through a running container (`podman cp`), for paths outside the
+/// declared storage mounts or when the app is running.
+fn cp_live(
+    dir: &Path,
+    source: &str,
+    destination: &str,
+    runtime: &ContainerRuntime,
+) -> Result<(), CliError> {
+    let environment = Environment::load(dir)?;
+    let source_app = split_app_path(&environment, source);
+    let destination_app = split_app_path(&environment, destination);
+    let (application, path, into) = match (source_app, destination_app) {
+        (Some((application, container)), None) => (application, container, false),
+        (None, Some((application, container))) => (application, container, true),
+        (Some(_), Some(_)) => {
+            return Err(CliError::Message(
+                "copying between applications is not supported".to_owned(),
+            ));
+        }
+        (None, None) => {
+            return Err(CliError::Message(
+                "one side must be application:/path".to_owned(),
+            ));
+        }
+    };
+    let resolved = environment.resolve(&application)?;
+    if resolved.runtime != velink_env::RuntimePlacement::LocalContainer {
+        return Err(CliError::Message(format!(
+            "{application}: --live needs a running container"
+        )));
+    }
+    if !runtime.cli_available() {
+        return Err(CliError::Message(format!(
+            "{} is not installed; set VELINK_CONTAINER_BIN",
+            runtime.binary_name()
+        )));
+    }
+    let path = normalize_container_path(&path);
+    let names = if into {
+        runtime.copy_into_application(&application, Path::new(source), &path)?
+    } else {
+        runtime.copy_from_application(&application, &path, Path::new(destination))?
+    };
+    if names.is_empty() {
+        return Err(CliError::Message(format!(
+            "{application} has no running container"
+        )));
+    }
+    for name in &names {
+        println!("copied {application} ({name}):{path}");
+    }
+    velink_env::audit_log(dir, "cp", &format!("{source} -> {destination} (live)"));
+    Ok(())
+}
+
+fn cp_layer(dir: &Path, source: &str, destination: &str) -> Result<(), CliError> {
     let environment = Environment::load(dir)?;
     let source_app = split_app_path(&environment, source);
     let destination_app = split_app_path(&environment, destination);
@@ -3901,8 +3968,84 @@ mod tests {
             Command::Cp {
                 source,
                 destination,
+                live: false,
             } if source == "note.txt" && destination == "editor:/workspace/note.txt"
         ));
+    }
+
+    #[test]
+    fn cp_live_parses_the_flag() {
+        let cli = Cli::try_parse_from([
+            "velink",
+            "cp",
+            "--live",
+            "note.txt",
+            "editor:/work/note.txt",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::Cp { live: true, .. }));
+    }
+
+    #[test]
+    fn cp_live_copies_through_a_running_container() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("cp".to_owned())).unwrap();
+        apply(workspace.path(), false).unwrap();
+        let host = workspace.path().join("note.txt");
+        std::fs::write(&host, "hello").unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let stub = directory.path().join("podman-stub");
+        let calls = directory.path().join("calls.log");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = ps ]; then printf 'aaa111 velink-editor-1 velink.application=editor\\n'; else printf '%s\\n' \"$@\" >> {}; fi\nexit 0\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::File::open(&stub).unwrap().sync_all().unwrap();
+        }
+        let runtime =
+            ContainerRuntime::new(velink_runtime::ContainerConfig::new(stub.to_string_lossy()));
+        cp_live(
+            workspace.path(),
+            &host.to_string_lossy(),
+            "editor:/work/note.txt",
+            &runtime,
+        )
+        .unwrap();
+        let recorded = std::fs::read_to_string(&calls).unwrap();
+        assert!(recorded.contains("cp\n/tmp/"), "{recorded}");
+        assert!(
+            recorded.contains("velink-editor-1:/work/note.txt"),
+            "{recorded}"
+        );
+        let audit = std::fs::read_to_string(workspace.path().join(".velink/audit.log")).unwrap();
+        assert!(audit.contains("(live)"), "{audit}");
+    }
+
+    #[test]
+    fn cp_live_requires_a_running_container() {
+        let workspace = tempfile::tempdir().unwrap();
+        init(workspace.path(), Some("cp".to_owned())).unwrap();
+        let (_directory, runtime, _log) = stub_ps_only("");
+        let error = cp_live(
+            workspace.path(),
+            "note.txt",
+            "editor:/work/note.txt",
+            &runtime,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, CliError::Message(message) if message.contains("no running container")),
+            "{error:?}"
+        );
     }
 
     #[test]
@@ -3917,6 +4060,7 @@ mod tests {
             workspace.path(),
             &host.to_string_lossy(),
             "editor:/workspace/note.txt",
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -3930,6 +4074,7 @@ mod tests {
             workspace.path(),
             "editor:/workspace/note.txt",
             &out.to_string_lossy(),
+            false,
         )
         .unwrap();
         assert_eq!(std::fs::read_to_string(out).unwrap(), "hello");
@@ -3948,6 +4093,7 @@ mod tests {
             workspace.path(),
             &source.to_string_lossy(),
             "editor:/workspace/tree",
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -3966,7 +4112,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         init(workspace.path(), Some("cp".to_owned())).unwrap();
         apply(workspace.path(), false).unwrap();
-        let error = cp(workspace.path(), "note.txt", "editor:/opt/note.txt").unwrap_err();
+        let error = cp(workspace.path(), "note.txt", "editor:/opt/note.txt", false).unwrap_err();
         assert!(matches!(error, CliError::Message(_)), "{error:?}");
     }
 
@@ -3986,6 +4132,7 @@ mod tests {
             workspace.path(),
             "editor:/workspace/link",
             &out.to_string_lossy(),
+            false,
         )
         .unwrap_err();
         assert!(matches!(error, CliError::Message(_)), "{error:?}");
@@ -3997,7 +4144,7 @@ mod tests {
         init(workspace.path(), Some("cp".to_owned())).unwrap();
         apply(workspace.path(), false).unwrap();
         // `missing:` is not an application, so both sides look like host paths.
-        let error = cp(workspace.path(), "note.txt", "missing:/workspace/x").unwrap_err();
+        let error = cp(workspace.path(), "note.txt", "missing:/workspace/x", false).unwrap_err();
         assert!(matches!(error, CliError::Message(_)), "{error:?}");
     }
 

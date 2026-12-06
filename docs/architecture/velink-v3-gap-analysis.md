@@ -91,6 +91,10 @@
 >   先に associate することがあるため、親の登録まで保留し、登録後にオフセットを確定する。
 >   親は透明ヒント（WM_TRANSIENT_FOR）、無ければフォーカス中の X11 ウィンドウを使う。
 >   検証: `tests/xwayland_popup.rs`（python-xlib でメニューを作成）。
+> - 追記（2026-12-06）: `velink cp --live` を追加（OB-03）。稼働中のコンテナへ
+>   `podman/docker cp` で直接入れ出し、宣言マウント外のパスも扱える。
+>   実行中コンテナが無ければエラー。`ContainerRuntime::copy_into_application` /
+>   `copy_from_application` に分離し、stub で引数順を検証。
 > - 追記（2026-12-05）: Hybrid（RT-14）の workspace 操作範囲。アプリ配置は
 >   明示 → Workspace の `spec.runtime.placement` 既定 → 宣言からの推定
 >   （browser/gui→local-native、image→local-container）の順で解決する。
@@ -266,7 +270,7 @@ compositor 側の `Shared` Drop も最終手段として停止する。
 | --- | --- | --- |
 | GUI 描画 | ✅ | 仮想 Wayland + SHM フレーム |
 | 入力 | ✅ | キーボード・ポインタ・タッチ＋IME 確定/preedit |
-| ファイル | 🟡 | `velink cp` でホストと保存層（宣言済みマウント）の間をコピーできる。実行中アプリへのライブ転送は無い |
+| ファイル | ✅ | `velink cp` でホストと保存層（宣言済みマウント）の間をコピーできる。`--live` で稼働中のコンテナへ `podman/docker cp` で直接入れ出しできる（マウント外のパスも可） |
 | 音声 | ⬜ | PipeWire 連携無し |
 | マイク / カメラ | ⬜ | 未対応 |
 | クリップボード | ✅ | data_device 経由でホストと同期。XWayland 経由の X11 クライアントとも双方向に連携 |
