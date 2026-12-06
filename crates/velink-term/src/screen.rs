@@ -91,6 +91,8 @@ pub struct Screen {
     /// Insert/replace mode (IRM 4). While set, printed characters push
     /// the rest of the line right instead of overwriting it.
     insert_mode: bool,
+    /// Tab stops by column (HTS / TBC). Defaults to every 8 columns.
+    tab_stops: Vec<bool>,
     /// Alternate screen grid (DEC 1047/1049). Swapped with `grid`
     /// while active so the main screen is preserved underneath.
     alt_grid: Vec<Vec<Cell>>,
@@ -125,6 +127,7 @@ impl Screen {
             autowrap: true,
             app_cursor_keys: false,
             insert_mode: false,
+            tab_stops: default_tab_stops(cols),
             alt_grid: vec![vec![Cell::default(); cols]; rows],
             alt_cursor: Cursor { row: 0, col: 0 },
             use_alt: false,
@@ -257,11 +260,23 @@ impl Screen {
             Op::Newline => self.newline(),
             Op::CarriageReturn => self.cursor.col = 0,
             Op::Backspace => self.cursor.col = self.cursor.col.saturating_sub(1),
-            Op::Tab => {
-                self.cursor.col = (self.cursor.col + 8).min(self.cols.saturating_sub(1));
-                // Tabs advance to a multiple of 8.
-                self.cursor.col -= self.cursor.col % 8;
+            Op::Tab => self.tab_forward(1),
+            Op::SetTabStop => {
+                if self.cursor.col < self.cols {
+                    self.tab_stops[self.cursor.col] = true;
+                }
             }
+            Op::ClearTabStop(mode) => match mode {
+                // 3 clears every stop; 0 clears the one under the cursor.
+                3 => self.tab_stops.iter_mut().for_each(|stop| *stop = false),
+                _ => {
+                    if self.cursor.col < self.cols {
+                        self.tab_stops[self.cursor.col] = false;
+                    }
+                }
+            },
+            Op::ForwardTabs(count) => self.tab_forward(*count),
+            Op::BackwardTabs(count) => self.tab_backward(*count),
             Op::CursorUp(count) => {
                 self.cursor.row = self.cursor.row.saturating_sub(*count as usize)
             }
@@ -402,6 +417,13 @@ impl Screen {
             }
             *grid = resized;
         }
+        // Tab stops survive a resize; columns added at the right get the
+        // default every-8-columns stops.
+        let old_cols = self.tab_stops.len();
+        self.tab_stops.resize(cols, false);
+        for (col, stop) in self.tab_stops.iter_mut().enumerate().skip(old_cols) {
+            *stop = col % 8 == 0;
+        }
         self.cols = cols;
         self.rows = rows;
         self.scroll_top = 0;
@@ -528,6 +550,25 @@ impl Screen {
         }
         // New output takes the view back to live.
         self.scroll_offset = 0;
+    }
+
+    /// Move right `count` tab stops, stopping at the last column.
+    fn tab_forward(&mut self, count: u16) {
+        for _ in 0..count.max(1) {
+            let next = (self.cursor.col + 1..self.cols)
+                .find(|&col| self.tab_stops.get(col).copied().unwrap_or(false));
+            self.cursor.col = next.unwrap_or(self.cols.saturating_sub(1));
+        }
+    }
+
+    /// Move left `count` tab stops, stopping at column 0.
+    fn tab_backward(&mut self, count: u16) {
+        for _ in 0..count.max(1) {
+            let previous = (0..self.cursor.col)
+                .rev()
+                .find(|&col| self.tab_stops.get(col).copied().unwrap_or(false));
+            self.cursor.col = previous.unwrap_or(0);
+        }
     }
 
     fn erase_display(&mut self, mode: u8) {
@@ -671,6 +712,11 @@ impl Screen {
 
 /// Display width: CJK wide characters occupy two columns. Anything else,
 /// including combining marks, counts as one here.
+/// Default tab stops: every 8 columns, including column 0.
+fn default_tab_stops(cols: usize) -> Vec<bool> {
+    (0..cols).map(|col| col % 8 == 0).collect()
+}
+
 fn ch_width(ch: char) -> usize {
     if matches!(ch,
         '\u{1100}'..='\u{115F}'
@@ -1121,6 +1167,45 @@ mod tests {
         screen.apply_all(&Parser::new().feed(b"\x1b[r"));
         screen.apply_all(&Parser::new().feed(b"\n"));
         assert_eq!(screen.scrollback_len(), 0);
+    }
+
+    #[test]
+    fn tab_stops_are_set_cleared_and_traversed() {
+        let mut screen = Screen::new(20, 2);
+        // Default stops are every 8 columns.
+        screen.apply(&Op::CursorPosition { row: 0, col: 0 });
+        screen.apply(&Op::Tab);
+        assert_eq!(screen.cursor(), Cursor { row: 0, col: 8 });
+        screen.apply(&Op::Tab);
+        assert_eq!(screen.cursor(), Cursor { row: 0, col: 16 });
+        // Past the last stop the cursor parks on the last column.
+        screen.apply(&Op::Tab);
+        assert_eq!(screen.cursor(), Cursor { row: 0, col: 19 });
+        // CBT walks back and parks on column 0.
+        screen.apply(&Op::BackwardTabs(1));
+        assert_eq!(screen.cursor(), Cursor { row: 0, col: 16 });
+        screen.apply(&Op::BackwardTabs(9));
+        assert_eq!(screen.cursor(), Cursor { row: 0, col: 0 });
+        // A stop set at the cursor (HTS) is used by the next tab. Column 5
+        // is not a default stop, so the tab lands there.
+        screen.apply(&Op::CursorPosition { row: 0, col: 5 });
+        screen.apply(&Op::SetTabStop);
+        screen.apply(&Op::CursorPosition { row: 0, col: 0 });
+        screen.apply(&Op::Tab);
+        assert_eq!(screen.cursor(), Cursor { row: 0, col: 5 });
+        screen.apply(&Op::Tab);
+        assert_eq!(screen.cursor(), Cursor { row: 0, col: 8 });
+        // TBC 0 clears that stop, so the tab skips 5 and lands on 8.
+        screen.apply(&Op::CursorPosition { row: 0, col: 5 });
+        screen.apply(&Op::ClearTabStop(0));
+        screen.apply(&Op::CursorPosition { row: 0, col: 0 });
+        screen.apply(&Op::Tab);
+        assert_eq!(screen.cursor(), Cursor { row: 0, col: 8 });
+        // TBC 3 clears everything: tabs park on the last column.
+        screen.apply(&Op::ClearTabStop(3));
+        screen.apply(&Op::CursorPosition { row: 0, col: 0 });
+        screen.apply(&Op::Tab);
+        assert_eq!(screen.cursor(), Cursor { row: 0, col: 19 });
     }
 
     #[test]

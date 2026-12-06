@@ -35,6 +35,14 @@ pub enum Op {
     RestoreCursor,
     /// Insert/replace mode (IRM `CSI 4 h` / `CSI 4 l`).
     SetInsertMode(bool),
+    /// Set a tab stop at the cursor column (HTS `ESC H`).
+    SetTabStop,
+    /// Clear tab stops (TBC `CSI g`): `0` at the cursor, `3` everywhere.
+    ClearTabStop(u8),
+    /// Move right to the next tab stops (CHT `CSI I`).
+    ForwardTabs(u16),
+    /// Move left to the previous tab stops (CBT `CSI Z`).
+    BackwardTabs(u16),
     /// Set the scroll region (DECSTBM `CSI top ; bottom r`). Values are
     /// 1-based line numbers; `0` (or an absent parameter) means the
     /// default edge. An invalid range is ignored by the screen.
@@ -194,6 +202,11 @@ impl Parser {
                 b'M' => {
                     // Reverse index: treat as cursor up.
                     ops.push(Op::CursorUp(1));
+                    self.state = State::Ground;
+                }
+                b'H' => {
+                    // HTS: set a tab stop at the cursor column.
+                    ops.push(Op::SetTabStop);
                     self.state = State::Ground;
                 }
                 b'7' => {
@@ -411,6 +424,10 @@ impl Parser {
                     b'T' => Some(Op::ScrollDown(csi_count(params, *seen))),
                     b's' => Some(Op::SaveCursor),
                     b'u' => Some(Op::RestoreCursor),
+                    // Tab stop controls: CHT forward, CBT backward, TBC clear.
+                    b'I' => Some(Op::ForwardTabs(csi_count(params, *seen))),
+                    b'Z' => Some(Op::BackwardTabs(csi_count(params, *seen))),
+                    b'g' => Some(Op::ClearTabStop(csi_flag(params, *seen) as u8)),
                     // DECSCUSR arrives as `CSI Ps SP q`.
                     b'q' if *private == Some(b' ') => {
                         Some(Op::SetCursorStyle(params.first().copied().unwrap_or(0)))
@@ -736,6 +753,17 @@ mod tests {
         assert_eq!(parse(b"\x1b[ q"), vec![Op::SetCursorStyle(0)]);
         // Without the SP intermediate it is not DECSCUSR.
         assert!(parse(b"\x1b[3q").is_empty());
+    }
+
+    #[test]
+    fn tab_stop_controls_parse() {
+        assert_eq!(parse(b"\x1bH"), vec![Op::SetTabStop]);
+        assert_eq!(parse(b"\x1b[g"), vec![Op::ClearTabStop(0)]);
+        assert_eq!(parse(b"\x1b[3g"), vec![Op::ClearTabStop(3)]);
+        assert_eq!(parse(b"\x1b[I"), vec![Op::ForwardTabs(1)]);
+        assert_eq!(parse(b"\x1b[3I"), vec![Op::ForwardTabs(3)]);
+        assert_eq!(parse(b"\x1b[Z"), vec![Op::BackwardTabs(1)]);
+        assert_eq!(parse(b"\x1b[2Z"), vec![Op::BackwardTabs(2)]);
     }
 
     #[test]
