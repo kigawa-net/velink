@@ -10,16 +10,16 @@ use std::time::Duration;
 
 use eframe::egui::{
     self, Align2, Button, Color32, CornerRadius, Event, Frame, Id, Key, Label, Margin, Modifiers,
-    MouseWheelUnit, Order, PointerButton, Rect, RichText, Sense, Stroke, TextEdit, Ui, UiBuilder,
-    ViewportCommand, WidgetInfo, WidgetType, pos2, vec2,
+    MouseWheelUnit, Order, PointerButton, Pos2, Rect, RichText, Sense, Stroke, TextEdit, Ui,
+    UiBuilder, ViewportCommand, WidgetInfo, WidgetType, pos2, vec2,
 };
 use velink_core::{
     BrowserKind, ContentId, ContentTarget, EnvironmentRef, LaunchRequestId, ManagedWindowId,
     RuntimeInstanceId, SplitAxis, SurfaceId, Tab, TabId, Workspace, WorkspaceId, WorkspaceSet,
 };
 use velink_term::{
-    Color as TermColor, CursorShape as TermCursorShape, Parser as VtParser, PtySession, PtySize,
-    Screen as TermScreen,
+    Color as TermColor, CursorShape as TermCursorShape, MouseMode, Parser as VtParser, PtySession,
+    PtySize, Screen as TermScreen, encode_mouse,
 };
 
 use crate::audit::AuditLog;
@@ -2685,6 +2685,46 @@ impl Shell {
             }
         }
         let mut output: Vec<u8> = Vec::new();
+        // Mouse tracking (DECSET 1000/1002/1003) reports the pointer to
+        // the application; without it the events keep their UI meaning.
+        if let Some((mode, sgr, cols, rows)) = self.terminals.get(&tab).map(|state| {
+            (
+                state.screen.mouse_mode(),
+                state.screen.mouse_sgr(),
+                state.screen.cols(),
+                state.screen.rows(),
+            )
+        }) {
+            let font_id = egui::FontId::monospace(14.0);
+            let (char_width, row_height) = ctx.fonts(|fonts| {
+                (
+                    fonts.glyph_width(&font_id, 'M').max(1.0),
+                    fonts.row_height(&font_id).max(1.0),
+                )
+            });
+            let geom = TermGeometry {
+                origin: pos2(rect.left() + 4.0, rect.top() + 4.0),
+                char_width,
+                row_height,
+                cols,
+                rows,
+            };
+            let (hover, held) = ctx.input(|input| {
+                let held = if input.pointer.primary_down() {
+                    Some(0)
+                } else if input.pointer.middle_down() {
+                    Some(1)
+                } else if input.pointer.secondary_down() {
+                    Some(2)
+                } else {
+                    None
+                };
+                (input.pointer.hover_pos(), held)
+            });
+            output.extend_from_slice(&terminal_mouse_reports(
+                mode, sgr, geom, hover, held, &events,
+            ));
+        }
         let mut scroll: i32 = 0;
         for event in events {
             match event {
@@ -4225,6 +4265,95 @@ fn draw_terminal_exited(ui: &mut Ui, rect: Rect, connecting: bool) {
 /// Map a physical key press to terminal input bytes, or `None` to ignore it.
 /// While `composing` is true the keystroke belongs to the IME composition and
 /// the committed text arrives separately.
+/// Where the terminal's cell grid sits on screen, so pointer positions
+/// can be turned into 0-based cells.
+#[derive(Clone, Copy, Debug)]
+struct TermGeometry {
+    origin: Pos2,
+    char_width: f32,
+    row_height: f32,
+    cols: usize,
+    rows: usize,
+}
+
+impl TermGeometry {
+    fn cell(&self, pos: Pos2) -> Option<(u16, u16)> {
+        if pos.x < self.origin.x || pos.y < self.origin.y {
+            return None;
+        }
+        let col = ((pos.x - self.origin.x) / self.char_width).floor();
+        let row = ((pos.y - self.origin.y) / self.row_height).floor();
+        if col < 0.0 || row < 0.0 {
+            return None;
+        }
+        let (col, row) = (col as usize, row as usize);
+        (col < self.cols && row < self.rows).then_some((col as u16, row as u16))
+    }
+}
+
+/// xterm's button number for an egui pointer button.
+fn xterm_button(button: PointerButton) -> Option<u8> {
+    match button {
+        PointerButton::Primary => Some(0),
+        PointerButton::Middle => Some(1),
+        PointerButton::Secondary => Some(2),
+        _ => None,
+    }
+}
+
+/// Encode pointer events as mouse reports for a terminal that enabled
+/// mouse tracking. Returns an empty vector while tracking is off, so the
+/// pointer keeps its normal meaning (selecting text, clicking panes).
+fn terminal_mouse_reports(
+    mode: MouseMode,
+    sgr: bool,
+    geom: TermGeometry,
+    hover: Option<Pos2>,
+    held: Option<u8>,
+    events: &[Event],
+) -> Vec<u8> {
+    if mode == MouseMode::Off {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for event in events {
+        let (pos, button, pressed) = match event {
+            Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                ..
+            } => match xterm_button(*button) {
+                Some(code) => (*pos, code, *pressed),
+                None => continue,
+            },
+            Event::PointerMoved(pos) => {
+                // 1000 keeps motion to itself; 1002 only reports drags.
+                if mode == MouseMode::Press {
+                    continue;
+                }
+                if mode == MouseMode::Drag && held.is_none() {
+                    continue;
+                }
+                // Motion carries the held button, or 3 when none is down.
+                (*pos, held.unwrap_or(3) + 32, true)
+            }
+            Event::MouseWheel { delta, .. } => {
+                // The wheel reports as buttons 64 (up) and 65 (down).
+                match hover {
+                    Some(pos) => (pos, if delta.y > 0.0 { 64 } else { 65 }, true),
+                    None => continue,
+                }
+            }
+            _ => continue,
+        };
+        if let Some((col, row)) = geom.cell(pos) {
+            out.extend_from_slice(&encode_mouse(sgr, button, col, row, pressed));
+        }
+    }
+    out
+}
+
 fn terminal_key_bytes(
     key: Key,
     modifiers: Modifiers,
@@ -5623,6 +5752,95 @@ mod tests {
             terminal_key_bytes(Key::A, Modifiers::COMMAND, false, false),
             None
         );
+    }
+
+    #[test]
+    fn pointer_positions_map_to_terminal_cells() {
+        let geom = TermGeometry {
+            origin: pos2(10.0, 20.0),
+            char_width: 8.0,
+            row_height: 16.0,
+            cols: 4,
+            rows: 2,
+        };
+        assert_eq!(geom.cell(pos2(10.0, 20.0)), Some((0, 0)));
+        assert_eq!(geom.cell(pos2(17.9, 35.9)), Some((0, 0)));
+        assert_eq!(geom.cell(pos2(18.0, 36.0)), Some((1, 1)));
+        // Outside the grid is not reported at all.
+        assert_eq!(geom.cell(pos2(9.0, 20.0)), None);
+        assert_eq!(geom.cell(pos2(42.0, 20.0)), None);
+        assert_eq!(geom.cell(pos2(10.0, 52.0)), None);
+    }
+
+    #[test]
+    fn mouse_reports_follow_the_enabled_mode() {
+        let geom = TermGeometry {
+            origin: pos2(0.0, 0.0),
+            char_width: 10.0,
+            row_height: 10.0,
+            cols: 10,
+            rows: 10,
+        };
+        let press = Event::PointerButton {
+            pos: pos2(15.0, 25.0),
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        };
+        let release = Event::PointerButton {
+            pos: pos2(15.0, 25.0),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        };
+        let motion = Event::PointerMoved(pos2(35.0, 45.0));
+        let wheel = Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: vec2(0.0, 3.0),
+            modifiers: Modifiers::NONE,
+        };
+        let events = [press, release, motion, wheel.clone()];
+        // Tracking off: the pointer stays a UI pointer.
+        assert!(
+            terminal_mouse_reports(MouseMode::Off, false, geom, None, None, &events).is_empty()
+        );
+        // 1000 reports buttons only, no motion: cell (1, 2) in legacy bytes.
+        let reports = terminal_mouse_reports(MouseMode::Press, false, geom, None, None, &events);
+        assert_eq!(reports, b"\x1b[M \"#\x1b[M#\"#");
+        // 1002 adds motion while a button is held, carrying that button.
+        let reports = terminal_mouse_reports(MouseMode::Drag, false, geom, None, Some(0), &events);
+        assert_eq!(reports.len(), 18);
+        assert_eq!(&reports[12..18], b"\x1b[M@$%");
+        // 1003 reports motion with no button held as code 35.
+        let reports = terminal_mouse_reports(MouseMode::Motion, false, geom, None, None, &events);
+        assert_eq!(&reports[12..18], b"\x1b[MC$%");
+        // The wheel needs a hover position to know which cell it hits.
+        assert_eq!(
+            terminal_mouse_reports(
+                MouseMode::Press,
+                true,
+                geom,
+                None,
+                None,
+                std::slice::from_ref(&wheel),
+            ),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            terminal_mouse_reports(
+                MouseMode::Press,
+                true,
+                geom,
+                Some(pos2(5.0, 5.0)),
+                None,
+                &[wheel]
+            ),
+            b"\x1b[<64;1;1M"
+        );
+        // SGR keeps button and cell numbers readable.
+        let reports =
+            terminal_mouse_reports(MouseMode::Press, true, geom, None, None, &events[..2]);
+        assert_eq!(reports, b"\x1b[<0;2;3M\x1b[<0;2;3m");
     }
 
     #[test]
