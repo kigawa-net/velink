@@ -68,6 +68,8 @@ Command Palette の **Associate Environment** でパスを指定すると検証�
 ネットワーク制限のまま `docker`/`podman run -it` のターミナルタブとして開きます。
 起動したタブは環境とアプリ名を保持し、ウィンドウが閉じた後も **Relaunch** で
 同じ定義から再起動できます。
+`placement: remote` のアプリは exkes のランタイムへ端末タブで接続します
+（`velink deploy` で RUNNING にしておく。画面転送は未実装）。
 
 開いた URL は `~/.config/velink/history.json` に記録され、Command Palette の
 **History: …** から再利用できます（外部ブラウザ内部の履歴は取得しません）。
