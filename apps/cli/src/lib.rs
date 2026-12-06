@@ -1593,13 +1593,25 @@ fn remote_shell(
         )));
     }
 
-    let issued = client.create_terminal_session(&runtime.id)?;
-    let session = terminal::TerminalSession {
-        token: issued.token,
-        expires_in_secs: None,
-    };
     let gateway = velink_runtime::remote::terminal_gateway_url(&target.remote.endpoint);
-    let connection = terminal::connect(&gateway, &session, (cols, rows))?;
+    // The gateway refuses admission until the controller records a Ready
+    // observation for a runtime that just started; that window closes by
+    // itself, so mint a new token per attempt instead of failing outright.
+    let connection = terminal::connect_admitting(
+        || {
+            client
+                .create_terminal_session(&runtime.id)
+                .map(|issued| terminal::TerminalSession {
+                    token: issued.token,
+                    expires_in_secs: None,
+                })
+                .map_err(|error| terminal::TerminalError::Connect(error.to_string()))
+        },
+        &gateway,
+        (cols, rows),
+        8,
+        std::time::Duration::from_secs(2),
+    )?;
     let code = terminal::run_once(&connection, command, std::time::Duration::from_millis(10))?;
     velink_env::audit_log(
         dir,

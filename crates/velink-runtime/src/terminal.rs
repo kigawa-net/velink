@@ -79,6 +79,7 @@ pub fn parse_agent_frame(text: &str) -> AgentFrame {
     serde_json::from_str(text).unwrap_or(AgentFrame::Unknown)
 }
 
+#[derive(Debug)]
 pub enum TerminalEvent {
     Output(String),
     Exit(Option<i32>),
@@ -119,6 +120,9 @@ pub struct TerminalConnection {
     pub events: Receiver<TerminalEvent>,
     outbound: mpsc::Sender<String>,
     worker: Option<JoinHandle<()>>,
+    /// Events read back while probing whether the gateway admitted the
+    /// session, handed out again instead of being lost.
+    pending: std::sync::Mutex<std::collections::VecDeque<TerminalEvent>>,
 }
 
 impl TerminalConnection {
@@ -140,6 +144,9 @@ impl TerminalConnection {
 
     /// Non-blocking poll of the next event.
     pub fn try_next(&self) -> Result<Option<TerminalEvent>, TerminalError> {
+        if let Some(event) = self.take_pending() {
+            return Ok(Some(event));
+        }
         match self.events.try_recv() {
             Ok(event) => Ok(Some(event)),
             Err(TryRecvError::Empty) => Ok(None),
@@ -151,7 +158,24 @@ impl TerminalConnection {
 
     /// Blocking wait for the next event.
     pub fn next_event(&self) -> Option<TerminalEvent> {
+        if let Some(event) = self.take_pending() {
+            return Some(event);
+        }
         self.events.recv().ok()
+    }
+
+    fn take_pending(&self) -> Option<TerminalEvent> {
+        self.pending
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.pop_front())
+    }
+
+    /// Put an event back so the next read returns it first.
+    fn replay(&self, event: TerminalEvent) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.push_back(event);
+        }
     }
 }
 
@@ -294,11 +318,96 @@ pub fn connect(
         events: event_rx,
         outbound: out_tx,
         worker: Some(worker),
+        pending: std::sync::Mutex::new(std::collections::VecDeque::new()),
     })
 }
 
-/// Run a command and print its output until the shell exits. Reads stdin
-/// only when it is not a terminal, so a piped command terminates.
+/// True when the gateway refused admission rather than the session ending.
+///
+/// The gateway upgrades the socket first and rejects the auth frame with
+/// `terminal session rejected` / 1008 when the runtime is not admitting
+/// yet — typically because the controller has not recorded a Ready
+/// observation for a runtime that just started.
+pub fn is_admission_rejection(event: &TerminalEvent) -> bool {
+    let text = match event {
+        TerminalEvent::Error(message) | TerminalEvent::Closed(message) => message.as_str(),
+        TerminalEvent::Output(_) | TerminalEvent::Exit(_) => return false,
+    };
+    text.contains("terminal session rejected")
+}
+
+/// Connect, re-issuing the token while the gateway refuses admission.
+///
+/// `issue` mints a fresh single-use token on every attempt: a rejected
+/// session may have consumed the previous one. The gateway only decides
+/// admission after the socket is up, so each attempt reads the first event
+/// and gives the session back to the caller when it is not a rejection.
+///
+/// Rejections are transient: the controller records the Ready observation
+/// on its next reconcile and admission opens by itself. `attempts` is
+/// therefore the whole budget, spread over `delay` between tries.
+pub fn connect_admitting<F>(
+    mut issue: F,
+    gateway_url: &str,
+    size: (u16, u16),
+    attempts: u32,
+    delay: std::time::Duration,
+) -> Result<TerminalConnection, TerminalError>
+where
+    F: FnMut() -> Result<TerminalSession, TerminalError>,
+{
+    let attempts = attempts.max(1);
+    let mut last = TerminalError::Connect("the terminal session was not opened".to_owned());
+    for round in 0..attempts {
+        if round > 0 {
+            thread::sleep(delay);
+        }
+        let session = match issue() {
+            Ok(session) => session,
+            Err(error) => {
+                // A token that cannot be minted is a real failure, except
+                // for the same transient admission window on the API side.
+                last = error;
+                continue;
+            }
+        };
+        let connection = match connect(gateway_url, &session, size) {
+            Ok(connection) => connection,
+            Err(error) => {
+                last = error;
+                continue;
+            }
+        };
+        match connection
+            .events
+            .recv_timeout(std::time::Duration::from_secs(3))
+        {
+            Ok(event) if is_admission_rejection(&event) => {
+                last = TerminalError::Connect(event_text(&event).to_owned());
+                continue;
+            }
+            // The session started: whatever arrived first belongs to the
+            // caller, who would otherwise have read it next.
+            Ok(event) => connection.replay(event),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                last = TerminalError::Connect("the gateway closed the session".to_owned());
+                continue;
+            }
+        }
+        return Ok(connection);
+    }
+    Err(last)
+}
+
+fn event_text(event: &TerminalEvent) -> &str {
+    match event {
+        TerminalEvent::Error(message) | TerminalEvent::Closed(message) => message.as_str(),
+        TerminalEvent::Output(_) => "terminal output",
+        TerminalEvent::Exit(_) => "the session exited",
+    }
+}
+
 pub fn run_once(
     connection: &TerminalConnection,
     command: Option<&str>,
@@ -411,5 +520,71 @@ mod tests {
         let frame = input_frame("echo \"a\"\t\u{1b}[31m");
         let parsed: serde_json::Value = serde_json::from_str(&frame).unwrap();
         assert_eq!(parsed["data"], "echo \"a\"\t\u{1b}[31m");
+    }
+
+    #[test]
+    fn only_gateway_rejections_are_admission_rejections() {
+        assert!(is_admission_rejection(&TerminalEvent::Error(
+            "terminal session rejected".to_owned()
+        )));
+        // The gateway closes with the same text, so either frame may arrive.
+        assert!(is_admission_rejection(&TerminalEvent::Closed(
+            "terminal session rejected".to_owned()
+        )));
+        // An agent error and a normal close are not the admission window.
+        assert!(!is_admission_rejection(&TerminalEvent::Error(
+            "command not found".to_owned()
+        )));
+        assert!(!is_admission_rejection(&TerminalEvent::Closed(
+            "terminal closed".to_owned()
+        )));
+        assert!(!is_admission_rejection(&TerminalEvent::Output(
+            "banner".to_owned()
+        )));
+    }
+
+    #[test]
+    fn a_replayed_event_is_read_before_the_socket() {
+        let (outbound, _out_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        let connection = TerminalConnection {
+            events: event_rx,
+            outbound,
+            worker: None,
+            pending: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        };
+        event_tx
+            .send(TerminalEvent::Output("later".to_owned()))
+            .unwrap();
+        connection.replay(TerminalEvent::Output("banner".to_owned()));
+        match connection.try_next().unwrap() {
+            Some(TerminalEvent::Output(text)) => assert_eq!(text, "banner"),
+            other => panic!("expected the replayed banner, got {other:?}"),
+        }
+        match connection.try_next().unwrap() {
+            Some(TerminalEvent::Output(text)) => assert_eq!(text, "later"),
+            other => panic!("expected the socket event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn connect_admitting_spends_the_whole_budget() {
+        let calls = std::cell::Cell::new(0);
+        let error = match connect_admitting(
+            || {
+                calls.set(calls.get() + 1);
+                Err(TerminalError::Connect("no route to the api".to_owned()))
+            },
+            "ws://127.0.0.1:1/v1/terminal",
+            (80, 24),
+            3,
+            std::time::Duration::from_millis(1),
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("an unreachable gateway must not connect"),
+        };
+        // Every attempt gets a fresh token, so a rejected one costs nothing.
+        assert_eq!(calls.get(), 3);
+        assert!(error.to_string().contains("no route to the api"));
     }
 }

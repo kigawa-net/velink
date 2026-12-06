@@ -4543,16 +4543,26 @@ fn environment_remote_terminal(
             runtime.status
         ));
     }
-    let issued = client
-        .create_terminal_session(&runtime.id)
-        .map_err(|error| format!("{application}: {error}"))?;
-    let session = velink_runtime::TerminalSession {
-        token: issued.token,
-        expires_in_secs: None,
-    };
     let gateway = velink_runtime::remote::terminal_gateway_url(&remote.endpoint);
-    velink_runtime::terminal::connect(&gateway, &session, (80, 24))
-        .map_err(|error| format!("{application}: {error}"))
+    // Admission opens once the controller records a Ready observation for a
+    // runtime that just started. That window closes by itself, so mint a new
+    // token per attempt rather than failing the tab outright.
+    velink_runtime::terminal::connect_admitting(
+        || {
+            client
+                .create_terminal_session(&runtime.id)
+                .map(|issued| velink_runtime::TerminalSession {
+                    token: issued.token,
+                    expires_in_secs: None,
+                })
+                .map_err(|error| velink_runtime::TerminalError::Connect(error.to_string()))
+        },
+        &gateway,
+        (80, 24),
+        8,
+        std::time::Duration::from_secs(2),
+    )
+    .map_err(|error| format!("{application}: {error}"))
 }
 
 /// A terminal command for a CLI-only container application, if the manifest

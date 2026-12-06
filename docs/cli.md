@@ -347,6 +347,9 @@ velink remote shell editor --cols 120 --rows 40
   `/v1/terminal` へ最初のフレームで認証します（URL・ヘッダにトークンを載せない）
 - 入力・出力は JSON フレーム（`input` / `output` / `resize` / `exit` / `error`）。
   この層は `velink-runtime::terminal` にあり、将来の端末タブも同じ実装を使います
+- gateway は起動直後の Runtime を `terminal session rejected`（1008）で拒否することが
+  あります（コントローラが Ready 観測を記録するまでの間）。これは自己解決するため、
+  `connect_admitting` がトークンを発行し直して最大 8 回・2 秒間隔で再試行します
 - `--command` はコマンドを送って出力を表示し、シェル終了で戻ります
 - 接続と実行は監査ログ（`remote-shell`）に残ります。トークンと入出力の内容は残しません
 
