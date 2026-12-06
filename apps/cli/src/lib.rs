@@ -502,16 +502,31 @@ fn init(dir: &Path, name: Option<String>) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Resolver that pins missing image digests at lock time. Disabled in
+/// tests so `cargo test` never reaches for a container CLI or a registry
+/// (CI runners have Podman, dev machines may or may not: pinning must not
+/// decide whether a test passes).
+fn pin_resolver() -> impl Fn(&str) -> Result<String, String> {
+    #[cfg(test)]
+    let resolver: fn(&str) -> Result<String, String> =
+        |_| Err("image pinning is disabled in tests".to_owned());
+    #[cfg(not(test))]
+    let resolver = {
+        let runtime = ContainerRuntime::from_env();
+        move |repository: &str| {
+            runtime
+                .resolve_image_digest(repository)
+                .map_err(|error| error.to_string())
+        }
+    };
+    resolver
+}
+
 fn lock(dir: &Path) -> Result<(), CliError> {
     let environment = Environment::load(dir)?;
     // Pin images registered without a digest first, so the lock records
     // what would actually run ("register, then Lock, then run").
-    let runtime = ContainerRuntime::from_env();
-    let report = environment.pin_missing_images(|repository| {
-        runtime
-            .resolve_image_digest(repository)
-            .map_err(|error| error.to_string())
-    })?;
+    let report = environment.pin_missing_images(pin_resolver())?;
     for (name, reason) in &report.failed {
         println!("! {name}: image digest not pinned: {reason}");
     }
