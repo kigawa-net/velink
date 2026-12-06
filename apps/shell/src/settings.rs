@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::navigation::SearchEngine;
+use crate::shortcuts;
 
 pub const VERSION: u32 = 1;
 
@@ -29,6 +30,10 @@ pub struct Settings {
     pub theme: Theme,
     #[serde(default)]
     pub search_engine: SearchEngine,
+    /// Shortcut overrides keyed by action id. Missing or invalid entries
+    /// fall back to the defaults in [`crate::shortcuts`].
+    #[serde(default)]
+    pub shortcuts: std::collections::BTreeMap<String, String>,
 }
 
 impl Settings {
@@ -37,7 +42,7 @@ impl Settings {
             return Self::default();
         };
         match serde_json::from_str::<Self>(&text) {
-            Ok(settings) if settings.version == VERSION => settings,
+            Ok(settings) if settings.version == VERSION => settings.normalized(),
             _ => Self::default(),
         }
     }
@@ -57,6 +62,7 @@ impl Settings {
         self.version = VERSION;
         self.firefox_bin = normalize(self.firefox_bin);
         self.chromium_bin = normalize(self.chromium_bin);
+        self.shortcuts = shortcuts::sanitize(&self.shortcuts);
         self
     }
 }
@@ -96,6 +102,7 @@ mod tests {
             chromium_bin: None,
             theme: Theme::Light,
             search_engine: SearchEngine::Google,
+            shortcuts: Default::default(),
         };
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path), settings);
@@ -109,6 +116,7 @@ mod tests {
             chromium_bin: Some(" /usr/bin/google-chrome ".into()),
             theme: Theme::Dark,
             search_engine: SearchEngine::DuckDuckGo,
+            shortcuts: Default::default(),
         }
         .normalized();
         assert_eq!(settings.firefox_bin, None);

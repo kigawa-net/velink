@@ -78,8 +78,14 @@ Command Palette の **Associate Environment** でパスを指定すると検証�
 ブックマークは Command Palette の **Bookmark: …** から開けます。
 
 `Ctrl+,` で設定を開き、Firefox / Chromium の実行ファイルパス、
-ダーク／ライトテーマ、検索エンジンを指定できます（`~/.config/velink/settings.json`）。
-ブラウザパスの変更はランタイムの次回起動時に反映されます。
+ダーク／ライトテーマ、検索エンジン、ショートカットを指定できます
+（`~/.config/velink/settings.json`）。ブラウザパスの変更はランタイムの
+次回起動時に反映されます。
+
+ショートカットは設定ダイアログの一覧で再割り当てできます（例 `Ctrl+Shift+N`）。
+空白＝既定値、解析できない入力は保存時に既定へ戻します。設定ファイルは
+`"shortcuts": {"tab.new": "Ctrl+J"}` の形でオーバーライドを持ち、
+未対応のアクションや壊れた値は無視されます。
 
 操作の監査ログを `~/.local/state/velink/audit.jsonl`（`XDG_STATE_HOME` を尊重）に JSONL で追記します。
 ブラウザ起動、URL 移動、タブ終了、設定変更、クリップボード設定（サイズのみ）などを記録し、

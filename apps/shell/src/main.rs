@@ -9,6 +9,7 @@ mod layout;
 mod navigation;
 mod session;
 mod settings;
+mod shortcuts;
 mod theme;
 mod typing;
 
