@@ -659,20 +659,140 @@ fn ch_width(ch: char) -> usize {
     }
 }
 
+/// Modifier state for terminal key encoding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl Modifiers {
+    pub const NONE: Self = Self {
+        ctrl: false,
+        alt: false,
+        shift: false,
+    };
+
+    /// xterm's modifier parameter: 1 + shift(1) + alt(2) + ctrl(4).
+    fn param(self) -> u16 {
+        1 + u16::from(self.shift) + 2 * u16::from(self.alt) + 4 * u16::from(self.ctrl)
+    }
+
+    fn any(self) -> bool {
+        self.ctrl || self.alt || self.shift
+    }
+}
+
+/// Control byte for `Ctrl+<key>` (`Ctrl+A` is 0x01 ... `Ctrl+Z` is 0x1a),
+/// including the punctuation and digit aliases xterm accepts.
+fn control_byte(ch: char) -> Option<u8> {
+    match ch {
+        'a'..='z' | 'A'..='Z' => Some(ch.to_ascii_uppercase() as u8 - b'A' + 1),
+        ' ' | '@' | '2' => Some(0),
+        '[' | '3' => Some(0x1b),
+        '\\' | '4' => Some(0x1c),
+        ']' | '5' => Some(0x1d),
+        '^' | '6' => Some(0x1e),
+        '_' | '7' | '/' => Some(0x1f),
+        '?' | '8' => Some(0x7f),
+        _ => None,
+    }
+}
+
 /// Encode a physical key as terminal input bytes.
 pub fn encode_key(key: Key) -> Vec<u8> {
+    encode_key_mods(key, Modifiers::NONE)
+}
+
+/// Encode a key with its modifiers, following xterm conventions:
+/// Ctrl+letter becomes a control byte, Alt prefixes ESC, and modified
+/// navigation/function keys use `CSI 1;m X` / `CSI n;m ~`.
+pub fn encode_key_mods(key: Key, mods: Modifiers) -> Vec<u8> {
+    let alt_prefix = |bytes: &[u8]| -> Vec<u8> {
+        if mods.alt {
+            let mut out = vec![0x1b];
+            out.extend_from_slice(bytes);
+            out
+        } else {
+            bytes.to_vec()
+        }
+    };
+    // Modified cursor keys: `CSI 1 ; m <final>`.
+    let cursor_key = |final_byte: u8, plain: &[u8]| -> Vec<u8> {
+        if mods.any() {
+            format!("\x1b[1;{}{}", mods.param(), final_byte as char).into_bytes()
+        } else {
+            plain.to_vec()
+        }
+    };
+    // Modified tilde keys: `CSI n ; m ~`.
+    let tilde_key = |number: u16| -> Vec<u8> {
+        if mods.any() {
+            format!("\x1b[{};{}~", number, mods.param()).into_bytes()
+        } else {
+            format!("\x1b[{}~", number).into_bytes()
+        }
+    };
     match key {
-        Key::Char(ch) => ch.to_string().into_bytes(),
-        Key::Enter => b"\r".to_vec(),
-        Key::Backspace => b"\x7f".to_vec(),
-        Key::Tab => b"\t".to_vec(),
-        Key::Escape => b"\x1b".to_vec(),
-        Key::Up => b"\x1b[A".to_vec(),
-        Key::Down => b"\x1b[B".to_vec(),
-        Key::Right => b"\x1b[C".to_vec(),
-        Key::Left => b"\x1b[D".to_vec(),
-        Key::Home => b"\x1b[H".to_vec(),
-        Key::End => b"\x1b[F".to_vec(),
+        Key::Char(ch) => {
+            if mods.ctrl {
+                if let Some(byte) = control_byte(ch) {
+                    let mut out = Vec::new();
+                    if mods.alt {
+                        out.push(0x1b);
+                    }
+                    out.push(byte);
+                    return out;
+                }
+            }
+            alt_prefix(ch.to_string().as_bytes())
+        }
+        Key::Enter => alt_prefix(b"\r"),
+        Key::Backspace => {
+            if mods.ctrl {
+                alt_prefix(b"\x08")
+            } else {
+                alt_prefix(b"\x7f")
+            }
+        }
+        // Shift+Tab is Backtab (`CSI Z`).
+        Key::Tab if mods.shift && !mods.ctrl && !mods.alt => b"\x1b[Z".to_vec(),
+        Key::Tab => alt_prefix(b"\t"),
+        Key::Escape => alt_prefix(b"\x1b"),
+        Key::Up => cursor_key(b'A', b"\x1b[A"),
+        Key::Down => cursor_key(b'B', b"\x1b[B"),
+        Key::Right => cursor_key(b'C', b"\x1b[C"),
+        Key::Left => cursor_key(b'D', b"\x1b[D"),
+        Key::Home => cursor_key(b'H', b"\x1b[H"),
+        Key::End => cursor_key(b'F', b"\x1b[F"),
+        Key::Insert => tilde_key(2),
+        Key::Delete => tilde_key(3),
+        Key::PageUp => tilde_key(5),
+        Key::PageDown => tilde_key(6),
+        // F1-F4 are SS3 (`ESC O P`) when unmodified.
+        Key::F1 => function_key(b'P', mods),
+        Key::F2 => function_key(b'Q', mods),
+        Key::F3 => function_key(b'R', mods),
+        Key::F4 => function_key(b'S', mods),
+        Key::F5 => tilde_key(15),
+        Key::F6 => tilde_key(17),
+        Key::F7 => tilde_key(18),
+        Key::F8 => tilde_key(19),
+        Key::F9 => tilde_key(20),
+        Key::F10 => tilde_key(21),
+        Key::F11 => tilde_key(23),
+        Key::F12 => tilde_key(24),
+    }
+}
+
+/// F1-F4: SS3 (`ESC O <final>`) when plain, `CSI 1 ; m <final>` when
+/// modified.
+fn function_key(final_byte: u8, mods: Modifiers) -> Vec<u8> {
+    if mods.any() {
+        format!("\x1b[1;{}{}", mods.param(), final_byte as char).into_bytes()
+    } else {
+        vec![0x1b, b'O', final_byte]
     }
 }
 
@@ -690,6 +810,22 @@ pub enum Key {
     Left,
     Home,
     End,
+    Insert,
+    Delete,
+    PageUp,
+    PageDown,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
 }
 
 #[cfg(test)]
@@ -978,6 +1114,57 @@ mod tests {
         assert_eq!(screen.cols(), 3);
         assert_eq!(screen.line_text(0), Some("hel".to_owned()));
         assert_eq!(screen.cursor(), Cursor { row: 0, col: 2 });
+    }
+
+    #[test]
+    fn modified_keys_encode_xterm_sequences() {
+        use Modifiers as M;
+        let ctrl = M {
+            ctrl: true,
+            alt: false,
+            shift: false,
+        };
+        let alt = M {
+            ctrl: false,
+            alt: true,
+            shift: false,
+        };
+        let shift = M {
+            ctrl: false,
+            alt: false,
+            shift: true,
+        };
+        // Ctrl+letter becomes a control byte; Ctrl+Alt prefixes ESC too.
+        assert_eq!(encode_key_mods(Key::Char('c'), ctrl), vec![3]);
+        assert_eq!(encode_key_mods(Key::Char('c'), alt), b"\x1bc");
+        assert_eq!(
+            encode_key_mods(
+                Key::Char('c'),
+                M {
+                    ctrl: true,
+                    alt: true,
+                    shift: false
+                }
+            ),
+            vec![0x1b, 3]
+        );
+        // xterm's punctuation aliases for control bytes.
+        assert_eq!(encode_key_mods(Key::Char('['), ctrl), vec![0x1b]);
+        assert_eq!(encode_key_mods(Key::Char('/'), ctrl), vec![0x1f]);
+        // Modified cursor keys use CSI 1;m.
+        assert_eq!(encode_key_mods(Key::Left, ctrl), b"\x1b[1;5D");
+        assert_eq!(encode_key_mods(Key::Up, alt), b"\x1b[1;3A");
+        assert_eq!(encode_key_mods(Key::Home, shift), b"\x1b[1;2H");
+        // Modified tilde keys use CSI n;m.
+        assert_eq!(encode_key_mods(Key::Delete, ctrl), b"\x1b[3;5~");
+        assert_eq!(encode_key_mods(Key::PageDown, alt), b"\x1b[6;3~");
+        // Shift+Tab is Backtab.
+        assert_eq!(encode_key_mods(Key::Tab, shift), b"\x1b[Z");
+        // F1-F4 stay SS3 when plain, CSI 1;m when modified.
+        assert_eq!(encode_key_mods(Key::F1, Modifiers::NONE), b"\x1bOP");
+        assert_eq!(encode_key_mods(Key::F5, Modifiers::NONE), b"\x1b[15~");
+        assert_eq!(encode_key_mods(Key::F5, ctrl), b"\x1b[15;5~");
+        assert_eq!(encode_key_mods(Key::F12, alt), b"\x1b[24;3~");
     }
 
     #[test]
