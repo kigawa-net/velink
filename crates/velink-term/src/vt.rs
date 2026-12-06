@@ -109,6 +109,11 @@ enum State {
     OscEnd {
         buf: Vec<u8>,
     },
+    /// Charset designation (`ESC ( x` / `ESC ) x`): the next byte selects
+    /// the set for G0 (`(`) or G1 (`)`).
+    Charset {
+        group: u8,
+    },
 }
 
 /// Incremental byte parser. Keeps incomplete sequences across `feed` calls.
@@ -116,6 +121,12 @@ enum State {
 pub struct Parser {
     state: State,
     pending_utf8: Vec<u8>,
+    /// G0 designated as DEC Special Graphics (`ESC ( 0`).
+    g0_graphics: bool,
+    /// G1 designated as DEC Special Graphics (`ESC ) 0`).
+    g1_graphics: bool,
+    /// Whether G1 is selected (SO), rather than G0 (SI, the default).
+    shift_out: bool,
 }
 
 impl Parser {
@@ -146,6 +157,15 @@ impl Parser {
                 0x09 => ops.push(Op::Tab),
                 0x0a..=0x0c => ops.push(Op::Newline),
                 0x0d => ops.push(Op::CarriageReturn),
+                // SO selects G1, SI selects G0 (the default).
+                0x0e => {
+                    self.flush_utf8(ops);
+                    self.shift_out = true;
+                }
+                0x0f => {
+                    self.flush_utf8(ops);
+                    self.shift_out = false;
+                }
                 0x00..=0x1f => {}
                 0x7f => {}
                 _ => self.feed_utf8(byte, ops),
@@ -163,9 +183,11 @@ impl Parser {
                     self.state = State::Osc { buf: Vec::new() };
                 }
                 b'(' | b')' => {
-                    // Charset selection: consume one more byte, ignore both.
-                    self.state = State::Ground;
-                    self.pending_utf8.push(byte);
+                    // Charset designation: the next byte names the set.
+                    self.flush_utf8(ops);
+                    self.state = State::Charset {
+                        group: u8::from(byte == b')'),
+                    };
                 }
                 b'M' => {
                     // Reverse index: treat as cursor up.
@@ -190,6 +212,36 @@ impl Parser {
             State::Csi { .. } => self.feed_csi(byte, ops),
             State::Osc { .. } => self.feed_osc(byte, ops),
             State::OscEnd { .. } => self.feed_osc_end(byte, ops),
+            State::Charset { group } => {
+                // Only `0` selects DEC Special Graphics; every other
+                // designation (notably `B` for ASCII) means no mapping.
+                let graphics = byte == b'0';
+                if group == 0 {
+                    self.g0_graphics = graphics;
+                } else {
+                    self.g1_graphics = graphics;
+                }
+                self.state = State::Ground;
+            }
+        }
+    }
+
+    /// Whether DEC Special Graphics is the active character set.
+    fn graphics_active(&self) -> bool {
+        if self.shift_out {
+            self.g1_graphics
+        } else {
+            self.g0_graphics
+        }
+    }
+
+    /// Emit decoded text, mapping it through DEC Special Graphics while
+    /// that set is active.
+    fn emit_text(&self, text: &str, ops: &mut Vec<Op>) {
+        if self.graphics_active() {
+            ops.extend(text.chars().map(|ch| Op::Text(dec_graphics(ch))));
+        } else {
+            ops.extend(text.chars().map(Op::Text));
         }
     }
 
@@ -267,7 +319,7 @@ impl Parser {
                         let text =
                             String::from_utf8_lossy(&self.pending_utf8[..valid]).into_owned();
                         self.pending_utf8.drain(..valid);
-                        ops.extend(text.chars().map(Op::Text));
+                        self.emit_text(&text, ops);
                         continue;
                     }
                     match error.error_len() {
@@ -294,7 +346,7 @@ impl Parser {
         // this when no valid split point remains.
         let text = String::from_utf8_lossy(&self.pending_utf8).into_owned();
         self.pending_utf8.clear();
-        ops.extend(text.chars().map(Op::Text));
+        self.emit_text(&text, ops);
     }
 
     fn feed_csi(&mut self, byte: u8, ops: &mut Vec<Op>) {
@@ -473,6 +525,51 @@ fn extended_color(rest: &[u16], target: &mut crate::screen::Color) -> usize {
     }
 }
 
+/// DEC Special Graphics (VT220 Programmer Reference Manual, Table 2-4):
+/// ASCII `0x5f..=0x7e` becomes the line-drawing glyph ncurses, dialog and
+/// htop draw boxes with. Anything else passes through unchanged.
+fn dec_graphics(ch: char) -> char {
+    let code = ch as u32;
+    if !(0x5f..=0x7e).contains(&code) {
+        return ch;
+    }
+    const TABLE: [char; 32] = [
+        '\u{00a0}', // 5f blank
+        '\u{25c6}', // 60 black diamond
+        '\u{2592}', // 61 medium shade
+        '\u{2409}', // 62 symbol for HT
+        '\u{240c}', // 63 symbol for FF
+        '\u{240d}', // 64 symbol for CR
+        '\u{240a}', // 65 symbol for LF
+        '\u{00b0}', // 66 degree
+        '\u{00b1}', // 67 plus-minus
+        '\u{2424}', // 68 symbol for NL
+        '\u{240b}', // 69 symbol for VT
+        '\u{2518}', // 6a lower right corner
+        '\u{2510}', // 6b upper right corner
+        '\u{250c}', // 6c upper left corner
+        '\u{2514}', // 6d lower left corner
+        '\u{253c}', // 6e crossing lines
+        '\u{23ba}', // 6f scan line 1
+        '\u{23bb}', // 70 scan line 3
+        '\u{2500}', // 71 scan line 5 (unified with box drawing)
+        '\u{23bc}', // 72 scan line 7
+        '\u{23bd}', // 73 scan line 9
+        '\u{251c}', // 74 left tee
+        '\u{2524}', // 75 right tee
+        '\u{2534}', // 76 bottom tee
+        '\u{252c}', // 77 top tee
+        '\u{2502}', // 78 vertical line
+        '\u{2264}', // 79 less than or equal
+        '\u{2265}', // 7a greater than or equal
+        '\u{03c0}', // 7b pi
+        '\u{2260}', // 7c not equal
+        '\u{00a3}', // 7d pound sign
+        '\u{00b7}', // 7e middle dot
+    ];
+    TABLE[(code - 0x5f) as usize]
+}
+
 fn is_utf8_start(byte: u8) -> bool {
     // A new leading byte while a sequence is incomplete means the previous
     // bytes were invalid.
@@ -630,6 +727,56 @@ mod tests {
         assert_eq!(parse(b"\x1b[ q"), vec![Op::SetCursorStyle(0)]);
         // Without the SP intermediate it is not DECSCUSR.
         assert!(parse(b"\x1b[3q").is_empty());
+    }
+
+    #[test]
+    fn dec_special_graphics_maps_line_drawing() {
+        // G0 designated as graphics: box-drawing letters become glyphs,
+        // and `ESC ( B` switches back to ASCII.
+        let mut parser = Parser::new();
+        assert_eq!(
+            parser.feed(b"\x1b(0jklmqx\x1b(B"),
+            vec![
+                Op::Text('\u{2518}'),
+                Op::Text('\u{2510}'),
+                Op::Text('\u{250c}'),
+                Op::Text('\u{2514}'),
+                Op::Text('\u{2500}'),
+                Op::Text('\u{2502}'),
+            ]
+        );
+        assert_eq!(parser.feed(b"jklmqx"), parse(b"jklmqx"));
+        // Uppercase, digits and non-ASCII text are untouched; the
+        // lowercase letters in 0x60..=0x7e follow the DEC table
+        // (`b`/`c` are the HT/FF symbols, not letters).
+        assert_eq!(
+            parser.feed(b"\x1b(0A1\xe3\x81\x82"),
+            vec![Op::Text('A'), Op::Text('1'), Op::Text('\u{3042}')]
+        );
+        assert_eq!(
+            parser.feed(b"\x1b(0bc"),
+            vec![Op::Text('\u{2409}'), Op::Text('\u{240c}')]
+        );
+    }
+
+    #[test]
+    fn dec_special_graphics_via_g1_and_shift_out() {
+        // `ESC ) 0` designates G1; SO selects it, SI returns to G0.
+        let mut parser = Parser::new();
+        assert_eq!(
+            parser.feed(b"\x1b)0\x0ejkl\x0fjkl"),
+            vec![
+                Op::Text('\u{2518}'),
+                Op::Text('\u{2510}'),
+                Op::Text('\u{250c}'),
+                Op::Text('j'),
+                Op::Text('k'),
+                Op::Text('l'),
+            ]
+        );
+        // An unknown designation (user-defined set) maps nothing.
+        let mut parser = Parser::new();
+        assert_eq!(parser.feed(b"\x1b(Ujkl"), parse(b"jkl"));
     }
 
     #[test]
