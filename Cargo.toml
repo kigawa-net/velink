@@ -6,6 +6,7 @@ members = [
     "crates/velink-runtime",
     "crates/velink-env",
     "crates/velink-term",
+    "crates/velink-vdsp",
     "crates/wayland-compositor",
     "apps/desktop",
     "apps/shell",
@@ -24,6 +25,7 @@ velink-ipc = { path = "crates/velink-ipc" }
 velink-runtime = { path = "crates/velink-runtime" }
 velink-env = { path = "crates/velink-env" }
 velink-term = { path = "crates/velink-term" }
+velink-vdsp = { path = "crates/velink-vdsp" }
 wayland-compositor = { path = "crates/wayland-compositor" }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
