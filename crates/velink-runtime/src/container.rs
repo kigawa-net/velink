@@ -328,6 +328,109 @@ impl ContainerRuntime {
         Ok(collected)
     }
 
+    /// Copy a host path into every running container of the application
+    /// (`podman cp <host> <container>:<path>`). Returns the container names
+    /// that received the copy. Empty when nothing runs, not an error.
+    pub fn copy_into_application(
+        &self,
+        application: &str,
+        host: &std::path::Path,
+        container_path: &str,
+    ) -> Result<Vec<String>, RuntimeError> {
+        self.copy_application(application, &host.to_string_lossy(), container_path, true)
+    }
+
+    /// Copy a path out of every running container of the application
+    /// (`podman cp <container>:<path> <host>`).
+    pub fn copy_from_application(
+        &self,
+        application: &str,
+        container_path: &str,
+        host: &std::path::Path,
+    ) -> Result<Vec<String>, RuntimeError> {
+        self.copy_application(application, &host.to_string_lossy(), container_path, false)
+    }
+
+    /// Run a command in one container without capturing its output.
+    fn exec_raw(&self, container: &str, argv: &[&str]) -> Result<(), RuntimeError> {
+        let mut command = std::process::Command::new(&self.config.binary);
+        command
+            .arg("exec")
+            .arg(container)
+            .args(argv)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::null());
+        let output = output_with_retry(&mut command).map_err(|error| {
+            RuntimeError::Backend(format!("could not exec in {container}: {error}"))
+        })?;
+        if !output.status.success() {
+            return Err(RuntimeError::Backend(format!(
+                "{} exec in {container} failed",
+                self.config.binary
+            )));
+        }
+        Ok(())
+    }
+
+    fn copy_application(
+        &self,
+        application: &str,
+        host: &str,
+        container_path: &str,
+        into: bool,
+    ) -> Result<Vec<String>, RuntimeError> {
+        let mut copied = Vec::new();
+        for container in self
+            .list()?
+            .into_iter()
+            .filter(|container| container.application == application)
+        {
+            // `docker cp` needs the destination directory to exist.
+            let mut made_dir = true;
+            if into {
+                if let Some(parent) = std::path::Path::new(container_path).parent() {
+                    if parent != std::path::Path::new("") {
+                        made_dir = self
+                            .exec_raw(&container.name, &["mkdir", "-p", &parent.to_string_lossy()])
+                            .is_ok();
+                    }
+                }
+            }
+            let mut command = std::process::Command::new(&self.config.binary);
+            command
+                .arg("cp")
+                .stdin(Stdio::null())
+                .stderr(Stdio::piped());
+            if into {
+                command
+                    .arg(host)
+                    .arg(format!("{}:{container_path}", container.name));
+            } else {
+                command
+                    .arg(format!("{}:{container_path}", container.name))
+                    .arg(host);
+            }
+            let output = output_with_retry(&mut command).map_err(|error| {
+                RuntimeError::Backend(format!("could not copy for {}: {error}", container.name))
+            })?;
+            if !output.status.success() {
+                let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                let hint = if into && !made_dir {
+                    " (destination not writable: check readOnlyRootFilesystem and the declared mounts)"
+                } else {
+                    ""
+                };
+                return Err(RuntimeError::Backend(format!(
+                    "{} cp for {} failed: {detail}{hint}",
+                    self.config.binary, container.name
+                )));
+            }
+            copied.push(container.name);
+        }
+        Ok(copied)
+    }
+
     /// Fetch `logs` output for every running container of the application.
     /// Returns `(container name, log output)` pairs in listing order.
     /// An empty result means nothing is running, not an error.
@@ -748,6 +851,79 @@ mod tests {
             std::fs::File::open(&stub).unwrap().sync_all().unwrap()
         }
         (directory, stub)
+    }
+
+    /// Stub `ps` plus a log of every other invocation's arguments.
+    fn stub_ps_recording(ps: &str) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let stub = directory.path().join("podman-stub");
+        let log = directory.path().join("calls.log");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = ps ]; then printf '%s' '{ps}'; else printf '%s\\n' \"$@\" >> {}; fi\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::File::open(&stub).unwrap().sync_all().unwrap();
+        }
+        (directory, stub, log)
+    }
+
+    #[test]
+    fn copy_into_application_uses_cp_for_running_containers() {
+        let (_directory, stub, log) =
+            stub_ps_recording("aaa111 velink-editor-1 velink.application=editor\n");
+        let runtime = ContainerRuntime::new(ContainerConfig::new(stub.to_string_lossy()));
+        let names = runtime
+            .copy_into_application(
+                "editor",
+                std::path::Path::new("/tmp/live.txt"),
+                "/work/live.txt",
+            )
+            .unwrap();
+        assert_eq!(names, vec!["velink-editor-1"]);
+        let recorded = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            recorded.contains("cp\n/tmp/live.txt\nvelink-editor-1:/work/live.txt"),
+            "{recorded}"
+        );
+    }
+
+    #[test]
+    fn copy_from_application_reverses_the_arguments() {
+        let (_directory, stub, log) =
+            stub_ps_recording("aaa111 velink-editor-1 velink.application=editor\n");
+        let runtime = ContainerRuntime::new(ContainerConfig::new(stub.to_string_lossy()));
+        let names = runtime
+            .copy_from_application(
+                "editor",
+                "/work/out.txt",
+                std::path::Path::new("/tmp/out.txt"),
+            )
+            .unwrap();
+        assert_eq!(names, vec!["velink-editor-1"]);
+        let recorded = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            recorded.contains("cp\nvelink-editor-1:/work/out.txt\n/tmp/out.txt"),
+            "{recorded}"
+        );
+    }
+
+    #[test]
+    fn copy_with_no_running_container_is_not_an_error() {
+        let (_directory, stub, log) = stub_ps_recording("");
+        let runtime = ContainerRuntime::new(ContainerConfig::new(stub.to_string_lossy()));
+        let names = runtime
+            .copy_into_application("editor", std::path::Path::new("/tmp/x"), "/work/x")
+            .unwrap();
+        assert!(names.is_empty());
+        assert!(!log.exists(), "nothing to copy means no CLI call");
     }
 
     #[test]
