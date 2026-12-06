@@ -1,5 +1,5 @@
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -153,6 +153,11 @@ pub enum Command {
         /// storage layer (paths outside the mounts, live apps).
         #[arg(long)]
         live: bool,
+    },
+    /// Manage workspace secrets referenced by `valueFrom.secret`.
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
     },
     /// Restore a previous velink.lock from history.
     Rollback {
@@ -428,6 +433,7 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
             destination,
             live,
         } => cp(&cli.dir, &source, &destination, live),
+        Command::Secret { command } => secret(&cli.dir, command),
         Command::Rollback { to } => rollback(&cli.dir, to),
         Command::Export {
             file,
@@ -2601,6 +2607,80 @@ fn snapshot(dir: &Path, command: SnapshotCommand) -> Result<(), CliError> {
     Ok(())
 }
 
+#[derive(Subcommand, Debug)]
+pub enum SecretCommand {
+    /// Store a secret. The value is read from stdin so it never lands in
+    /// the shell history or the process list.
+    Set {
+        /// Name referenced by `valueFrom.secret` in a manifest.
+        name: String,
+    },
+    /// List the stored secret names. Values are never printed.
+    List,
+    /// Remove a stored secret.
+    Rm { name: String },
+}
+
+fn secret(dir: &Path, command: SecretCommand) -> Result<(), CliError> {
+    let mut store =
+        velink_env::SecretStore::load(dir).map_err(|error| CliError::Message(error.to_string()))?;
+    match command {
+        SecretCommand::Set { name } => {
+            let mut value = String::new();
+            io::stdin()
+                .read_to_string(&mut value)
+                .map_err(CliError::Io)?;
+            secret_set_with(dir, &mut store, &name, &value)?;
+            println!("stored secret {}", name.trim());
+        }
+        SecretCommand::List => {
+            let names = store.names();
+            if names.is_empty() {
+                println!("no secrets stored");
+            } else {
+                for name in names {
+                    println!("{name}");
+                }
+            }
+        }
+        SecretCommand::Rm { name } => {
+            store
+                .remove(dir, &name)
+                .map_err(|error| CliError::Message(error.to_string()))?;
+            println!("removed secret {name}");
+            velink_env::audit_log(dir, "secret_rm", &name);
+        }
+    }
+    Ok(())
+}
+
+/// Validate and persist one secret. The value is trimmed of trailing
+/// newlines only; audit records the name, never the value.
+fn secret_set_with(
+    dir: &Path,
+    store: &mut velink_env::SecretStore,
+    name: &str,
+    value: &str,
+) -> Result<(), CliError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(CliError::Message(
+            "secret name must not be empty".to_owned(),
+        ));
+    }
+    let value = value.trim_end_matches(['\r', '\n']).to_owned();
+    if value.is_empty() {
+        return Err(CliError::Message(
+            "read an empty secret from stdin; nothing stored".to_owned(),
+        ));
+    }
+    store
+        .set(dir, name, &value)
+        .map_err(|error| CliError::Message(error.to_string()))?;
+    velink_env::audit_log(dir, "secret_set", name);
+    Ok(())
+}
+
 fn rollback(dir: &Path, to: Option<String>) -> Result<(), CliError> {
     let environment = Environment::load(dir)?;
     let path = environment.rollback_lock(to.as_deref())?;
@@ -4202,12 +4282,79 @@ mod tests {
     }
 
     #[test]
+    fn secret_set_list_and_remove_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = velink_env::SecretStore::load(directory.path()).unwrap();
+        secret_set_with(directory.path(), &mut store, "DB_PASSWORD", "s3cr3t\n").unwrap();
+        secret_set_with(directory.path(), &mut store, "API_TOKEN", "tok").unwrap();
+        let reloaded = velink_env::SecretStore::load(directory.path()).unwrap();
+        assert_eq!(reloaded.names(), vec!["API_TOKEN", "DB_PASSWORD"]);
+        assert_eq!(reloaded.get("DB_PASSWORD"), Some("s3cr3t"));
+
+        // The value never reaches the audit log; only the name does.
+        let audit = fs::read_to_string(directory.path().join(".velink/audit.log")).unwrap();
+        assert!(audit.contains("secret_set"), "{audit}");
+        assert!(audit.contains("DB_PASSWORD"), "{audit}");
+        assert!(!audit.contains("s3cr3t"), "{audit}");
+
+        let mut store = reloaded;
+        store.remove(directory.path(), "DB_PASSWORD").unwrap();
+        assert_eq!(
+            velink_env::SecretStore::load(directory.path())
+                .unwrap()
+                .names(),
+            vec!["API_TOKEN"]
+        );
+    }
+
+    #[test]
+    fn secret_rejects_empty_names_and_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = velink_env::SecretStore::load(directory.path()).unwrap();
+        assert!(secret_set_with(directory.path(), &mut store, "  ", "v").is_err());
+        assert!(secret_set_with(directory.path(), &mut store, "NAME", "\n").is_err());
+        assert!(
+            velink_env::SecretStore::load(directory.path())
+                .unwrap()
+                .names()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn secret_parses_subcommands() {
+        let cli = Cli::try_parse_from(["velink", "secret", "set", "API_TOKEN"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Secret {
+                command: SecretCommand::Set { name }
+            } if name == "API_TOKEN"
+        ));
+        let cli = Cli::try_parse_from(["velink", "secret", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Secret {
+                command: SecretCommand::List
+            }
+        ));
+    }
+
+    #[test]
     fn export_import_round_trip() {
         let source = tempfile::tempdir().unwrap();
         init(source.path(), Some("exported".to_owned())).unwrap();
         lock(source.path()).unwrap();
+        // The secret store must never travel with the environment.
+        let mut store = velink_env::SecretStore::load(source.path()).unwrap();
+        secret_set_with(source.path(), &mut store, "KEEP_ME", "s3cr3t").unwrap();
         let archive = source.path().join("environment.tar");
         export(source.path(), &archive, false).unwrap();
+        let listing = std::process::Command::new("tar")
+            .args(["tf", &archive.to_string_lossy()])
+            .output()
+            .unwrap();
+        let listing = String::from_utf8_lossy(&listing.stdout);
+        assert!(!listing.contains("secrets.json"), "{listing}");
 
         let target = tempfile::tempdir().unwrap();
         import(target.path(), &archive, false).unwrap();

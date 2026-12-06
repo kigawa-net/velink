@@ -9,6 +9,7 @@ pub mod digest;
 pub mod environment;
 pub mod manifest;
 pub mod register;
+pub mod secrets;
 pub mod signature;
 
 pub use audit::log as audit_log;
@@ -26,3 +27,4 @@ pub use manifest::{
     WorkspaceManifest, WorkspaceSpec, is_secret_name,
 };
 pub use register::{NewAppKind, NewApplication, register_application};
+pub use secrets::{SecretError, SecretStore};
