@@ -91,6 +91,11 @@
 >   先に associate することがあるため、親の登録まで保留し、登録後にオフセットを確定する。
 >   親は透明ヒント（WM_TRANSIENT_FOR）、無ければフォーカス中の X11 ウィンドウを使う。
 >   検証: `tests/xwayland_popup.rs`（python-xlib でメニューを作成）。
+> - 追記（2026-12-06）: ショートカットの再設定（UI-10）。設定ダイアログに
+>   アクション別の入力を追加し、`settings.json` の `shortcuts` に
+>   `{"tab.new": "Ctrl+J"}` の形で保存する。空白は既定、解析できない値は
+>   保存時に既定へ戻す。`shortcuts::resolve` が既定と上書きを束ね、
+>   未知のアクションはショートカットを持たない（誤爆しない）。
 > - 追記（2026-12-06）: `velink cp --live` を追加（OB-03）。稼働中のコンテナへ
 >   `podman/docker cp` で直接入れ出し、宣言マウント外のパスも扱える。
 >   実行中コンテナが無ければエラー。`ContainerRuntime::copy_into_application` /

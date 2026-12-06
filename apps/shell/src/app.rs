@@ -4,7 +4,7 @@
 //! internal page until the compositor and web engine land; the model, layout
 //! and input rules are the parts that later phases plug into.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -32,6 +32,7 @@ use crate::layout;
 use crate::navigation::{self, START_URL, SearchEngine};
 use crate::session;
 use crate::settings::{self, Settings, Theme};
+use crate::shortcuts;
 use crate::theme;
 use crate::typing;
 use velink_runtime::{ContainerRuntime, LaunchSpec, MountSpec, NetworkPolicy};
@@ -249,6 +250,8 @@ pub struct Shell {
     settings_chromium: String,
     settings_theme: Theme,
     settings_search: SearchEngine,
+    /// Shortcut overrides being edited in the settings dialog.
+    settings_shortcuts: BTreeMap<String, String>,
     fullscreen: bool,
     pending_launches: HashMap<TabId, f64>,
     /// Remote terminals still connecting, one background attempt per tab.
@@ -269,6 +272,7 @@ impl Shell {
         let bookmarks = Bookmarks::load(&bookmarks_path);
         let settings_path = settings::path();
         let settings = Settings::load(&settings_path);
+        let settings_shortcuts = settings.shortcuts.clone();
         apply_theme(&cc.egui_ctx, settings.theme);
         let settings_theme = settings.theme;
         let settings_search = settings.search_engine;
@@ -331,6 +335,7 @@ impl Shell {
             settings_chromium,
             settings_theme,
             settings_search,
+            settings_shortcuts: settings_shortcuts.clone(),
             fullscreen: false,
             visible_windows: None,
             next_visibility_check: 0.0,
@@ -614,16 +619,31 @@ impl Shell {
             chromium_bin: Some(self.settings_chromium.clone()),
             theme: self.settings_theme,
             search_engine: self.settings_search,
+            shortcuts: self.settings_shortcuts.clone(),
         }
         .normalized();
         self.settings_firefox = settings.firefox_bin.clone().unwrap_or_default();
         self.settings_chromium = settings.chromium_bin.clone().unwrap_or_default();
+        // Blank fields mean "use the default" and are dropped silently; only
+        // a non-empty override that does not parse is worth reporting.
+        let dropped = self
+            .settings_shortcuts
+            .iter()
+            .filter(|(id, text)| !text.trim().is_empty() && !settings.shortcuts.contains_key(*id))
+            .count();
+        self.settings_shortcuts = settings.shortcuts.clone();
         self.settings = settings;
         apply_theme(ctx, self.settings.theme);
         match self.settings.save(&self.settings_path) {
             Ok(()) => {
                 self.audit.log("settings_saved", "updated");
-                self.toast("Settings saved".to_owned());
+                if dropped > 0 {
+                    self.toast(format!(
+                        "Settings saved; {dropped} shortcut(s) reset to the default"
+                    ));
+                } else {
+                    self.toast("Settings saved".to_owned());
+                }
             }
             Err(error) => self.toast(format!("Could not save settings: {error}")),
         }
@@ -746,6 +766,43 @@ impl Shell {
                                 ui.radio_value(&mut self.settings_search, engine, engine.label());
                             }
                         });
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Shortcuts (blank = default)")
+                                .size(11.0)
+                                .color(theme::dim()),
+                        );
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("velink-settings-shortcuts")
+                            .max_height(150.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for action in shortcuts::ACTIONS {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(action.label)
+                                                .size(10.0)
+                                                .color(theme::text()),
+                                        );
+                                        let entry = self
+                                            .settings_shortcuts
+                                            .entry(action.id.to_owned())
+                                            .or_default();
+                                        // Show what fires today: an invalid
+                                        // override falls back to the default.
+                                        let hint =
+                                            shortcuts::resolve(&self.settings.shortcuts, action.id)
+                                                .map(shortcuts::format)
+                                                .unwrap_or_default();
+                                        ui.add(
+                                            TextEdit::singleline(entry)
+                                                .hint_text(hint)
+                                                .desired_width(120.0),
+                                        );
+                                    });
+                                }
+                            });
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new(
@@ -1945,6 +2002,7 @@ impl Shell {
                 self.settings_chromium = self.settings.chromium_bin.clone().unwrap_or_default();
                 self.settings_theme = self.settings.theme;
                 self.settings_search = self.settings.search_engine;
+                self.settings_shortcuts = self.settings.shortcuts.clone();
                 self.settings_open = true;
             }
             Action::AssociateEnvironmentPrompt => {
@@ -1991,20 +2049,21 @@ impl Shell {
         if self.settings_open {
             return;
         }
-        if pressed(ctx, Modifiers::CTRL, Key::Comma) {
+        if self.action_pressed(ctx, "settings.open") {
             self.palette = None;
             self.settings_firefox = self.settings.firefox_bin.clone().unwrap_or_default();
             self.settings_chromium = self.settings.chromium_bin.clone().unwrap_or_default();
             self.settings_theme = self.settings.theme;
             self.settings_search = self.settings.search_engine;
+            self.settings_shortcuts = self.settings.shortcuts.clone();
             self.settings_open = true;
             return;
         }
-        if pressed(ctx, Modifiers::NONE, Key::F11) {
+        if self.action_pressed(ctx, "fullscreen.toggle") {
             self.toggle_fullscreen(ctx);
             return;
         }
-        if pressed(ctx, Modifiers::CTRL, Key::K) {
+        if self.action_pressed(ctx, "palette.command") {
             if palette_open {
                 self.palette = None;
             } else {
@@ -2017,18 +2076,17 @@ impl Shell {
             return;
         }
 
-        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
-        if pressed(ctx, ctrl_shift, Key::N) {
+        if self.action_pressed(ctx, "workspace.new") {
             self.new_workspace();
-        } else if pressed(ctx, ctrl_shift, Key::D) {
+        } else if self.action_pressed(ctx, "split.vertical") {
             self.split(SplitAxis::Vertical);
-        } else if pressed(ctx, ctrl_shift, Key::S) {
+        } else if self.action_pressed(ctx, "security.toggle") {
             self.show_security = !self.show_security;
-        } else if pressed(ctx, ctrl_shift, Key::B) {
+        } else if self.action_pressed(ctx, "bookmark.toggle") {
             self.toggle_bookmark();
-        } else if pressed(ctx, ctrl_shift, Key::T) {
+        } else if self.action_pressed(ctx, "tab.reopen") {
             self.restore_closed_tab();
-        } else if pressed(ctx, ctrl_shift, Key::R) {
+        } else if self.action_pressed(ctx, "workspace.rename") {
             let name = self
                 .workspaces
                 .active()
@@ -2036,26 +2094,26 @@ impl Shell {
                 .unwrap_or_default();
             self.palette = Some(Palette::workspace_name(name));
             self.chrome_open = true;
-        } else if pressed(ctx, ctrl_shift, Key::ArrowLeft) {
+        } else if self.action_pressed(ctx, "tab.move_left") {
             self.move_tab(-1);
-        } else if pressed(ctx, ctrl_shift, Key::ArrowRight) {
+        } else if self.action_pressed(ctx, "tab.move_right") {
             self.move_tab(1);
-        } else if pressed(ctx, ctrl_shift, Key::Tab) {
+        } else if self.action_pressed(ctx, "tab.previous") {
             self.cycle_tab(-1);
-        } else if pressed(ctx, Modifiers::CTRL, Key::T) {
+        } else if self.action_pressed(ctx, "tab.new") {
             self.open_internal_tab(START_URL);
             self.chrome_hold_until = self.now + 1.2;
-        } else if pressed(ctx, Modifiers::CTRL, Key::W) {
+        } else if self.action_pressed(ctx, "tab.close") {
             if let Some(focused) = self.focused {
                 self.close_tab(focused);
             }
-        } else if pressed(ctx, Modifiers::CTRL, Key::L) {
+        } else if self.action_pressed(ctx, "url.focus") {
             self.open_palette(PaletteMode::Url);
-        } else if pressed(ctx, Modifiers::CTRL, Key::D) {
+        } else if self.action_pressed(ctx, "split.horizontal") {
             self.split(SplitAxis::Horizontal);
-        } else if pressed(ctx, Modifiers::CTRL, Key::Tab) {
+        } else if self.action_pressed(ctx, "tab.next") {
             self.cycle_tab(1);
-        } else if pressed(ctx, Modifiers::CTRL, Key::Q) {
+        } else if self.action_pressed(ctx, "app.quit") {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         } else {
             for (key, index) in [
@@ -2077,6 +2135,15 @@ impl Shell {
                 self.select_tab(usize::MAX);
             }
         }
+    }
+
+    /// Whether the configured binding for `action` fired. Unresolvable
+    /// actions never fire, so a bad override cannot panic the shell.
+    fn action_pressed(&mut self, ctx: &egui::Context, action: &str) -> bool {
+        let Some(binding) = shortcuts::resolve(&self.settings.shortcuts, action) else {
+            return false;
+        };
+        pressed(ctx, binding.modifiers, binding.key)
     }
 
     fn update_chrome_state(&mut self, ctx: &egui::Context) {
