@@ -91,6 +91,11 @@ impl MountSpec {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NetworkPolicy {
     None,
+    /// Default bridge network. Containerized desktop apps run here and
+    /// publish their VNC port on `127.0.0.1` only, so the viewer reaches it
+    /// without exposing the service to the LAN (and `-p` works on Docker
+    /// Desktop, where `--network=host` discards published ports).
+    Bridge,
     Host,
 }
 

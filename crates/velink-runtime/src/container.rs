@@ -163,6 +163,60 @@ impl ContainerRuntime {
         &self.config.binary
     }
 
+    /// Resolve `reference` (a repository with optional tag) to the manifest
+    /// digest `sha256:<64 hex>` the CLI would run. `velink lock` uses this
+    /// to pin images that were registered without a digest.
+    ///
+    /// Asks the local daemon first (`image inspect`, which downloads nothing
+    /// when the image is already there) and pulls when it is missing, so the
+    /// pinned digest always names what `run` would execute.
+    pub fn resolve_image_digest(&self, reference: &str) -> Result<String, RuntimeError> {
+        let normalized = with_default_tag(reference);
+        if let Some(digest) = self.local_repo_digest(&normalized)? {
+            return Ok(digest);
+        }
+        let mut pull = std::process::Command::new(&self.config.binary);
+        pull.arg("pull").arg(&normalized).stdin(Stdio::null());
+        let output = output_with_retry(&mut pull).map_err(|error| {
+            RuntimeError::Backend(format!("could not start {}: {error}", self.config.binary))
+        })?;
+        if !output.status.success() {
+            return Err(RuntimeError::Backend(format!(
+                "could not resolve the digest of {normalized}: {} pull failed: {}",
+                self.config.binary,
+                first_line(&output.stderr)
+            )));
+        }
+        self.local_repo_digest(&normalized)?.ok_or_else(|| {
+            RuntimeError::Backend(format!(
+                "{normalized}: {} reported no repository digest; set spec.image.digest manually",
+                self.config.binary
+            ))
+        })
+    }
+
+    /// The manifest digest the local daemon records for `reference`, or
+    /// `None` when the image is not local. Spawn failures surface as errors;
+    /// a non-zero exit just means "not here" and the caller pulls.
+    fn local_repo_digest(&self, reference: &str) -> Result<Option<String>, RuntimeError> {
+        let mut command = std::process::Command::new(&self.config.binary);
+        command
+            .arg("image")
+            .arg("inspect")
+            .arg(reference)
+            .stdin(Stdio::null());
+        let output = output_with_retry(&mut command).map_err(|error| {
+            RuntimeError::Backend(format!("could not start {}: {error}", self.config.binary))
+        })?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        Ok(parse_repo_digests(
+            &String::from_utf8_lossy(&output.stdout),
+            reference,
+        ))
+    }
+
     /// Container CLI arguments for a spec. Exposed for tests and diagnostics.
     pub fn arguments(&self, spec: &LaunchSpec, name: &str) -> Result<Vec<String>, RuntimeError> {
         self.arguments_inner(spec, Some(name))
@@ -220,6 +274,7 @@ impl ContainerRuntime {
         }
         match spec.network {
             NetworkPolicy::None => args.push("--network=none".to_owned()),
+            NetworkPolicy::Bridge => args.push("--network=bridge".to_owned()),
             NetworkPolicy::Host => args.push("--network=host".to_owned()),
         }
         // Loopback-only so a desktop app's VNC server is never exposed to the
@@ -679,6 +734,77 @@ fn is_pinned_image(image: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Whether `digest` is `sha256:` followed by 64 hex characters.
+fn is_sha256_digest(digest: &str) -> bool {
+    digest
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+/// The repository part of `reference`: everything before `@`, without a
+/// tag in the final path segment (`host:5000/repo:tag` -> `host:5000/repo`).
+fn repository_of(reference: &str) -> String {
+    let reference = reference.split('@').next().unwrap_or(reference);
+    let tail_start = reference.rfind('/').map_or(0, |index| index + 1);
+    match reference[tail_start..].find(':') {
+        Some(colon) => format!("{}{}", &reference[..tail_start], &reference[tail_start..tail_start + colon]),
+        None => reference.to_owned(),
+    }
+}
+
+/// `reference` with an explicit tag, so `image inspect` never guesses.
+fn with_default_tag(reference: &str) -> String {
+    if repository_of(reference) == reference {
+        format!("{reference}:latest")
+    } else {
+        reference.to_owned()
+    }
+}
+
+/// The manifest digest from an `image inspect` report. Prefers the
+/// `RepoDigests` entry that names `reference`'s repository and falls back
+/// to the only entry, which is what single-repository images carry.
+fn parse_repo_digests(stdout: &str, reference: &str) -> Option<String> {
+    let report: serde_json::Value = serde_json::from_str(stdout).ok()?;
+    let entries = report
+        .as_array()?
+        .first()?
+        .get("RepoDigests")?
+        .as_array()?;
+    let wanted = repository_of(reference);
+    let mut single: Option<&str> = None;
+    let mut count = 0;
+    for entry in entries {
+        let Some(entry) = entry.as_str() else {
+            continue;
+        };
+        let Some((_, digest)) = entry.split_once('@') else {
+            continue;
+        };
+        if !is_sha256_digest(digest) {
+            continue;
+        }
+        count += 1;
+        single = Some(digest);
+        if repository_of(entry) == wanted {
+            return Some(digest.to_owned());
+        }
+    }
+    if count == 1 {
+        single.map(str::to_owned)
+    } else {
+        None
+    }
+}
+
+/// The first non-empty line of `stderr`, for error messages.
+fn first_line(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map_or_else(|| "(no output)".to_owned(), str::to_owned)
+}
+
 /// Whether the configured container CLI exists on `PATH`.
 pub fn cli_available(config: &ContainerConfig) -> bool {
     let binary = Path::new(&config.binary);
@@ -827,6 +953,109 @@ mod tests {
             "alpine@sha256:{}",
             "g".repeat(64)
         )));
+    }
+
+    #[test]
+    fn repositories_and_tags_are_split() {
+        assert_eq!(repository_of("alpine"), "alpine");
+        assert_eq!(repository_of("alpine:3.20"), "alpine");
+        assert_eq!(
+            repository_of("harbor.kigawa.net:5000/team/app:1.2"),
+            "harbor.kigawa.net:5000/team/app"
+        );
+        assert_eq!(repository_of(&format!("alpine@{DIGEST}")), "alpine");
+        assert_eq!(with_default_tag("alpine"), "alpine:latest");
+        assert_eq!(with_default_tag("alpine:3.20"), "alpine:3.20");
+        assert_eq!(with_default_tag("host:5000/app"), "host:5000/app:latest");
+        assert_eq!(
+            with_default_tag(&format!("alpine@{DIGEST}")),
+            format!("alpine@{DIGEST}")
+        );
+    }
+
+    #[test]
+    fn repo_digests_prefer_the_matching_repository() {
+        let other = format!("sha256:{}", "a".repeat(64));
+        let report = format!(
+            r#"[{{"RepoDigests":["other/repo@{DIGEST}", "docker.io/library/alpine@{other}"]}}]"#
+        );
+        assert_eq!(
+            parse_repo_digests(&report, "docker.io/library/alpine:3.20"),
+            Some(other)
+        );
+        // One entry is trusted even when the name differs (`debian` was
+        // pulled as `docker.io/library/debian`).
+        let single = format!(r#"[{{"RepoDigests":["debian@{DIGEST}"]}}]"#);
+        assert_eq!(
+            parse_repo_digests(&single, "docker.io/library/debian:bookworm"),
+            Some(DIGEST.to_owned())
+        );
+        // Several entries and no match: never guess.
+        let two = format!(
+            r#"[{{"RepoDigests":["a@{DIGEST}", "b@sha256:{}"]}}]"#,
+            "b".repeat(64)
+        );
+        assert_eq!(parse_repo_digests(&two, "c:latest"), None);
+        assert_eq!(parse_repo_digests("not json", "alpine"), None);
+        assert_eq!(parse_repo_digests(r#"[{{"RepoDigests":[]}}]"#, "alpine"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_image_digest_asks_the_daemon_without_pulling() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let stub = directory.path().join("podman-stub");
+        let log = directory.path().join("calls.log");
+        let log_display = log.display().to_string();
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = image ]; then printf '%s' '[{{\"RepoDigests\":[\"docker.io/library/alpine@{DIGEST}\"]}}]'; else printf '%s\\n' \"$@\" >> {log_display}; fi\nexit 0\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runtime = ContainerRuntime::new(ContainerConfig::new(stub.display().to_string()));
+        assert_eq!(
+            runtime
+                .resolve_image_digest("docker.io/library/alpine:3.20")
+                .unwrap(),
+            DIGEST
+        );
+        assert!(!log.exists(), "a local image must not be pulled");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_image_digest_pulls_when_the_image_is_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let stub = directory.path().join("podman-stub");
+        let log = directory.path().join("calls.log");
+        let flag = directory.path().join("pulled");
+        let log_display = log.display().to_string();
+        let flag_display = flag.display().to_string();
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = image ]; then\n  if [ -f {flag_display} ]; then printf '%s' '[{{\"RepoDigests\":[\"docker.io/library/alpine@{DIGEST}\"]}}]'; exit 0; fi\n  exit 1\nfi\nprintf '%s\\n' \"$@\" >> {log_display}\ntouch {flag_display}\nexit 0\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runtime = ContainerRuntime::new(ContainerConfig::new(stub.display().to_string()));
+        assert_eq!(
+            runtime
+                .resolve_image_digest("docker.io/library/alpine:3.20")
+                .unwrap(),
+            DIGEST
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            calls.contains("pull\ndocker.io/library/alpine:3.20"),
+            "expected a pull, got: {calls}"
+        );
     }
 
     #[test]

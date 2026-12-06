@@ -163,11 +163,14 @@ pub struct PermissionsSpec {
     pub network: String,
     #[serde(default = "default_clipboard")]
     pub clipboard: String,
-    #[serde(default)]
+    // Field-level defaults must match `Default`: a partial `permissions:`
+    // block would otherwise deserialize to empty strings and fail
+    // `velink verify` with "access is not denied ()".
+    #[serde(default = "default_deny")]
     pub microphone: String,
-    #[serde(default)]
+    #[serde(default = "default_deny")]
     pub camera: String,
-    #[serde(default)]
+    #[serde(default = "default_deny")]
     pub host_filesystem: String,
 }
 
@@ -189,6 +192,10 @@ fn default_network() -> String {
 
 fn default_clipboard() -> String {
     "ask".to_owned()
+}
+
+fn default_deny() -> String {
+    "deny".to_owned()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

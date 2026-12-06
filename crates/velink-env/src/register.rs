@@ -12,7 +12,7 @@ use std::{
 use super::environment::EnvError;
 use super::manifest::{
     API_VERSION, AppRef, ApplicationManifest, ApplicationSpec, ImageSpec, Metadata, RuntimeSpec,
-    WorkspaceManifest,
+    StorageSpec, WorkspaceManifest,
 };
 
 /// What kind of application to register.
@@ -120,12 +120,23 @@ fn build_manifest(app: &NewApplication) -> ApplicationManifest {
                 .filter(|part| !part.is_empty())
                 .map(str::to_owned)
                 .collect();
-            // A desktop app needs the network for its VNC server and a
+            // A desktop app needs outbound network (its VNC server is
+            // reached through the loopback-only published port) and a
             // declared VNC address so the viewer can connect to it.
+            // Bridge keeps the port mapping working on Docker Desktop,
+            // where `--network=host` discards published ports.
             if let Some(port) = vnc_port {
-                spec.permissions.network = "host".into();
+                spec.permissions.network = "bridge".into();
                 spec.display.mode = "vnc".into();
                 spec.url = Some(format!("vnc://127.0.0.1:{port}"));
+                // Desktop-app images keep user data (login state, settings)
+                // under `/home/velink`, which their HOME points at; persist
+                // it so the app survives container removal.
+                spec.storage.push(StorageSpec {
+                    name: "home".into(),
+                    mount_path: "/home/velink".into(),
+                    storage_type: "persistent".into(),
+                });
             }
         }
     }
@@ -337,7 +348,15 @@ mod tests {
         let resolved = environment.resolve("desk").unwrap();
         assert_eq!(resolved.display.mode, "vnc");
         assert_eq!(resolved.url, "vnc://127.0.0.1:5901");
-        assert_eq!(resolved.network, "host");
+        assert_eq!(resolved.network, "bridge");
+        assert!(
+            resolved
+                .mounts
+                .iter()
+                .any(|mount| mount.container == PathBuf::from("/home/velink")),
+            "desktop apps persist /home/velink: {:?}",
+            resolved.mounts
+        );
     }
 
     #[test]

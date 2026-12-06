@@ -161,17 +161,32 @@ fn connect_target(resolved: &velink_env::ResolvedApp) -> Option<String> {
     }
 }
 
-/// Resolve manifests and write velink.lock.
+/// Resolve manifests and write velink.lock. Container images registered
+/// without a digest are pinned first (best effort: a missing CLI or an
+/// unreachable registry is reported in the outcome, not as a failure).
 pub fn lock(dir: &Path) -> OpsResult<String> {
+    let environment = Environment::load(dir).map_err(message)?;
+    let runtime = ContainerRuntime::from_env();
+    let report = environment
+        .pin_missing_images(|repository| {
+            runtime
+                .resolve_image_digest(repository)
+                .map_err(|error| error.to_string())
+        })
+        .map_err(message)?;
     let environment = Environment::load(dir).map_err(message)?;
     let lock = environment.computed_lock().map_err(message)?;
     let count = lock.applications.len();
     let path = environment.write_lock(&lock).map_err(message)?;
     velink_env::audit_log(dir, "lock", &format!("locked {count} application(s)"));
-    Ok(format!(
-        "locked {count} application(s) -> {}",
-        path.display()
-    ))
+    let mut outcome = format!("locked {count} application(s) -> {}", path.display());
+    if !report.pinned.is_empty() {
+        outcome.push_str(&format!("; pinned {}", report.pinned.join(", ")));
+    }
+    for (name, reason) in &report.failed {
+        outcome.push_str(&format!("; {name} unpinned: {reason}"));
+    }
+    Ok(outcome)
 }
 
 /// Create the environment directories.
@@ -348,10 +363,10 @@ fn container_spec(environment: &Environment, application: &str) -> OpsResult<Lau
     })?;
     let mut spec = LaunchSpec::oci(application, image, resolved.command.clone())
         .with_read_only_root(resolved.read_only_root)
-        .with_network(if resolved.network == "restricted" {
-            NetworkPolicy::None
-        } else {
-            NetworkPolicy::Host
+        .with_network(match resolved.network.as_str() {
+            "restricted" => NetworkPolicy::None,
+            "bridge" => NetworkPolicy::Bridge,
+            _ => NetworkPolicy::Host,
         });
     for mount in &resolved.mounts {
         spec = spec.with_mount(MountSpec::new(&mount.host, &mount.container));

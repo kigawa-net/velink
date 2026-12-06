@@ -4819,10 +4819,10 @@ fn terminal_argv(
         .ok_or_else(|| format!("{application}: image is not pinned"))?;
     let mut spec = LaunchSpec::oci(application, image, resolved.command.clone())
         .with_read_only_root(resolved.read_only_root)
-        .with_network(if resolved.network == "restricted" {
-            NetworkPolicy::None
-        } else {
-            NetworkPolicy::Host
+        .with_network(match resolved.network.as_str() {
+            "restricted" => NetworkPolicy::None,
+            "bridge" => NetworkPolicy::Bridge,
+            _ => NetworkPolicy::Host,
         })
         .with_env("TERM", "xterm-256color");
     for mount in &resolved.mounts {

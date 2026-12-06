@@ -822,10 +822,10 @@ impl Shared {
                 };
                 let mut spec = LaunchSpec::oci(application, image, resolved.command.clone())
                     .with_read_only_root(resolved.read_only_root)
-                    .with_network(if resolved.network == "restricted" {
-                        NetworkPolicy::None
-                    } else {
-                        NetworkPolicy::Host
+                    .with_network(match resolved.network.as_str() {
+                        "restricted" => NetworkPolicy::None,
+                        "bridge" => NetworkPolicy::Bridge,
+                        _ => NetworkPolicy::Host,
                     });
                 for mount in &resolved.mounts {
                     spec = spec.with_mount(MountSpec::new(&mount.host, &mount.container));

@@ -1,0 +1,7 @@
+apiVersion: velink.io/v1alpha1
+kind: Workspace
+metadata:
+  name: discord
+spec:
+  applications:
+    - ref: applications/discord.yaml

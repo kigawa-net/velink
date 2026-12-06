@@ -14,6 +14,7 @@ use crate::manifest::{
     ApplicationManifest, ManifestError, WorkspaceManifest, load_application, load_workspace,
     resolve_ref,
 };
+use crate::pin::{PinReport, insert_image_digest};
 
 pub const LOCK_VERSION: u32 = 1;
 pub const RUNTIME_API: &str = "1";
@@ -385,6 +386,73 @@ impl Environment {
         })
     }
 
+    /// Write `spec.image.digest` into every local-container manifest whose
+    /// image is not pinned yet, resolving each repository through `resolve`
+    /// (`repository -> sha256:<64 hex>`). Returns which applications were
+    /// pinned and which stayed unpinned, with the reason.
+    ///
+    /// A failing resolver is reported per application instead of aborting:
+    /// locking must keep working offline and without a container CLI. The
+    /// manifests change on disk, so callers reload the environment to see
+    /// the new digests.
+    pub fn pin_missing_images<F>(&self, resolve: F) -> Result<PinReport, EnvError>
+    where
+        F: Fn(&str) -> Result<String, String>,
+    {
+        let mut report = PinReport::default();
+        let mut updates: Vec<(PathBuf, String)> = Vec::new();
+        for (name, loaded) in &self.applications {
+            if self.placement_for(name, loaded)? != RuntimePlacement::LocalContainer {
+                continue;
+            }
+            let Some(image) = loaded.manifest.spec.image.as_ref() else {
+                continue;
+            };
+            if image.repository.contains('@') || image.digest.is_some() {
+                continue;
+            }
+            let digest = match resolve(&image.repository) {
+                Ok(digest) => digest,
+                Err(reason) => {
+                    report.failed.push((name.clone(), reason));
+                    continue;
+                }
+            };
+            if !validate_digest(&digest) {
+                report.failed.push((
+                    name.clone(),
+                    format!("resolver returned an invalid digest {digest:?}"),
+                ));
+                continue;
+            }
+            let text = fs::read_to_string(&loaded.path)?;
+            match insert_image_digest(&text, &digest) {
+                Ok(updated) => {
+                    updates.push((loaded.path.clone(), updated));
+                    report.pinned.push(name.clone());
+                }
+                Err(reason) => report.failed.push((name.clone(), reason)),
+            }
+        }
+
+        // Read every original first so a write failure can be rolled back,
+        // then confirm the workspace still loads; roll back on failure too.
+        let mut previous = Vec::with_capacity(updates.len());
+        for (path, _) in &updates {
+            previous.push((path.clone(), fs::read_to_string(path)?));
+        }
+        for (path, updated) in &updates {
+            fs::write(path, updated)?;
+        }
+        if let Err(error) = Environment::load(&self.root) {
+            for (path, text) in previous {
+                let _ = fs::write(path, text);
+            }
+            return Err(error);
+        }
+        Ok(report)
+    }
+
     pub fn read_lock(&self) -> Result<Lockfile, EnvError> {
         let path = self.lock_path();
         let text = fs::read_to_string(&path).map_err(|error| {
@@ -673,9 +741,18 @@ impl Environment {
                     "{name}: root filesystem is writable (set runtime.readOnlyRootFilesystem)"
                 ));
             }
-            if spec.permissions.network != "restricted" {
+            // Containerized desktop apps publish their VNC port on loopback
+            // and need outbound network, so their policy is `bridge`;
+            // everything else stays `restricted`. `host` (LAN-reachable)
+            // fails for both.
+            let required_network = if spec.display.mode == "vnc" {
+                "bridge"
+            } else {
+                "restricted"
+            };
+            if spec.permissions.network != required_network {
                 level2.push(format!(
-                    "{name}: network is not restricted ({})",
+                    "{name}: network is not {required_network} ({})",
                     spec.permissions.network
                 ));
             }
@@ -1396,6 +1473,80 @@ spec:
     }
 
     #[test]
+    fn pin_missing_images_updates_manifests_and_reports_failures() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write_sample(root);
+        // An unpinned desktop app next to the pinned sample.
+        fs::write(
+            root.join("applications/discord.yaml"),
+            r#"
+apiVersion: velink.io/v1alpha1
+kind: Application
+metadata:
+  name: discord
+spec:
+  image:
+    repository: harbor.kigawa.net/library/velink-discord:latest
+  display:
+    mode: vnc
+  url: vnc://127.0.0.1:5900
+"#,
+        )
+        .unwrap();
+        let workspace = root.join("workspace.yaml");
+        let text = fs::read_to_string(&workspace).unwrap();
+        fs::write(
+            &workspace,
+            text.replace(
+                "    - ref: applications/editor.yaml\n",
+                "    - ref: applications/editor.yaml\n    - ref: applications/discord.yaml\n",
+            ),
+        )
+        .unwrap();
+
+        let digest = format!("sha256:{}", "c".repeat(64));
+        let environment = Environment::load(root).unwrap();
+        let seen = std::cell::RefCell::new(Vec::new());
+        // A failing resolver must not abort: the lock can still proceed.
+        let report = environment
+            .pin_missing_images(|repository| {
+                seen.borrow_mut().push(repository.to_owned());
+                Err("no container CLI".to_owned())
+            })
+            .unwrap();
+        assert_eq!(report.pinned, Vec::<String>::new());
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, "discord");
+        assert!(report.failed[0].1.contains("no container CLI"));
+        assert_eq!(
+            seen.borrow().as_slice(),
+            ["harbor.kigawa.net/library/velink-discord:latest"]
+        );
+        let lock = environment.computed_lock().unwrap();
+        assert!(lock.applications["discord"].image_digest.is_none());
+
+        // An invalid digest is reported, not written.
+        let report = environment
+            .pin_missing_images(|_| Ok("not-a-digest".to_owned()))
+            .unwrap();
+        assert!(report.failed[0].1.contains("invalid digest"));
+
+        // The real thing: the manifest gains the digest and the lock
+        // records it.
+        let report = environment
+            .pin_missing_images(|_| Ok(digest.clone()))
+            .unwrap();
+        assert_eq!(report.pinned, vec!["discord".to_owned()]);
+        assert!(report.failed.is_empty());
+        let text = fs::read_to_string(root.join("applications/discord.yaml")).unwrap();
+        assert!(text.contains(&format!("digest: {digest}")));
+        let environment = Environment::load(root).unwrap();
+        let lock = environment.computed_lock().unwrap();
+        assert_eq!(lock.applications["discord"].image_digest.as_deref(), Some(digest.as_str()));
+    }
+
+    #[test]
     fn apply_creates_storage_directories_and_mounts() {
         let directory = tempfile::tempdir().unwrap();
         write_sample(directory.path());
@@ -1501,6 +1652,93 @@ spec:
         .unwrap();
         let environment = Environment::load(directory.path()).unwrap();
         let lock = environment.computed_lock().unwrap();
+        let levels = environment.reproducibility(&lock, false).unwrap();
+        assert_eq!(levels[1].state, LevelState::Pass, "{:?}", levels[1]);
+    }
+
+    #[test]
+    fn level2_requires_bridge_for_desktop_apps_and_restricted_for_the_rest() {
+        let directory = tempfile::tempdir().unwrap();
+        write_sample(directory.path());
+        let editor = directory.path().join("applications/editor.yaml");
+        let text = fs::read_to_string(&editor).unwrap();
+        // Hardened desktop app (VNC): `bridge` is the required policy.
+        fs::write(
+            &editor,
+            text.replace(
+                "  command: [\"/bin/sh\"]",
+                "  runtime:\n    placement: local-container\n    readOnlyRootFilesystem: true\n  display:\n    mode: vnc\n  permissions:\n    network: bridge\n  command: [\"/bin/sh\"]",
+            ),
+        )
+        .unwrap();
+        let environment = Environment::load(directory.path()).unwrap();
+        let lock = environment.computed_lock().unwrap();
+        let levels = environment.reproducibility(&lock, false).unwrap();
+        assert_eq!(levels[1].state, LevelState::Pass, "{:?}", levels[1]);
+
+        // The same desktop app on `host` fails: VNC must stay loopback-only.
+        let text = fs::read_to_string(&editor).unwrap();
+        fs::write(&editor, text.replace("network: bridge", "network: host")).unwrap();
+        let environment = Environment::load(directory.path()).unwrap();
+        let lock = environment.computed_lock().unwrap();
+        let levels = environment.reproducibility(&lock, false).unwrap();
+        assert_eq!(levels[1].state, LevelState::Fail, "{:?}", levels[1]);
+        assert!(
+            levels[1]
+                .details
+                .iter()
+                .any(|detail| detail.contains("network is not bridge")),
+            "{:?}",
+            levels[1].details
+        );
+
+        // Without a VNC display the policy goes back to `restricted`.
+        let text = fs::read_to_string(&editor).unwrap();
+        fs::write(
+            &editor,
+            text.replace("network: host", "network: bridge")
+                .replace("  display:\n    mode: vnc\n", ""),
+        )
+        .unwrap();
+        let environment = Environment::load(directory.path()).unwrap();
+        let lock = environment.computed_lock().unwrap();
+        let levels = environment.reproducibility(&lock, false).unwrap();
+        assert_eq!(levels[1].state, LevelState::Fail, "{:?}", levels[1]);
+        assert!(
+            levels[1]
+                .details
+                .iter()
+                .any(|detail| detail.contains("network is not restricted")),
+            "{:?}",
+            levels[1].details
+        );
+    }
+
+    #[test]
+    fn example_discord_workspace_loads_pinned_and_hardened() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/discord");
+        let environment = Environment::load(&root).unwrap();
+        let resolved = environment.resolve("discord").unwrap();
+        assert_eq!(resolved.display.mode, "vnc");
+        assert_eq!(resolved.network, "bridge");
+        let image = resolved.image.expect("example image must be pinned");
+        assert!(
+            image.contains("@sha256:"),
+            "example must ship a pinned digest: {image}"
+        );
+        assert!(resolved.read_only_root);
+        assert!(
+            resolved
+                .mounts
+                .iter()
+                .any(|mount| mount.container == PathBuf::from("/home/velink"))
+        );
+        // Locking the example must work without a container CLI.
+        let lock = environment.computed_lock().unwrap();
+        assert_eq!(
+            lock.applications["discord"].image_digest.as_deref(),
+            image.split_once('@').map(|(_, digest)| digest)
+        );
         let levels = environment.reproducibility(&lock, false).unwrap();
         assert_eq!(levels[1].state, LevelState::Pass, "{:?}", levels[1]);
     }
