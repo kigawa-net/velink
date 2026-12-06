@@ -254,7 +254,7 @@ pub fn run_detached(dir: &Path, application: &str) -> OpsResult<String> {
             let config = ContainerConfig::from_env();
             if !velink_runtime::container::cli_available(&config) {
                 return Err(format!(
-                    "{} is not installed; set VELINK_CONTAINER_BIN or install Rootless Podman",
+                    "{} is not installed; set VELINK_CONTAINER_BIN or install Podman or Docker",
                     config.binary
                 ));
             }
@@ -284,7 +284,7 @@ pub fn stop_application(dir: &Path, application: &str) -> OpsResult<String> {
     let runtime = ContainerRuntime::from_env();
     if !runtime.cli_available() {
         return Err(format!(
-            "{} is not installed; set VELINK_CONTAINER_BIN or install Rootless Podman",
+            "{} is not installed; set VELINK_CONTAINER_BIN or install Podman or Docker",
             runtime.binary_name()
         ));
     }
@@ -313,7 +313,7 @@ pub fn fetch_logs(dir: &Path, application: &str, tail: usize) -> OpsResult<Strin
     let runtime = ContainerRuntime::from_env();
     if !runtime.cli_available() {
         return Err(format!(
-            "{} is not installed; set VELINK_CONTAINER_BIN or install Rootless Podman",
+            "{} is not installed; set VELINK_CONTAINER_BIN or install Podman or Docker",
             runtime.binary_name()
         ));
     }

@@ -53,7 +53,8 @@ pub enum ContainerFlavor {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContainerConfig {
-    /// Container CLI. Defaults to `$VELINK_CONTAINER_BIN` or `podman`.
+    /// Container CLI. Defaults to `$VELINK_CONTAINER_BIN`, otherwise the
+    /// first of `podman` / `docker` found on `PATH`.
     pub binary: String,
     pub flavor: ContainerFlavor,
 }
@@ -80,7 +81,7 @@ impl ContainerConfig {
     }
 
     pub fn from_env() -> Self {
-        let binary = std::env::var("VELINK_CONTAINER_BIN").unwrap_or_else(|_| "podman".to_owned());
+        let binary = std::env::var("VELINK_CONTAINER_BIN").unwrap_or_else(|_| default_binary());
         let flavor = match std::env::var("VELINK_CONTAINER_FLAVOR").ok().as_deref() {
             Some("podman") => ContainerFlavor::Podman,
             Some("docker") => ContainerFlavor::Docker,
@@ -816,6 +817,28 @@ pub fn cli_available(config: &ContainerConfig) -> bool {
         .unwrap_or(false)
 }
 
+/// The container CLI to use when `VELINK_CONTAINER_BIN` is unset: the
+/// first of `podman`, `docker` that exists on `PATH`. Rootless Podman is
+/// the documented default, but plenty of machines only ship Docker (macOS
+/// and Windows Docker Desktop, CI images), and forcing an environment
+/// variable just to run anything is noise.
+fn default_binary() -> String {
+    default_binary_from(std::env::var_os("PATH").unwrap_or_default())
+}
+
+/// [`default_binary`] with an injected `PATH`.
+fn default_binary_from(path: std::ffi::OsString) -> String {
+    for candidate in ["podman", "docker"] {
+        let found = std::env::split_paths(&path).any(|dir| {
+            dir.join(candidate).is_file() || dir.join(format!("{candidate}.exe")).is_file()
+        });
+        if found {
+            return candidate.to_owned();
+        }
+    }
+    "podman".to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -925,6 +948,41 @@ mod tests {
         assert_eq!(flavor_for("/usr/bin/podman"), ContainerFlavor::Podman);
         assert_eq!(flavor_for("/usr/local/bin/docker"), ContainerFlavor::Docker);
         assert_eq!(flavor_for("nerdctl"), ContainerFlavor::Other);
+    }
+
+    #[test]
+    fn default_binary_prefers_podman_then_docker() {
+        // Nothing on PATH: podman stays the documented default.
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            default_binary_from(empty.path().as_os_str().to_owned()),
+            "podman"
+        );
+        // Only docker: use it (Docker Desktop machines look like this).
+        let docker_only = tempfile::tempdir().unwrap();
+        std::fs::write(docker_only.path().join("docker"), "").unwrap();
+        assert_eq!(
+            default_binary_from(docker_only.path().as_os_str().to_owned()),
+            "docker"
+        );
+        // Podman wins when both exist.
+        std::fs::write(docker_only.path().join("podman"), "").unwrap();
+        assert_eq!(
+            default_binary_from(docker_only.path().as_os_str().to_owned()),
+            "podman"
+        );
+        // Windows-style .exe names count too.
+        let windows = tempfile::tempdir().unwrap();
+        std::fs::write(windows.path().join("docker.exe"), "").unwrap();
+        assert_eq!(
+            default_binary_from(windows.path().as_os_str().to_owned()),
+            "docker"
+        );
+        // The result drives the flavor like any other binary name.
+        assert_eq!(
+            flavor_for(&default_binary_from(std::ffi::OsString::new())),
+            ContainerFlavor::Podman
+        );
     }
 
     #[test]

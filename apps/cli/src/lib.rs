@@ -902,7 +902,7 @@ fn run(dir: &Path, application: &str, detach: bool, dry_run: bool) -> Result<(),
             let config = velink_runtime::ContainerConfig::from_env();
             if !cli_available(&config) {
                 return Err(CliError::Message(format!(
-                    "{} is not installed; set VELINK_CONTAINER_BIN or install Rootless Podman",
+                    "{} is not installed; set VELINK_CONTAINER_BIN or install Podman or Docker",
                     config.binary
                 )));
             }
@@ -1871,7 +1871,7 @@ fn repair_with(
                     }
                     None => {
                         println!(
-                            "{name}: unknown ({} is not available; set VELINK_CONTAINER_BIN or install Rootless Podman)",
+                            "{name}: unknown ({} is not available; set VELINK_CONTAINER_BIN or install Podman or Docker)",
                             runtime.binary_name()
                         );
                         unresolved += 1;
@@ -2023,7 +2023,7 @@ fn recreate_with(
 
     if !runtime.cli_available() {
         return Err(CliError::Message(format!(
-            "{} is not installed; set VELINK_CONTAINER_BIN or install Rootless Podman",
+            "{} is not installed; set VELINK_CONTAINER_BIN or install Podman or Docker",
             runtime.binary_name()
         )));
     }
@@ -2338,7 +2338,7 @@ fn logs_with(
     }
     if !runtime.cli_available() {
         return Err(CliError::Message(format!(
-            "{} is not installed; set VELINK_CONTAINER_BIN or install Rootless Podman",
+            "{} is not installed; set VELINK_CONTAINER_BIN or install Podman or Docker",
             runtime.binary_name()
         )));
     }
@@ -2385,7 +2385,7 @@ fn exec_with(
     }
     if !runtime.cli_available() {
         return Err(CliError::Message(format!(
-            "{} is not installed; set VELINK_CONTAINER_BIN or install Rootless Podman",
+            "{} is not installed; set VELINK_CONTAINER_BIN or install Podman or Docker",
             runtime.binary_name()
         )));
     }
@@ -2509,7 +2509,7 @@ fn control_with(
 
     fn missing_cli(runtime: &ContainerRuntime) -> Result<(), CliError> {
         Err(CliError::Message(format!(
-            "{} is not installed; set VELINK_CONTAINER_BIN or install Rootless Podman",
+            "{} is not installed; set VELINK_CONTAINER_BIN or install Podman or Docker",
             runtime.binary_name()
         )))
     }
