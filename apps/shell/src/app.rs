@@ -2606,6 +2606,9 @@ impl Shell {
             });
         });
         let events = ctx.input(|input| input.events.clone());
+        // Alt+key also arrives as a plain text event on some platforms;
+        // the key branch encodes it with an ESC prefix instead.
+        let alt_held = ctx.input(|input| input.modifiers.alt);
         let mut committed: Vec<String> = Vec::new();
         for event in &events {
             if let Event::Ime(egui::ImeEvent::Commit(text)) = event {
@@ -2636,7 +2639,12 @@ impl Shell {
                     }
                 }
                 Event::Text(text) => {
-                    // Skip text that already arrived as an IME commit.
+                    // Skip text that already arrived as an IME commit, and
+                    // text produced by Alt+key: the key event already sent
+                    // the ESC-prefixed form.
+                    if alt_held {
+                        continue;
+                    }
                     if !committed.iter().any(|commit| commit == &text) {
                         output.extend_from_slice(text.as_bytes());
                     }
@@ -4149,21 +4157,19 @@ fn terminal_key_bytes(key: Key, modifiers: Modifiers, composing: bool) -> Option
     if composing {
         return None;
     }
-    if modifiers.ctrl && !modifiers.shift {
-        // Ctrl+letter sends the corresponding control character. Shell
-        // shortcuts run earlier in the frame; the ones that move focus away
-        // naturally stop reaching the terminal here.
-        let name = format!("{key:?}");
-        if name.len() == 1 {
-            let upper = name.as_bytes()[0];
-            if upper.is_ascii_uppercase() {
-                return Some(vec![upper - b'A' + 1]);
-            }
-        }
-    }
-    if modifiers.ctrl || modifiers.alt {
+    if modifiers.command || modifiers.mac_cmd {
         return None;
     }
+    // Shell shortcuts (copy/paste, new tab, ...) run earlier in the frame
+    // and keep Ctrl+Shift combinations to themselves.
+    if modifiers.ctrl && modifiers.shift {
+        return None;
+    }
+    let mods = velink_term::Modifiers {
+        ctrl: modifiers.ctrl,
+        alt: modifiers.alt,
+        shift: modifiers.shift,
+    };
     let term_key = match key {
         Key::Enter => TermKey::Enter,
         Key::Backspace => TermKey::Backspace,
@@ -4175,12 +4181,102 @@ fn terminal_key_bytes(key: Key, modifiers: Modifiers, composing: bool) -> Option
         Key::ArrowLeft => TermKey::Left,
         Key::Home => TermKey::Home,
         Key::End => TermKey::End,
-        Key::Delete => return Some(b"\x1b[3~".to_vec()),
-        Key::PageUp => return Some(b"\x1b[5~".to_vec()),
-        Key::PageDown => return Some(b"\x1b[6~".to_vec()),
-        _ => return None,
+        Key::Insert => TermKey::Insert,
+        Key::Delete => TermKey::Delete,
+        Key::PageUp => TermKey::PageUp,
+        Key::PageDown => TermKey::PageDown,
+        Key::F1 => TermKey::F1,
+        Key::F2 => TermKey::F2,
+        Key::F3 => TermKey::F3,
+        Key::F4 => TermKey::F4,
+        Key::F5 => TermKey::F5,
+        Key::F6 => TermKey::F6,
+        Key::F7 => TermKey::F7,
+        Key::F8 => TermKey::F8,
+        Key::F9 => TermKey::F9,
+        Key::F10 => TermKey::F10,
+        Key::F11 => TermKey::F11,
+        Key::F12 => TermKey::F12,
+        Key::Copy | Key::Cut | Key::Paste => return None,
+        other => {
+            // Letters, digits and punctuation: plain presses arrive as
+            // `Event::Text`, so only Ctrl and Alt need encoding here.
+            let ch = egui_key_char(other)?;
+            if !mods.ctrl && !mods.alt {
+                return None;
+            }
+            TermKey::Char(if mods.shift {
+                ch.to_ascii_uppercase()
+            } else {
+                ch
+            })
+        }
     };
-    Some(velink_term::encode_key(term_key))
+    let bytes = velink_term::encode_key_mods(term_key, mods);
+    if bytes.is_empty() { None } else { Some(bytes) }
+}
+
+/// The character a printable egui key stands for, without shift applied.
+fn egui_key_char(key: Key) -> Option<char> {
+    use Key::*;
+    Some(match key {
+        A => 'a',
+        B => 'b',
+        C => 'c',
+        D => 'd',
+        E => 'e',
+        F => 'f',
+        G => 'g',
+        H => 'h',
+        I => 'i',
+        J => 'j',
+        K => 'k',
+        L => 'l',
+        M => 'm',
+        N => 'n',
+        O => 'o',
+        P => 'p',
+        Q => 'q',
+        R => 'r',
+        S => 's',
+        T => 't',
+        U => 'u',
+        V => 'v',
+        W => 'w',
+        X => 'x',
+        Y => 'y',
+        Z => 'z',
+        Num0 => '0',
+        Num1 => '1',
+        Num2 => '2',
+        Num3 => '3',
+        Num4 => '4',
+        Num5 => '5',
+        Num6 => '6',
+        Num7 => '7',
+        Num8 => '8',
+        Num9 => '9',
+        Space => ' ',
+        Colon => ':',
+        Comma => ',',
+        Minus => '-',
+        Period => '.',
+        Plus => '+',
+        Equals => '=',
+        Semicolon => ';',
+        Backslash => '\\',
+        Slash => '/',
+        Pipe => '|',
+        Questionmark => '?',
+        Exclamationmark => '!',
+        OpenBracket => '[',
+        CloseBracket => ']',
+        OpenCurlyBracket => '{',
+        CloseCurlyBracket => '}',
+        Backtick => '`',
+        Quote => '\'',
+        _ => return None,
+    })
 }
 
 /// Map an egui IME event to compositor text-input requests.
@@ -5401,6 +5497,32 @@ mod tests {
             terminal_key_bytes(Key::C, Modifiers::CTRL | Modifiers::SHIFT, false),
             None
         );
+    }
+
+    #[test]
+    fn terminal_keys_carry_modifiers() {
+        // Alt+letter is ESC-prefixed so readline/vim word motions work.
+        assert_eq!(
+            terminal_key_bytes(Key::F, Modifiers::ALT, false),
+            Some(b"\x1bf".to_vec())
+        );
+        // Ctrl+arrow reaches the application as a modified CSI.
+        assert_eq!(
+            terminal_key_bytes(Key::ArrowLeft, Modifiers::CTRL, false),
+            Some(b"\x1b[1;5D".to_vec())
+        );
+        // Function keys and Insert now reach the PTY.
+        assert_eq!(
+            terminal_key_bytes(Key::F5, Modifiers::NONE, false),
+            Some(b"\x1b[15~".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(Key::Insert, Modifiers::NONE, false),
+            Some(b"\x1b[2~".to_vec())
+        );
+        // Plain letters still come from Event::Text, and Cmd stays out.
+        assert_eq!(terminal_key_bytes(Key::A, Modifiers::NONE, false), None);
+        assert_eq!(terminal_key_bytes(Key::A, Modifiers::COMMAND, false), None);
     }
 
     #[test]
