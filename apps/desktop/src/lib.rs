@@ -2,6 +2,7 @@ mod auth;
 mod browser_gui;
 mod containers_ops;
 mod endpoint;
+mod login_gui;
 mod platform;
 mod remote_client;
 mod theme;
@@ -10,6 +11,14 @@ use velink_core::{BrowserKind, BrowserLaunch, launch_local_browser};
 
 pub fn run() -> Result<(), String> {
     platform::enable_dpi_awareness();
+    // Load the saved light/dark choice before any window exists, so a direct
+    // `velink-desktop remote wss://…` (which skips the browser window) still
+    // opens the sign-in and viewer windows in the configured theme.
+    if let Some(path) = endpoint::default_config_path() {
+        if let Ok(text) = endpoint::read_config(&path) {
+            theme::set_preference(theme::preference_from_config(&text));
+        }
+    }
     let mut args = std::env::args().skip(1);
     let first = args.next();
     if first.as_deref() == Some("settings") {
@@ -26,7 +35,7 @@ pub fn run() -> Result<(), String> {
         return open_browser(browser_gui::BrowserPage::Containers, dir);
     }
     if first.is_none() {
-        return open_browser(browser_gui::BrowserPage::Remote, None);
+        return open_browser(browser_gui::BrowserPage::Containers, None);
     }
     if first.as_deref() == Some("remote") {
         let cli = args.next();
@@ -79,7 +88,7 @@ fn run_remote(cli: Option<String>) -> Result<(), String> {
     let config = endpoint::default_config_path();
     match endpoint::configured_endpoint(cli, config.as_deref())? {
         Some(url) => connect_remote(&url, &config),
-        None => connect_via_browser(config, browser_gui::BrowserPage::Remote, None, None),
+        None => connect_via_browser(config, browser_gui::BrowserPage::Containers, None, None),
     }
 }
 
@@ -90,7 +99,7 @@ fn open_browser(page: browser_gui::BrowserPage, dir: Option<String>) -> Result<(
 }
 
 /// Browser-driven connection loop: a failed viewer connection reopens the
-/// browser on the Remote tab with the error shown, instead of exiting
+/// browser on the Apps tab with the error shown, instead of exiting
 /// silently (stderr goes nowhere when launched from Finder). Closing the
 /// window exits the loop. Each iteration needs a Connect press, so a
 /// persistently failing endpoint cannot spin.
@@ -107,7 +116,7 @@ fn connect_via_browser(
             browser_gui::BrowserExit::Connect(url) => match connect_remote(&url, &config) {
                 Ok(()) => return Ok(()),
                 Err(error) => {
-                    page = browser_gui::BrowserPage::Remote;
+                    page = browser_gui::BrowserPage::Containers;
                     remote_error = Some(error);
                 }
             },
@@ -122,7 +131,22 @@ fn connect_remote(url: &str, config: &Option<std::path::PathBuf>) -> Result<(), 
         let cfg = auth::AuthConfig::from_environment(config.as_deref());
         let token_path = auth::token_path_from(config.clone())
             .ok_or("cannot determine the config directory for token.json")?;
-        let access_token = auth::obtain_access_token(&cfg, &token_path, &mut std::io::stdout())?;
+        // A still-valid token needs no window (the common reconnect path).
+        let access_token = match auth::unexpired_token(&token_path)? {
+            Some(token) => token,
+            None => {
+                // Show a sign-in window instead of leaving the app windowless
+                // while a device login runs. Without a display, use the console.
+                match login_gui::obtain(cfg.clone(), token_path.clone()) {
+                    login_gui::Login::Token(token) => token,
+                    login_gui::Login::Cancelled => return Ok(()),
+                    login_gui::Login::Failed(error) => return Err(error),
+                    login_gui::Login::NoDisplay => {
+                        auth::obtain_access_token(&cfg, &token_path, &mut std::io::stdout())?
+                    }
+                }
+            }
+        };
         Some(remote_client::Credentials {
             access_token,
             token_path: Some(token_path),
@@ -134,14 +158,15 @@ fn connect_remote(url: &str, config: &Option<std::path::PathBuf>) -> Result<(), 
     // then the `vnc_password` config key (stored with 0600 permissions).
     let vnc_password = url
         .starts_with("vnc://")
-        .then(|| vnc_password_from(config.as_deref()))
+        .then(|| vnc_password_from(config.as_deref(), url))
         .flatten();
     remote_client::run(url, credentials, vnc_password)
 }
 
 /// VNC password for direct TCP (`vnc://`) endpoints. The environment wins,
-/// then the `vnc_password` config key. Nothing is printed or logged.
-fn vnc_password_from(config: Option<&std::path::Path>) -> Option<String> {
+/// then the per-host `vnc_password.<host>` entry, then the shared
+/// `vnc_password` key. Nothing is printed or logged.
+fn vnc_password_from(config: Option<&std::path::Path>, url: &str) -> Option<String> {
     if let Ok(password) = std::env::var("VELINK_VNC_PASSWORD") {
         if !password.is_empty() {
             return Some(password);
@@ -149,8 +174,7 @@ fn vnc_password_from(config: Option<&std::path::Path>) -> Option<String> {
     }
     let path = config?;
     let text = std::fs::read_to_string(path).ok()?;
-    let password = endpoint::config_string(&text, "vnc_password")?;
-    (!password.is_empty()).then_some(password)
+    endpoint::vnc_password_for(&text, url)
 }
 
 /// Open the browser on the container platform tab.

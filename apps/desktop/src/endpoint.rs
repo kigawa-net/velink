@@ -7,6 +7,7 @@ use std::{
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use velink_core::remote::RemoteSession;
 
+#[cfg_attr(not(test), allow(dead_code))] // headless fallback, exercised by tests
 pub const PROMPT: &str =
     "velink server URL (ws://host:port/vnc, wss://host/vnc or vnc://host[:port]): ";
 
@@ -68,6 +69,7 @@ pub fn read_config(path: &Path) -> io::Result<String> {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // used by the prompt fallback and tests
 pub fn write_endpoint(path: &Path, url: &str) -> io::Result<()> {
     write_config(path, &[("endpoint", url)])
 }
@@ -172,7 +174,27 @@ pub fn delete_keys(path: &Path, keys: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
-/// Maximum remembered endpoints shown on the Remote tab.
+/// Config key holding the VNC password for one `vnc://` authority
+/// (`host[:port]`). Two servers with different passwords used to overwrite
+/// each other's single `vnc_password` entry; per-host keys keep them apart
+/// while `vnc_password` remains the fallback for older configs.
+pub fn vnc_password_key(endpoint: &str) -> Option<String> {
+    let authority = endpoint.strip_prefix("vnc://")?;
+    let authority: &str = authority.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.trim();
+    (!authority.is_empty()).then(|| format!("vnc_password.{authority}"))
+}
+
+/// Password configured for `endpoint`: the per-host entry first, then the
+/// shared `vnc_password`. Empty values are treated as unset.
+pub fn vnc_password_for(text: &str, endpoint: &str) -> Option<String> {
+    vnc_password_key(endpoint)
+        .and_then(|key| config_string(text, &key))
+        .filter(|value| !value.is_empty())
+        .or_else(|| config_string(text, "vnc_password").filter(|value| !value.is_empty()))
+}
+
+/// Maximum remembered endpoints shown in the connect panel.
 pub const MAX_RECENT_ENDPOINTS: usize = 8;
 
 /// Recently connected endpoints, most recent first.
@@ -232,6 +254,7 @@ pub fn configured_endpoint(
         .transpose()
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // headless fallback, exercised by tests
 pub fn prompt(
     config: Option<&Path>,
     input: &mut impl BufRead,
@@ -403,6 +426,38 @@ mod tests {
         delete_keys(&path, &["missing", "ENDPOINT"]).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), mtime);
         assert!(delete_keys(&dir.path().join("new.toml"), &["a"]).is_ok());
+    }
+
+    #[test]
+    fn vnc_passwords_are_kept_per_host_with_a_shared_fallback() {
+        // Only `vnc://` endpoints have a host authority.
+        assert_eq!(
+            vnc_password_key("vnc://192.168.1.5:5901").as_deref(),
+            Some("vnc_password.192.168.1.5:5901")
+        );
+        assert_eq!(
+            vnc_password_key("vnc://host/path?x=1").as_deref(),
+            Some("vnc_password.host")
+        );
+        assert_eq!(vnc_password_key("ws://host/vnc"), None);
+        assert_eq!(vnc_password_key("vnc://"), None);
+
+        let text = "vnc_password.host1=\"shared\"\nvnc_password.host2=\"other\"\nvnc_password=\"legacy\"\n";
+        // Per-host wins over the shared entry.
+        assert_eq!(
+            vnc_password_for(text, "vnc://host2").as_deref(),
+            Some("other")
+        );
+        assert_eq!(
+            vnc_password_for(text, "vnc://elsewhere").as_deref(),
+            Some("legacy")
+        );
+        // An empty value is unset, not a valid password.
+        assert_eq!(
+            vnc_password_for("vnc_password = \"\"\n", "vnc://host"),
+            None
+        );
+        assert_eq!(vnc_password_for("", "vnc://host"), None);
     }
 
     #[test]

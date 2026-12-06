@@ -97,7 +97,11 @@ velink-desktop remote vnc://host[:port]
 ポート省略時は 5900。WebSocket ではなく生の TCP で RFB 3.8 を話す。
 対応する認証は SecurityTypes=None（認証なし）と VNC パスワード認証のみ。
 VNC パスワードが必要なサーバーには `VELINK_VNC_PASSWORD` 環境変数か、
-設定ファイルの `vnc_password` キーで渡す（平文保存のため権限 0600 のこと）:
+設定ファイルのパスワード キーで渡す（平文保存のため権限 0600 のこと）。
+パスワードは **ホストごと** に保存されるので、パスワードの違うサーバーを
+切り替えても互いに上書きしません（`Connect` 時に保存、接続パネルの
+**Forget** で削除）。優先順位は環境変数 → `vnc_password.<host>[:port]` →
+共有の `vnc_password`（従来のキー。引き続き有効）です:
 
 ```sh
 VELINK_VNC_PASSWORD=secret velink-desktop remote vnc://host:5900
@@ -105,7 +109,8 @@ VELINK_VNC_PASSWORD=secret velink-desktop remote vnc://host:5900
 
 ```toml
 endpoint = "vnc://host:5900"
-vnc_password = "secret"
+vnc_password.host:5900 = "secret" # このホスト専用
+vnc_password = "secret"            # 共有（後方互換）
 ```
 
 例:
@@ -134,8 +139,10 @@ macOS では `/Applications` と `~/Applications` の `.app` バンドル
 GitHub Release の最新版から `velink_*-setup.exe`（NSIS インストーラー）をダウンロードして実行する。
 `v*` タグの push 時に Release へ自動添付される。タグ前でも Actions の `Release` ワークフローの
 成果物 `velink-windows-installer` から取得できる。インストール後はスタートメニューの
-「velink」を開くとブラウザ風ウィンドウ（タブ: リモート / コンテナ / 設定、
+「velink」を開くとブラウザ風ウィンドウ（タブ: アプリ / 設定、
 アドレスバーつき）が出る。「velink Settings」から設定タブを直接開ける。
+アプリタブにはリモート接続パネル（アドレス・パスワード・最近使った接続先）と
+Workspace のアプリ一覧が同居しています。
 
 インストーラーは署名されていないため、初回実行時に Windows SmartScreen の警告が表示される。
 「詳細情報」→「実行」で続行する。
@@ -147,7 +154,7 @@ GitHub Release の最新版から `velink_*-setup.exe`（NSIS インストーラ
 （標準 VNC サーバーへの直接接続）を指定すると、その URL が優先される。
 URL を省略すると設定ファイルの `endpoint` が使われる。
 
-引数なしで起動するとブラウザ風ウィンドウが開く（タブ: リモート / コンテナ / 設定）。
+引数なしで起動するとブラウザ風ウィンドウが開く（タブ: **Apps** / **Settings**）。
 リモートタブのアドレスバーに URL を入れて **Connect** を押すと保存して接続する。
 設定に `endpoint` が無い `remote` のみ起動も同じウィンドウのリモートタブを開く。
 コンソールで入力した有効な URL も保存する。保存に失敗した場合は警告を出して接続を続ける。
@@ -156,7 +163,9 @@ URL を省略すると設定ファイルの `endpoint` が使われる。
 スタートメニューの **velink Settings** から編集できる（ブラウザ風ウィンドウの
 設定タブが開く）。この方法で開いた場合は保存しても接続を開始しない。
 設定ウィンドウの **Endpoint** には `ws://…/vnc` または `wss://…/vnc` を入力する。
-**Issuer**、**Client ID**、**Scope** は Keycloak の設定。保存できない場合は画面内にエラーが表示される。
+**Issuer**、**Client ID**、**Scope** は Keycloak の設定。**Theme** は **System**（OS に従う）/
+**Light** / **Dark** を選べ、選んだ瞬間に画面へ反映され **Save** で `theme` キーとして保存される。
+保存できない場合は画面内にエラーが表示される。
 
 設定ファイルは Windows では `%APPDATA%\velink\config.toml`、Linux では
 `$XDG_CONFIG_HOME/velink/config.toml`（未設定なら `~/.config/velink/config.toml`）。
@@ -164,6 +173,7 @@ Linux で作成・更新したファイルの権限は 0600。設定ファイル
 
 ```toml
 endpoint = "ws://host:port/vnc"
+theme = "dark" # system（既定）| light | dark
 ```
 
 ### wss:// と Keycloak ログイン（Device Flow）
@@ -178,12 +188,15 @@ velink-desktop remote wss://velink.kigawa.net/vnc
 
 初回手順:
 
-1. 保存済みトークンが無いと、コンソールに URL と `Code: XXXX-XXXX` が表示され、ブラウザが自動で開く。
-   ブラウザが開かない場合は表示された URL を手動で開く。
+1. 保存済みトークンが無いと **Signing in** ウィンドウが開き、そこに URL と `Code: XXXX-XXXX` が
+   表示され、ブラウザが自動で開く（コンソールから起動した場合は従来どおりコンソールにも出る）。
+   ブラウザが開かない場合はウィンドウの URL を手動で開く（**Copy** でまとめてコピーできる）。
+   ログイン中もアプリが消えたように見えないので、進捗を確認しながら待てる。
 2. ブラウザで Keycloak にログインし、表示されたコードを入力（自動入力される場合もある）して承認する。
-3. 承認後、クライアントが自動で接続を続ける。
+3. 承認後、クライアントが自動で接続を続ける。**Cancel** でいつでも中止できる。
 
-2 回目以降は保存済みトークンを使い、期限が近いと `refresh_token` で自動更新する。更新に失敗すると
+2 回目以降は保存済みトークンを使い（有効なうちはウィンドウを出さずに即接続）、期限が近いと
+`refresh_token` で自動更新する。更新に失敗すると
 再ログインする。サーバーが 401/403 を返した場合は保存済みトークンを破棄し、再実行でログインを促す。
 
 トークンの保存先: `%APPDATA%\velink\token.json`（Linux: `$XDG_CONFIG_HOME/velink/token.json`、
@@ -200,6 +213,17 @@ Keycloak 設定（public client、`client_secret` は不要。環境変数が設
 | scope | — | `scope` | `openid offline_access` |
 
 Keycloak 側でクライアントの OAuth 2.0 Device Authorization Grant を有効にしておくこと。
+
+### 切断と再接続
+
+- ビューアのタイトルは `Velink — <endpoint> (幅×高さ)`。サーバ側で解像度が変わると
+  タイトルも追従するので、複数開いたときに対象を取り違えない。
+- 接続中に切断された場合（サーバの再起動、回線の乱れ）は **自動で1回だけ再接続**を試みる。
+  再接続中は接続中ウィンドウが出て、**Cancel** で中止できる。
+- 初回のハンドシェイクが失敗した（ホストの誤り、接続拒否、認証エラー）場合は再試行しない。
+  エラーを表示してブラウザ風ウィンドウの Apps タブに戻り、アドレスを直して再び
+  **Connect** できる（エラー文はバナーの **Copy** でコピーできる）。
+- メインウィンドウのタイトルは表示中のタブに追従する（例: `velink — Apps · myworkspace`）。
 
 ### 注意
 
@@ -236,7 +260,7 @@ xattr -cr /Applications/velink.app
 ```
 
 外した後に `velink.app` をダブルクリックで起動する。引数なし起動では
-ブラウザ風ウィンドウ（タブ: リモート / コンテナ / 設定）が開く。
+ブラウザ風ウィンドウ（タブ: アプリ / 設定）が開く。
 
 ### 接続先の設定
 

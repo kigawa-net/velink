@@ -4,7 +4,10 @@
 //! style when the user toggles light/dark in the OS). Helpers here keep the
 //! launcher / settings / containers windows visually consistent without
 //! pulling in extra dependencies.
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    sync::atomic::{AtomicU8, Ordering},
+};
 
 use eframe::egui;
 
@@ -42,10 +45,71 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.data_mut(|data| data.insert_temp(key, true));
 }
 
-/// Apply spacing, rounding and widget padding on top of the default visuals.
-/// Respects the OS light/dark choice made by eframe.
+/// Theme stored in the config file: `system` (default), `light` or `dark`.
+pub fn preference_from_config(text: &str) -> egui::ThemePreference {
+    match crate::endpoint::config_string(text, "theme").as_deref() {
+        Some("light") => egui::ThemePreference::Light,
+        Some("dark") => egui::ThemePreference::Dark,
+        _ => egui::ThemePreference::System,
+    }
+}
+
+/// Config value for a preference, so Settings can persist it.
+pub fn preference_key(preference: egui::ThemePreference) -> &'static str {
+    match preference {
+        egui::ThemePreference::Light => "light",
+        egui::ThemePreference::Dark => "dark",
+        egui::ThemePreference::System => "system",
+    }
+}
+
+/// Process-wide theme choice. Every window shares it: eframe gives each
+/// window its own `Context`, so a per-window value would have to be threaded
+/// through login and viewer windows that outlive the browser window.
+static PREFERENCE: AtomicU8 = AtomicU8::new(0);
+
+fn encode(preference: egui::ThemePreference) -> u8 {
+    match preference {
+        egui::ThemePreference::System => 0,
+        egui::ThemePreference::Light => 1,
+        egui::ThemePreference::Dark => 2,
+    }
+}
+
+/// Remember the theme for every window, present and future.
+pub fn set_preference(preference: egui::ThemePreference) {
+    PREFERENCE.store(encode(preference), Ordering::Relaxed);
+}
+
+/// The current process-wide theme choice.
+pub fn preference() -> egui::ThemePreference {
+    match PREFERENCE.load(Ordering::Relaxed) {
+        1 => egui::ThemePreference::Light,
+        2 => egui::ThemePreference::Dark,
+        _ => egui::ThemePreference::System,
+    }
+}
+
+/// Apply the light/dark choice, then spacing, rounding and widget padding on
+/// top of the default visuals. `install_fonts` runs first because a theme
+/// switch rebuilds the font atlas.
 pub fn apply(ctx: &egui::Context) {
     install_fonts(ctx);
+    let preference = preference();
+    let theme_changed = ctx.options(|options| options.theme_preference) != preference;
+    if theme_changed {
+        // Switching resets the visuals, so the style pass below must run too.
+        ctx.set_theme(preference);
+    }
+    // Steady state: the style is already ours, so avoid cloning it each frame.
+    if !theme_changed {
+        let current = ctx.style();
+        if current.spacing.button_padding == egui::vec2(14.0, 8.0)
+            && current.visuals.widgets.inactive.corner_radius == egui::CornerRadius::same(8)
+        {
+            return;
+        }
+    }
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = egui::vec2(10.0, 8.0);
     style.spacing.button_padding = egui::vec2(14.0, 8.0);
@@ -94,6 +158,14 @@ pub fn badge(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
         });
 }
 
+/// Small filled circle used as a category marker (the bundled M PLUS 1p
+/// has no emoji, so glyphs would render as tofu).
+pub fn dot(ui: &mut egui::Ui, color: egui::Color32) {
+    let size = egui::vec2(8.0, 8.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 4.0, color);
+}
+
 pub fn state_color(state: &str) -> egui::Color32 {
     match state {
         "running" | "ok" => SUCCESS,
@@ -119,6 +191,15 @@ pub fn message_banner(ui: &mut egui::Ui, message: &Option<Result<String, String>
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).color(color).size(13.0));
+            // Errors are long (server messages, file paths) and often pasted
+            // into a bug report, so give them a copy button.
+            if message.is_err() {
+                ui.horizontal(|ui| {
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(text.to_owned());
+                    }
+                });
+            }
         });
 }
 
@@ -134,4 +215,49 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         )
         .fill(ACCENT),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_preference_round_trips_through_the_config() {
+        assert_eq!(
+            preference_from_config("theme = \"dark\"\n"),
+            egui::ThemePreference::Dark
+        );
+        assert_eq!(
+            preference_from_config("theme = \"light\"\n"),
+            egui::ThemePreference::Light
+        );
+        // Unknown or missing values fall back to following the system.
+        assert_eq!(preference_from_config(""), egui::ThemePreference::System);
+        assert_eq!(
+            preference_from_config("theme = \"neon\"\n"),
+            egui::ThemePreference::System
+        );
+        assert_eq!(preference_key(egui::ThemePreference::System), "system");
+        // The value written back must parse again.
+        for preference in [
+            egui::ThemePreference::System,
+            egui::ThemePreference::Light,
+            egui::ThemePreference::Dark,
+        ] {
+            let text = format!("theme = \"{}\"\n", preference_key(preference));
+            assert_eq!(preference_from_config(&text), preference);
+        }
+    }
+
+    #[test]
+    fn preference_is_shared_and_defaults_to_system() {
+        // Other tests may have set it; the accessor must stay consistent with
+        // what was stored, and an unset process starts at System.
+        set_preference(egui::ThemePreference::Dark);
+        assert_eq!(preference(), egui::ThemePreference::Dark);
+        set_preference(egui::ThemePreference::Light);
+        assert_eq!(preference(), egui::ThemePreference::Light);
+        set_preference(egui::ThemePreference::System);
+        assert_eq!(preference(), egui::ThemePreference::System);
+    }
 }

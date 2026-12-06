@@ -934,67 +934,79 @@ pub fn run(
     credentials: Option<Credentials>,
     vnc_password: Option<String>,
 ) -> std::result::Result<(), String> {
-    let mut session = RemoteSession::new(endpoint)?;
-    session.state = VncConnectionState::Connecting;
+    let probe = RemoteSession::new(endpoint)?;
     // Direct TCP endpoints never use the WebSocket handshake or Keycloak login.
-    let direct = session.is_direct_tcp();
-    let address = direct.then(|| session.vnc_socket()).transpose()?;
-    let state = Arc::new(Mutex::new(Shared {
-        session,
-        frame: Frame::default(),
-    }));
+    let address = probe
+        .is_direct_tcp()
+        .then(|| probe.vnc_socket())
+        .transpose()?;
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-    let (send, receive) = mpsc::channel(256);
-    let worker_state = state.clone();
-    let worker_send = send.clone();
-    let endpoint = endpoint.to_owned();
-    let label = endpoint.clone();
-    let task = runtime.spawn(async move {
-        let result = match address {
-            Some(address) => {
-                protocol_direct(
-                    address,
-                    vnc_password,
-                    worker_state.clone(),
-                    receive,
-                    worker_send,
-                )
-                .await
+    // A session that was up and then dropped (server restart, network blip)
+    // gets one silent reconnect before the window gives up. Failures during
+    // the first handshake are not retried: they need the user's attention.
+    let mut retries_left = 1u8;
+    loop {
+        let mut session = RemoteSession::new(endpoint)?;
+        session.state = VncConnectionState::Connecting;
+        let state = Arc::new(Mutex::new(Shared {
+            session,
+            frame: Frame::default(),
+        }));
+        let (send, receive) = mpsc::channel(256);
+        let worker_state = state.clone();
+        let worker_send = send.clone();
+        let address = address.clone();
+        let credentials = credentials.clone();
+        let vnc_password = vnc_password.clone();
+        let endpoint_owned = endpoint.to_owned();
+        let task = runtime.spawn(async move {
+            let result = match address {
+                Some(address) => {
+                    protocol_direct(
+                        address,
+                        vnc_password,
+                        worker_state.clone(),
+                        receive,
+                        worker_send,
+                    )
+                    .await
+                }
+                None => {
+                    protocol(
+                        endpoint_owned,
+                        credentials,
+                        worker_state.clone(),
+                        receive,
+                        worker_send,
+                    )
+                    .await
+                }
+            };
+            worker_state.lock().unwrap().session.state = match result {
+                Ok(()) => VncConnectionState::Disconnected,
+                Err(error) => VncConnectionState::Failed(error.to_string()),
+            };
+        });
+        // The handshake can take up to ~20 s (TCP + RFB setup). Show progress
+        // with a Cancel option instead of leaving the app windowless.
+        match connecting_window(endpoint, state.clone()) {
+            ConnectingOutcome::Cancelled => {
+                task.abort();
+                return Ok(());
             }
-            None => {
-                protocol(
-                    endpoint,
-                    credentials,
-                    worker_state.clone(),
-                    receive,
-                    worker_send,
-                )
-                .await
+            ConnectingOutcome::Failed(error) => {
+                task.abort();
+                return Err(error);
             }
-        };
-        worker_state.lock().unwrap().session.state = match result {
-            Ok(()) => VncConnectionState::Disconnected,
-            Err(error) => VncConnectionState::Failed(error.to_string()),
-        };
-    });
-    // The handshake can take up to ~20 s (TCP + RFB setup). Previously there
-    // was no window at all during that time. Show progress with a Cancel
-    // option instead of silence.
-    match connecting_window(&label, state.clone()) {
-        ConnectingOutcome::Cancelled => {
-            task.abort();
-            return Ok(());
+            ConnectingOutcome::Ready => {}
         }
-        ConnectingOutcome::Failed(error) => {
-            task.abort();
-            return Err(error);
+        let result = display(state, send);
+        task.abort();
+        if !should_reconnect(&result, retries_left) {
+            return result.map_err(|error| error.message());
         }
-        ConnectingOutcome::Ready => {}
+        retries_left -= 1;
     }
-    let result = display(state, send);
-    task.abort();
-    // Dropping the runtime closes the WebSocket and all transport tasks.
-    result.map_err(|e| e.to_string())
 }
 
 /// Outcome of the pre-viewer connecting window.
@@ -1088,7 +1100,50 @@ fn connecting_window(endpoint: &str, state: State) -> ConnectingOutcome {
         .unwrap_or(ConnectingOutcome::Cancelled)
 }
 
-fn display(state: State, send: mpsc::Sender<Vec<u8>>) -> Result<()> {
+/// One silent reconnect is allowed for a session that was up and then
+/// dropped; a failed handshake (bad host, refused, auth) is never retried
+/// because it needs the user's attention.
+fn should_reconnect(result: &std::result::Result<(), DisplayError>, retries_left: u8) -> bool {
+    matches!(result, Err(DisplayError::Disconnected)) && retries_left > 0
+}
+
+/// Why the viewer window closed.
+enum DisplayError {
+    /// The session was up and then dropped (server restart, network blip).
+    /// Worth one silent reconnect attempt.
+    Disconnected,
+    /// Anything else; the message is shown to the user.
+    Failed(String),
+}
+
+impl DisplayError {
+    fn message(self) -> String {
+        match self {
+            Self::Disconnected => "remote desktop disconnected".into(),
+            Self::Failed(message) => message,
+        }
+    }
+}
+
+impl From<String> for DisplayError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<&str> for DisplayError {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.to_owned())
+    }
+}
+
+/// Viewer window title: endpoint plus the negotiated desktop size, so several
+/// open viewers (or a desktop that changes resolution) can be told apart.
+fn viewer_title(endpoint: &str, width: u16, height: u16) -> String {
+    format!("Velink — {endpoint} ({width}×{height})")
+}
+
+fn display(state: State, send: mpsc::Sender<Vec<u8>>) -> std::result::Result<(), DisplayError> {
     // Wait for the negotiated resolution before creating the window. Replacing a
     // visible window with a new one (the previous behaviour) resets its position
     // to the primary monitor and makes the window jump between displays.
@@ -1117,16 +1172,17 @@ fn display(state: State, send: mpsc::Sender<Vec<u8>>) -> Result<()> {
         scale_mode: ScaleMode::AspectRatioStretch,
         ..WindowOptions::default()
     };
-    let title = {
-        let shared = state.lock().unwrap();
-        format!(
-            "Velink — {} ({}×{})",
-            shared.session.endpoint, width, height
-        )
-    };
-    let mut window = Window::new(&title, width as usize, height as usize, options)?;
+    let endpoint_label = { state.lock().unwrap().session.endpoint.clone() };
+    let mut window = Window::new(
+        &viewer_title(&endpoint_label, width, height),
+        width as usize,
+        height as usize,
+        options,
+    )
+    .map_err(|error| DisplayError::Failed(error.to_string()))?;
     window.set_target_fps(60);
     let mut dimensions = (width, height);
+    let mut titled_dimensions = dimensions;
     let mut pressed = HashMap::new();
     let mut pointer = (0u8, 0u16, 0u16);
     let transmit = |message| {
@@ -1145,12 +1201,21 @@ fn display(state: State, send: mpsc::Sender<Vec<u8>>) -> Result<()> {
             match &shared.session.state {
                 VncConnectionState::Failed(error) => return Err(error.clone().into()),
                 VncConnectionState::Disconnected => {
-                    return Err("remote desktop disconnected".into());
+                    // The window existed and the session dropped: retryable.
+                    return Err(DisplayError::Disconnected);
                 }
                 VncConnectionState::Connected { width, height } => {
                     // A server-side resolution change keeps the same window and
                     // is scaled by minifb instead of being recreated.
                     dimensions = (*width, *height);
+                    if titled_dimensions != dimensions {
+                        window.set_title(&viewer_title(
+                            &endpoint_label,
+                            dimensions.0,
+                            dimensions.1,
+                        ));
+                        titled_dimensions = dimensions;
+                    }
                     if shared.frame.generation != presented {
                         snapshot.clear();
                         snapshot.extend_from_slice(&shared.frame.pixels);
@@ -1162,11 +1227,9 @@ fn display(state: State, send: mpsc::Sender<Vec<u8>>) -> Result<()> {
         }
         match redraw {
             Some(generation) => {
-                window.update_with_buffer(
-                    &snapshot,
-                    dimensions.0 as usize,
-                    dimensions.1 as usize,
-                )?;
+                window
+                    .update_with_buffer(&snapshot, dimensions.0 as usize, dimensions.1 as usize)
+                    .map_err(|error| DisplayError::Failed(error.to_string()))?;
                 presented = generation;
             }
             None => window.update(),
@@ -1438,6 +1501,38 @@ mod tests {
     fn rejection_message_prompts_relogin() {
         let m = rejected_message(401);
         assert!(m.contains("401") && m.contains("log in"));
+    }
+
+    #[test]
+    fn only_a_dropped_session_is_reconnected() {
+        let dropped: std::result::Result<(), DisplayError> = Err(DisplayError::Disconnected);
+        let refused: std::result::Result<(), DisplayError> =
+            Err(DisplayError::Failed("connection refused".into()));
+        assert!(should_reconnect(&dropped, 1));
+        assert!(!should_reconnect(&dropped, 0));
+        assert!(!should_reconnect(&refused, 1));
+        assert!(!should_reconnect(&Ok(()), 1));
+        // The message the user finally sees stays the same either way.
+        assert_eq!(
+            DisplayError::Disconnected.message(),
+            "remote desktop disconnected"
+        );
+        assert_eq!(
+            DisplayError::Failed("connection refused".into()).message(),
+            "connection refused"
+        );
+    }
+
+    #[test]
+    fn viewer_title_shows_endpoint_and_size() {
+        assert_eq!(
+            viewer_title("vnc://127.0.0.1:5901", 1920, 1080),
+            "Velink — vnc://127.0.0.1:5901 (1920×1080)"
+        );
+        assert_eq!(
+            viewer_title("ws://h/vnc", 0, 0),
+            "Velink — ws://h/vnc (0×0)"
+        );
     }
 
     #[test]

@@ -263,6 +263,20 @@ velink cp ./assets editor:/workspace/assets
 - マウント外のパス、`..` による脱出、マウント内のシンボリックリンクは拒否する
 - コピーは監査ログに記録する
 
+`--live` は保存層を経由せず、稼働中のコンテナへ `podman cp` / `docker cp`
+で直接入れ出します（OB-03 の実行中アプリへのライブ転送）。マウント宣言の
+外のパスも指定できます。
+
+```sh
+velink cp --live ./hotfix.txt editor:/opt/app/hotfix.txt
+velink cp --live editor:/opt/app/report.csv ./report.csv
+```
+
+- 実行中のコンテナが無ければエラー（保存層コピーはコンテナ無しでも動く）
+- `placement: local-container` のアプリだけが対象。ホスト GUI / ブラウザは不可
+- 宛先ディレクトリは作成を試みるが、`readOnlyRootFilesystem` ではマウント外に書き込めない
+- アプリの全実行中コンテナに反映する。監査ログには `(live)` と記録する
+
 ### 5d. exkes へのデプロイ（Remote 実行）
 
 `placement: remote` のアプリは exkes 上で実行します。Velink は desired state
@@ -537,19 +551,26 @@ compositor の起動方法を示して終了します。
 あれば利用可）でも選択できます。Workspace でないフォルダでは案内が表示されます。
 アプリケーションの一覧と状態表示、`Lock` / `Apply`、`Run` / `Stop` / `Logs` を
 備えます。一覧の `Kind` は用途別に **Desktop app (VNC)** / **Web** / **Host GUI** /
-**Container (terminal)** を示し、到達可能なアプリには **Connect** が出ます。**Connect** は
-Remote タブと同じビューアを開くので、一覧と接続が 1 つの流れになります。
+**Container (terminal)** を色付きドットとラベルで示します。**Connect** は **Desktop app (VNC)** に出ます。実行中ならそのまま
+接続パネルと同じビューアを開き、停止中は **Start & Connect** になって
+起動 → 状態が `running` になった時点で自動でビューアを開きます（最大 45 秒待ち、
+起動しなければ Logs を確認するよう促します）。Web の URL は **Open** で
+ホストのブラウザに開きます。一覧と接続が 1 つの流れになります。
+**Web** では代わりに **Open** が出て、URL をホストのブラウザで開きます。
 `Desktop app (VNC)` は `spec.display.mode: vnc` を宣言したコンテナだけで、
 それ以外のコンテナは `Container (terminal)`（Run / Logs のみ）です。
 **＋ Register** で新しいアプリを登録できます（名前と種類、URL / イメージ /
 コマンドを入力すると `applications/<name>.yaml` を作成し
-`workspace.yaml` に追加。コメント等の書式は保持されます）。
+`workspace.yaml` に追加。コメント等の書式は保持されます）。コマンド欄は
+シェルと同じように空白で引数へ分割し、`'...'` / `"..."` の引用符は 1 つの
+引数としてまとめます（例: `sh -c "echo hi"` は 3 引数）。
 **Desktop app (VNC)** は「デスクトップアプリをコンテナ化したもの」で、イメージが
 指定ポート（既定 5900）で VNC を配信する前提です。登録時に `spec.display.mode: vnc`
 と `url: vnc://127.0.0.1:<port>` を書き、起動時はそのポートを **ループバック限定**で
 公開します（`-p 127.0.0.1:<port>:<port>`、LAN には出ません）。
 コンテナアプリは digest 未固定で登録されるので、登録後に **Lock** で pin してから
-**Run** してください。実行・停止・ログ取得・登録などの重い処理はワーカースレッドで行い、
+**Run** してください。Apps タブを表示している間は 3 秒ごとに自動で状態を取り直すので、
+**Refresh** なしでも実行状態が追従します（`Ctrl+R` で即時更新、`Ctrl+1/2` でタブ切替）。実行・停止・ログ取得・登録などの重い処理はワーカースレッドで行い、
 ウィンドウは固まりません。Workspace ディレクトリは設定ファイルの
 `containers_dir` に保存され、次回起動時に復元されます。
 

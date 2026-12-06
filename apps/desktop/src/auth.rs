@@ -325,6 +325,14 @@ pub fn refresh(cfg: &AuthConfig, token: &StoredToken) -> Result<StoredToken, Str
     ))
 }
 
+/// Return the stored access token when it is still valid, without any network
+/// call. Lets a normal reconnect skip the sign-in window entirely.
+pub fn unexpired_token(path: &Path) -> Result<Option<String>, String> {
+    Ok(load_token(path)?
+        .filter(|token| !token.is_expired_at(now()))
+        .map(|token| token.access_token))
+}
+
 /// Return a valid access token: stored → refreshed → new device login.
 pub fn obtain_access_token(
     cfg: &AuthConfig,
@@ -352,6 +360,27 @@ pub fn obtain_access_token(
     let t = device_login(cfg, out, true)?;
     save_token(path, &t)?;
     Ok(t.access_token)
+}
+
+/// Human-readable state of the saved login, for the settings window.
+/// Never includes the token itself.
+pub fn describe_saved_token(path: &Path) -> Result<String, String> {
+    match load_token(path)? {
+        None => Ok("No saved login".into()),
+        Some(token) => {
+            let at = now();
+            if token.is_expired_at(at) {
+                Ok("Saved login expired; you will be asked to log in again".into())
+            } else {
+                let secs = token.expires_at.saturating_sub(at);
+                if secs >= 120 {
+                    Ok(format!("Saved login valid for {} min", secs / 60))
+                } else {
+                    Ok(format!("Saved login valid for {secs}s"))
+                }
+            }
+        }
+    }
 }
 
 /// Discard the stored token (e.g. after the server rejected it).
@@ -454,6 +483,65 @@ mod tests {
         assert_eq!(load_token(&path).unwrap(), None);
         forget_token(&path);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn unexpired_token_skips_network_and_returns_only_valid_tokens() {
+        let dir = std::env::temp_dir().join(format!("velink-unexpired-{}", std::process::id()));
+        let path = dir.join("token.json");
+        assert_eq!(unexpired_token(&path).unwrap(), None);
+        let now_secs = now();
+        save_token(
+            &path,
+            &StoredToken {
+                access_token: "LIVE".into(),
+                refresh_token: None,
+                expires_at: now_secs + 600,
+            },
+        )
+        .unwrap();
+        assert_eq!(unexpired_token(&path).unwrap().as_deref(), Some("LIVE"));
+        save_token(
+            &path,
+            &StoredToken {
+                access_token: "DEAD".into(),
+                refresh_token: None,
+                expires_at: now_secs.saturating_sub(10),
+            },
+        )
+        .unwrap();
+        assert_eq!(unexpired_token(&path).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn describes_saved_token_without_leaking_it() {
+        let dir = std::env::temp_dir().join(format!("velink-token-desc-{}", std::process::id()));
+        let path = dir.join("token.json");
+        assert_eq!(describe_saved_token(&path).unwrap(), "No saved login");
+        let now_secs = now();
+        save_token(
+            &path,
+            &StoredToken {
+                access_token: "SECRET".into(),
+                refresh_token: None,
+                expires_at: now_secs + 600,
+            },
+        )
+        .unwrap();
+        let valid = describe_saved_token(&path).unwrap();
+        assert!(valid.contains("valid for") && !valid.contains("SECRET"));
+        save_token(
+            &path,
+            &StoredToken {
+                access_token: "SECRET".into(),
+                refresh_token: None,
+                expires_at: now_secs.saturating_sub(10),
+            },
+        )
+        .unwrap();
+        assert!(describe_saved_token(&path).unwrap().contains("expired"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
