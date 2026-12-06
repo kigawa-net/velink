@@ -10,7 +10,7 @@ pub mod vt;
 
 pub use pty::{PtySession, PtySize};
 pub use screen::{
-    Cell, Color, Cursor, CursorShape, Key, Modifiers, Screen, encode_key, encode_key_mode,
-    encode_key_mods,
+    Cell, Color, Cursor, CursorShape, Key, Modifiers, MouseMode, Screen, encode_key,
+    encode_key_mode, encode_key_mods, encode_mouse,
 };
 pub use vt::{Op, Parser};

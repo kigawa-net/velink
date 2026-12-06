@@ -21,6 +21,20 @@ pub enum Color {
     Rgb(u8, u8, u8),
 }
 
+/// Mouse reporting mode selected by DECSET 1000/1002/1003.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MouseMode {
+    /// No reports: the application never sees the pointer.
+    #[default]
+    Off,
+    /// 1000: button press and release only.
+    Press,
+    /// 1002: buttons plus motion while one is held.
+    Drag,
+    /// 1003: buttons plus any motion.
+    Motion,
+}
+
 /// Cursor rendering shape (DECSCUSR). Blink is accepted but ignored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CursorShape {
@@ -93,6 +107,10 @@ pub struct Screen {
     insert_mode: bool,
     /// Tab stops by column (HTS / TBC). Defaults to every 8 columns.
     tab_stops: Vec<bool>,
+    /// Mouse reporting mode (DECSET 1000/1002/1003).
+    mouse_mode: MouseMode,
+    /// SGR mouse encoding (DECSET 1006) instead of the legacy byte form.
+    mouse_sgr: bool,
     /// Alternate screen grid (DEC 1047/1049). Swapped with `grid`
     /// while active so the main screen is preserved underneath.
     alt_grid: Vec<Vec<Cell>>,
@@ -128,6 +146,8 @@ impl Screen {
             app_cursor_keys: false,
             insert_mode: false,
             tab_stops: default_tab_stops(cols),
+            mouse_mode: MouseMode::Off,
+            mouse_sgr: false,
             alt_grid: vec![vec![Cell::default(); cols]; rows],
             alt_cursor: Cursor { row: 0, col: 0 },
             use_alt: false,
@@ -160,6 +180,16 @@ impl Screen {
     /// Whether text wraps at the right edge (DECAWM ?7, on by default).
     pub fn autowrap(&self) -> bool {
         self.autowrap
+    }
+
+    /// Mouse reporting mode the application asked for.
+    pub fn mouse_mode(&self) -> MouseMode {
+        self.mouse_mode
+    }
+
+    /// Whether reports use the SGR form (DECSET 1006).
+    pub fn mouse_sgr(&self) -> bool {
+        self.mouse_sgr
     }
 
     /// Whether arrows should be sent as `ESC O A` (DECCKM ?1).
@@ -354,6 +384,10 @@ impl Screen {
                 25 => self.cursor_visible = true,
                 7 => self.autowrap = true,
                 1 => self.app_cursor_keys = true,
+                1000 => self.mouse_mode = MouseMode::Press,
+                1002 => self.mouse_mode = MouseMode::Drag,
+                1003 => self.mouse_mode = MouseMode::Motion,
+                1006 => self.mouse_sgr = true,
                 _ => {}
             }
         }
@@ -371,6 +405,8 @@ impl Screen {
                 25 => self.cursor_visible = false,
                 7 => self.autowrap = false,
                 1 => self.app_cursor_keys = false,
+                1000 | 1002 | 1003 => self.mouse_mode = MouseMode::Off,
+                1006 => self.mouse_sgr = false,
                 _ => {}
             }
         }
@@ -591,6 +627,8 @@ impl Screen {
         self.autowrap = true;
         self.app_cursor_keys = false;
         self.insert_mode = false;
+        self.mouse_mode = MouseMode::Off;
+        self.mouse_sgr = false;
     }
 
     /// Move right `count` tab stops, stopping at the last column.
@@ -923,6 +961,25 @@ fn function_key(final_byte: u8, mods: Modifiers) -> Vec<u8> {
     }
 }
 
+/// Encode one mouse report. `button` is the xterm button code — 0/1/2 for
+/// left/middle/right, 3 for "no button" (used by releases and motion), 64/65
+/// for the wheel — already carrying the +32 motion bit when applicable.
+/// `col` and `row` are 0-based cells.
+///
+/// The legacy form packs everything into single bytes and cannot say which
+/// button was released; SGR (`1006`) sends decimal fields and keeps it.
+pub fn encode_mouse(sgr: bool, button: u8, col: u16, row: u16, pressed: bool) -> Vec<u8> {
+    let (col, row) = (col + 1, row + 1);
+    if sgr {
+        let final_byte = if pressed { b'M' } else { b'm' };
+        format!("\x1b[<{};{};{}{}", button, col, row, final_byte as char).into_bytes()
+    } else {
+        let code = if pressed { button } else { 3 };
+        let byte = |value: u16| (32 + value).min(255) as u8;
+        vec![0x1b, b'[', b'M', 32 + code, byte(col), byte(row)]
+    }
+}
+
 /// Physical keys the shell forwards to the terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -1211,6 +1268,35 @@ mod tests {
         screen.apply_all(&Parser::new().feed(b"\x1b[r"));
         screen.apply_all(&Parser::new().feed(b"\n"));
         assert_eq!(screen.scrollback_len(), 0);
+    }
+
+    #[test]
+    fn mouse_modes_track_decsets_and_reports_encode() {
+        let mut screen = Screen::new(10, 2);
+        assert_eq!(screen.mouse_mode(), MouseMode::Off);
+        assert!(!screen.mouse_sgr());
+        screen.apply_all(&Parser::new().feed(b"\x1b[?1000h\x1b[?1006h"));
+        assert_eq!(screen.mouse_mode(), MouseMode::Press);
+        assert!(screen.mouse_sgr());
+        screen.apply_all(&Parser::new().feed(b"\x1b[?1000l\x1b[?1002h"));
+        assert_eq!(screen.mouse_mode(), MouseMode::Drag);
+        screen.apply_all(&Parser::new().feed(b"\x1b[?1002l\x1b[?1003h"));
+        assert_eq!(screen.mouse_mode(), MouseMode::Motion);
+        screen.apply_all(&Parser::new().feed(b"\x1b[?1003l\x1b[?1006l"));
+        assert_eq!(screen.mouse_mode(), MouseMode::Off);
+        assert!(!screen.mouse_sgr());
+        // RIS drops tracking along with everything else.
+        screen.apply_all(&Parser::new().feed(b"\x1b[?1002h\x1b[?1006h"));
+        screen.apply(&Op::Reset);
+        assert_eq!(screen.mouse_mode(), MouseMode::Off);
+        assert!(!screen.mouse_sgr());
+        // Legacy encoding packs cells into bytes; SGR keeps them decimal.
+        assert_eq!(encode_mouse(false, 0, 0, 0, true), b"\x1b[M !!");
+        // A release always reports button 3 in the legacy form.
+        assert_eq!(encode_mouse(false, 0, 4, 9, false), b"\x1b[M#%*");
+        assert_eq!(encode_mouse(true, 0, 4, 9, true), b"\x1b[<0;5;10M");
+        assert_eq!(encode_mouse(true, 0, 4, 9, false), b"\x1b[<0;5;10m");
+        assert_eq!(encode_mouse(true, 64, 1, 2, true), b"\x1b[<64;2;3M");
     }
 
     #[test]
