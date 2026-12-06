@@ -2689,7 +2689,13 @@ impl Shell {
                         scroll += if key == Key::PageUp { rows } else { -rows };
                         continue;
                     }
-                    if let Some(bytes) = terminal_key_bytes(key, modifiers, self.ime_composing) {
+                    let app_cursor_keys = self
+                        .terminals
+                        .get(&tab)
+                        .is_some_and(|state| state.screen.app_cursor_keys());
+                    if let Some(bytes) =
+                        terminal_key_bytes(key, modifiers, self.ime_composing, app_cursor_keys)
+                    {
                         output.extend_from_slice(&bytes);
                     }
                 }
@@ -4152,7 +4158,12 @@ fn draw_terminal_exited(ui: &mut Ui, rect: Rect, connecting: bool) {
 /// Map a physical key press to terminal input bytes, or `None` to ignore it.
 /// While `composing` is true the keystroke belongs to the IME composition and
 /// the committed text arrives separately.
-fn terminal_key_bytes(key: Key, modifiers: Modifiers, composing: bool) -> Option<Vec<u8>> {
+fn terminal_key_bytes(
+    key: Key,
+    modifiers: Modifiers,
+    composing: bool,
+    app_cursor_keys: bool,
+) -> Option<Vec<u8>> {
     use velink_term::Key as TermKey;
     if composing {
         return None;
@@ -4212,7 +4223,7 @@ fn terminal_key_bytes(key: Key, modifiers: Modifiers, composing: bool) -> Option
             })
         }
     };
-    let bytes = velink_term::encode_key_mods(term_key, mods);
+    let bytes = velink_term::encode_key_mode(term_key, mods, app_cursor_keys);
     if bytes.is_empty() { None } else { Some(bytes) }
 }
 
@@ -5476,35 +5487,41 @@ mod tests {
     #[test]
     fn terminal_keys_map_to_bytes() {
         assert_eq!(
-            terminal_key_bytes(Key::Enter, Modifiers::NONE, false),
+            terminal_key_bytes(Key::Enter, Modifiers::NONE, false, false),
             Some(b"\r".to_vec())
         );
         assert_eq!(
-            terminal_key_bytes(Key::ArrowUp, Modifiers::NONE, false),
+            terminal_key_bytes(Key::ArrowUp, Modifiers::NONE, false, false),
             Some(b"\x1b[A".to_vec())
         );
         assert_eq!(
-            terminal_key_bytes(Key::Delete, Modifiers::NONE, false),
+            terminal_key_bytes(Key::Delete, Modifiers::NONE, false, false),
             Some(b"\x1b[3~".to_vec())
         );
         assert_eq!(
-            terminal_key_bytes(Key::PageUp, Modifiers::NONE, false),
+            terminal_key_bytes(Key::PageUp, Modifiers::NONE, false, false),
             Some(b"\x1b[5~".to_vec())
         );
         assert_eq!(
-            terminal_key_bytes(Key::PageDown, Modifiers::NONE, false),
+            terminal_key_bytes(Key::PageDown, Modifiers::NONE, false, false),
             Some(b"\x1b[6~".to_vec())
         );
         assert_eq!(
-            terminal_key_bytes(Key::C, Modifiers::CTRL, false),
+            terminal_key_bytes(Key::C, Modifiers::CTRL, false, false),
             Some(vec![3])
         );
-        assert_eq!(terminal_key_bytes(Key::A, Modifiers::NONE, false), None);
+        assert_eq!(
+            terminal_key_bytes(Key::A, Modifiers::NONE, false, false),
+            None
+        );
         // Composing keystrokes belong to the IME, not the PTY.
-        assert_eq!(terminal_key_bytes(Key::Enter, Modifiers::NONE, true), None);
+        assert_eq!(
+            terminal_key_bytes(Key::Enter, Modifiers::NONE, true, false),
+            None
+        );
         // Shift-modified control keys stay with the shell.
         assert_eq!(
-            terminal_key_bytes(Key::C, Modifiers::CTRL | Modifiers::SHIFT, false),
+            terminal_key_bytes(Key::C, Modifiers::CTRL | Modifiers::SHIFT, false, false),
             None
         );
     }
@@ -5513,26 +5530,50 @@ mod tests {
     fn terminal_keys_carry_modifiers() {
         // Alt+letter is ESC-prefixed so readline/vim word motions work.
         assert_eq!(
-            terminal_key_bytes(Key::F, Modifiers::ALT, false),
+            terminal_key_bytes(Key::F, Modifiers::ALT, false, false),
             Some(b"\x1bf".to_vec())
         );
         // Ctrl+arrow reaches the application as a modified CSI.
         assert_eq!(
-            terminal_key_bytes(Key::ArrowLeft, Modifiers::CTRL, false),
+            terminal_key_bytes(Key::ArrowLeft, Modifiers::CTRL, false, false),
             Some(b"\x1b[1;5D".to_vec())
         );
         // Function keys and Insert now reach the PTY.
         assert_eq!(
-            terminal_key_bytes(Key::F5, Modifiers::NONE, false),
+            terminal_key_bytes(Key::F5, Modifiers::NONE, false, false),
             Some(b"\x1b[15~".to_vec())
         );
         assert_eq!(
-            terminal_key_bytes(Key::Insert, Modifiers::NONE, false),
+            terminal_key_bytes(Key::Insert, Modifiers::NONE, false, false),
             Some(b"\x1b[2~".to_vec())
         );
         // Plain letters still come from Event::Text, and Cmd stays out.
-        assert_eq!(terminal_key_bytes(Key::A, Modifiers::NONE, false), None);
-        assert_eq!(terminal_key_bytes(Key::A, Modifiers::COMMAND, false), None);
+        assert_eq!(
+            terminal_key_bytes(Key::A, Modifiers::NONE, false, false),
+            None
+        );
+        assert_eq!(
+            terminal_key_bytes(Key::A, Modifiers::COMMAND, false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn terminal_keys_honor_application_cursor_keys() {
+        // DECCKM off: normal CSI arrows.
+        assert_eq!(
+            terminal_key_bytes(Key::ArrowUp, Modifiers::NONE, false, false),
+            Some(b"\x1b[A".to_vec())
+        );
+        // DECCKM on: SS3 arrows, which vim and less expect.
+        assert_eq!(
+            terminal_key_bytes(Key::ArrowUp, Modifiers::NONE, false, true),
+            Some(b"\x1bOA".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(Key::End, Modifiers::NONE, false, true),
+            Some(b"\x1bOF".to_vec())
+        );
     }
 
     #[test]

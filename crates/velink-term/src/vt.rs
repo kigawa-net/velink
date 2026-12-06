@@ -33,6 +33,8 @@ pub enum Op {
     SaveCursor,
     /// Restore the cursor position (DECRC `ESC 8`, `CSI u`).
     RestoreCursor,
+    /// Insert/replace mode (IRM `CSI 4 h` / `CSI 4 l`).
+    SetInsertMode(bool),
     /// Set the scroll region (DECSTBM `CSI top ; bottom r`). Values are
     /// 1-based line numbers; `0` (or an absent parameter) means the
     /// default edge. An invalid range is ignored by the screen.
@@ -422,6 +424,13 @@ impl Parser {
                         bottom: params.get(1).copied().unwrap_or(0),
                     }),
                     b'm' => Some(Op::SetAttributes(sgr_attributes(params))),
+                    // IRM is a non-private mode: `CSI 4 h` inserts.
+                    b'h' if private.is_none() && params.first() == Some(&4) => {
+                        Some(Op::SetInsertMode(true))
+                    }
+                    b'l' if private.is_none() && params.first() == Some(&4) => {
+                        Some(Op::SetInsertMode(false))
+                    }
                     b'h' | b'l' if *private == Some(b'?') => {
                         // The outer arm already pushed `current`; a bare
                         // `?h` leaves only that phantom zero.
@@ -727,6 +736,16 @@ mod tests {
         assert_eq!(parse(b"\x1b[ q"), vec![Op::SetCursorStyle(0)]);
         // Without the SP intermediate it is not DECSCUSR.
         assert!(parse(b"\x1b[3q").is_empty());
+    }
+
+    #[test]
+    fn insert_mode_parses_from_non_private_csi() {
+        assert_eq!(parse(b"\x1b[4h"), vec![Op::SetInsertMode(true)]);
+        assert_eq!(parse(b"\x1b[4l"), vec![Op::SetInsertMode(false)]);
+        // DEC private 4 (origin mode) is a different mode entirely, and
+        // other non-private modes are not acted on.
+        assert_eq!(parse(b"\x1b[?4h"), vec![Op::DecSet(vec![4])]);
+        assert!(parse(b"\x1b[24h").is_empty());
     }
 
     #[test]

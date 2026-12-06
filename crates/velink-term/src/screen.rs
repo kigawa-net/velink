@@ -85,6 +85,12 @@ pub struct Screen {
     cursor_shape: CursorShape,
     /// Automatic line wrap (DECAWM ?7, on by default).
     autowrap: bool,
+    /// Application cursor keys (DECCKM ?1). Full-screen apps send `SS3`
+    /// (`ESC O A`) for arrows instead of `CSI A`.
+    app_cursor_keys: bool,
+    /// Insert/replace mode (IRM 4). While set, printed characters push
+    /// the rest of the line right instead of overwriting it.
+    insert_mode: bool,
     /// Alternate screen grid (DEC 1047/1049). Swapped with `grid`
     /// while active so the main screen is preserved underneath.
     alt_grid: Vec<Vec<Cell>>,
@@ -117,6 +123,8 @@ impl Screen {
             cursor_visible: true,
             cursor_shape: CursorShape::Block,
             autowrap: true,
+            app_cursor_keys: false,
+            insert_mode: false,
             alt_grid: vec![vec![Cell::default(); cols]; rows],
             alt_cursor: Cursor { row: 0, col: 0 },
             use_alt: false,
@@ -149,6 +157,16 @@ impl Screen {
     /// Whether text wraps at the right edge (DECAWM ?7, on by default).
     pub fn autowrap(&self) -> bool {
         self.autowrap
+    }
+
+    /// Whether arrows should be sent as `ESC O A` (DECCKM ?1).
+    pub fn app_cursor_keys(&self) -> bool {
+        self.app_cursor_keys
+    }
+
+    /// Whether printed characters insert rather than overwrite (IRM 4).
+    pub fn insert_mode(&self) -> bool {
+        self.insert_mode
     }
 
     /// Lines currently scrolled up from the live view. 0 follows output.
@@ -272,6 +290,8 @@ impl Screen {
             Op::SaveCursor => self.saved_cursor = self.cursor,
             Op::RestoreCursor => self.cursor = self.saved_cursor,
             Op::SetScrollRegion { top, bottom } => self.set_scroll_region(*top, *bottom),
+            // Insert/replace mode (IRM): a non-private CSI 4 h/l.
+            Op::SetInsertMode(insert) => self.insert_mode = *insert,
             Op::SetAttributes(attrs) => self.attrs = *attrs,
             Op::SetTitle(title) => self.title = Some(title.clone()),
             Op::SetCursorVisible(visible) => self.cursor_visible = *visible,
@@ -306,6 +326,7 @@ impl Screen {
                 2004 => self.bracketed_paste = true,
                 25 => self.cursor_visible = true,
                 7 => self.autowrap = true,
+                1 => self.app_cursor_keys = true,
                 _ => {}
             }
         }
@@ -322,6 +343,7 @@ impl Screen {
                 2004 => self.bracketed_paste = false,
                 25 => self.cursor_visible = false,
                 7 => self.autowrap = false,
+                1 => self.app_cursor_keys = false,
                 _ => {}
             }
         }
@@ -410,6 +432,13 @@ impl Screen {
             } else {
                 self.cursor.col = self.cols.saturating_sub(width);
             }
+        }
+        if self.insert_mode {
+            // IRM: push the rest of the line right; anything pushed past
+            // the right edge falls off.
+            let row = &mut self.grid[self.cursor.row];
+            row.copy_within(self.cursor.col..self.cols - width, self.cursor.col + width);
+            row[self.cursor.col..self.cursor.col + width].fill(Cell::default());
         }
         // Overwriting half of a wide character orphans the other half:
         // clear a spacer cell and the wide character that owns it.
@@ -709,6 +738,12 @@ pub fn encode_key(key: Key) -> Vec<u8> {
 /// Ctrl+letter becomes a control byte, Alt prefixes ESC, and modified
 /// navigation/function keys use `CSI 1;m X` / `CSI n;m ~`.
 pub fn encode_key_mods(key: Key, mods: Modifiers) -> Vec<u8> {
+    encode_key_mode(key, mods, false)
+}
+
+/// Like [`encode_key_mods`], but honoring DECCKM: with application cursor
+/// keys on, unmodified arrows and Home/End are sent as `ESC O <letter>`.
+pub fn encode_key_mode(key: Key, mods: Modifiers, app_cursor_keys: bool) -> Vec<u8> {
     let alt_prefix = |bytes: &[u8]| -> Vec<u8> {
         if mods.alt {
             let mut out = vec![0x1b];
@@ -718,9 +753,11 @@ pub fn encode_key_mods(key: Key, mods: Modifiers) -> Vec<u8> {
             bytes.to_vec()
         }
     };
-    // Modified cursor keys: `CSI 1 ; m <final>`.
-    let cursor_key = |final_byte: u8, plain: &[u8]| -> Vec<u8> {
-        if mods.any() {
+    // Application cursor keys: `ESC O <final>` when nothing is modified.
+    let app_key = |final_byte: u8, plain: &[u8]| -> Vec<u8> {
+        if app_cursor_keys && !mods.any() {
+            vec![0x1b, b'O', final_byte]
+        } else if mods.any() {
             format!("\x1b[1;{}{}", mods.param(), final_byte as char).into_bytes()
         } else {
             plain.to_vec()
@@ -760,12 +797,12 @@ pub fn encode_key_mods(key: Key, mods: Modifiers) -> Vec<u8> {
         Key::Tab if mods.shift && !mods.ctrl && !mods.alt => b"\x1b[Z".to_vec(),
         Key::Tab => alt_prefix(b"\t"),
         Key::Escape => alt_prefix(b"\x1b"),
-        Key::Up => cursor_key(b'A', b"\x1b[A"),
-        Key::Down => cursor_key(b'B', b"\x1b[B"),
-        Key::Right => cursor_key(b'C', b"\x1b[C"),
-        Key::Left => cursor_key(b'D', b"\x1b[D"),
-        Key::Home => cursor_key(b'H', b"\x1b[H"),
-        Key::End => cursor_key(b'F', b"\x1b[F"),
+        Key::Up => app_key(b'A', b"\x1b[A"),
+        Key::Down => app_key(b'B', b"\x1b[B"),
+        Key::Right => app_key(b'C', b"\x1b[C"),
+        Key::Left => app_key(b'D', b"\x1b[D"),
+        Key::Home => app_key(b'H', b"\x1b[H"),
+        Key::End => app_key(b'F', b"\x1b[F"),
         Key::Insert => tilde_key(2),
         Key::Delete => tilde_key(3),
         Key::PageUp => tilde_key(5),
@@ -1084,6 +1121,34 @@ mod tests {
         screen.apply_all(&Parser::new().feed(b"\x1b[r"));
         screen.apply_all(&Parser::new().feed(b"\n"));
         assert_eq!(screen.scrollback_len(), 0);
+    }
+
+    #[test]
+    fn app_cursor_keys_and_insert_mode_track_modes() {
+        let mut screen = Screen::new(8, 2);
+        assert!(!screen.app_cursor_keys());
+        assert!(!screen.insert_mode());
+        screen.apply_all(&Parser::new().feed(b"\x1b[?1h"));
+        assert!(screen.app_cursor_keys());
+        screen.apply_all(&Parser::new().feed(b"\x1b[?1l"));
+        assert!(!screen.app_cursor_keys());
+        // DECCKM switches arrows to SS3 once set.
+        assert_eq!(encode_key_mode(Key::Up, Modifiers::NONE, true), b"\x1bOA");
+        assert_eq!(encode_key_mode(Key::Up, Modifiers::NONE, false), b"\x1b[A");
+        // Modified arrows stay CSI 1;m even with DECCKM on.
+        let ctrl = Modifiers {
+            ctrl: true,
+            alt: false,
+            shift: false,
+        };
+        assert_eq!(encode_key_mode(Key::Up, ctrl, true), b"\x1b[1;5A");
+        // IRM makes printed text push the line right.
+        screen.apply_all(&Parser::new().feed(b"\x1b[4habc\x1b[1;2H\x1b[4hX"));
+        assert!(screen.insert_mode());
+        assert_eq!(screen.line_text(0), Some("aXbc".to_owned()));
+        screen.apply_all(&Parser::new().feed(b"\x1b[4lZ"));
+        assert!(!screen.insert_mode());
+        assert_eq!(screen.line_text(0), Some("aXZc".to_owned()));
     }
 
     #[test]
