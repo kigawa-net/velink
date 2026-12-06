@@ -261,6 +261,18 @@ impl Screen {
             Op::CarriageReturn => self.cursor.col = 0,
             Op::Backspace => self.cursor.col = self.cursor.col.saturating_sub(1),
             Op::Tab => self.tab_forward(1),
+            Op::Reset => self.full_reset(),
+            // Fill the display with `E` so a misbehaving client's
+            // alignment test is easy to spot.
+            Op::AlignScreen => {
+                for row in self.grid.iter_mut() {
+                    row.fill(Cell {
+                        ch: 'E',
+                        ..Cell::default()
+                    });
+                }
+                self.cursor = Cursor { row: 0, col: 0 };
+            }
             Op::SetTabStop => {
                 if self.cursor.col < self.cols {
                     self.tab_stops[self.cursor.col] = true;
@@ -552,6 +564,35 @@ impl Screen {
         self.scroll_offset = 0;
     }
 
+    /// RIS: back to a freshly started terminal — both buffers cleared,
+    /// default modes, default tab stops, no scrollback.
+    fn full_reset(&mut self) {
+        if self.use_alt {
+            self.exit_alt(false);
+        }
+        let cols = self.cols;
+        let rows = self.rows;
+        for grid in [&mut self.grid, &mut self.alt_grid] {
+            *grid = vec![vec![Cell::default(); cols]; rows];
+        }
+        self.scrollback.clear();
+        self.scroll_offset = 0;
+        self.cursor = Cursor { row: 0, col: 0 };
+        self.alt_cursor = Cursor { row: 0, col: 0 };
+        self.saved_cursor = Cursor { row: 0, col: 0 };
+        self.attrs = Attributes::default();
+        self.scroll_top = 0;
+        self.scroll_bottom = rows - 1;
+        self.tab_stops = default_tab_stops(cols);
+        self.title = None;
+        self.bracketed_paste = false;
+        self.cursor_visible = true;
+        self.cursor_shape = CursorShape::Block;
+        self.autowrap = true;
+        self.app_cursor_keys = false;
+        self.insert_mode = false;
+    }
+
     /// Move right `count` tab stops, stopping at the last column.
     fn tab_forward(&mut self, count: u16) {
         for _ in 0..count.max(1) {
@@ -573,6 +614,9 @@ impl Screen {
 
     fn erase_display(&mut self, mode: u8) {
         match mode {
+            // ED 3 drops the scrollback and leaves the visible screen
+            // (and the cursor) alone.
+            3 => self.scrollback.clear(),
             2 => {
                 for row in self.grid.iter_mut() {
                     row.fill(Cell::default());
@@ -1167,6 +1211,64 @@ mod tests {
         screen.apply_all(&Parser::new().feed(b"\x1b[r"));
         screen.apply_all(&Parser::new().feed(b"\n"));
         assert_eq!(screen.scrollback_len(), 0);
+    }
+
+    #[test]
+    fn full_reset_restores_a_fresh_terminal() {
+        let mut screen = Screen::new(10, 2);
+        // Fill it with modes, content and history first.
+        screen.apply_all(
+            &Parser::new().feed(
+                b"\x1b[?1h\x1b[?25l\x1b[?7l\x1b[4h\x1b[?2004h\x1b[2;2r\x1b[31mone\ntwo\nthree",
+            ),
+        );
+        assert!(screen.app_cursor_keys());
+        assert!(!screen.cursor_visible());
+        assert!(!screen.autowrap());
+        assert!(screen.insert_mode());
+        assert!(screen.bracketed_paste());
+        assert_eq!(screen.scrollback_len(), 1);
+        assert_eq!(screen.line(0).unwrap()[0].fg, Color::Indexed(1));
+        // RIS puts everything back.
+        screen.apply(&Op::Reset);
+        assert!(!screen.app_cursor_keys());
+        assert!(screen.cursor_visible());
+        assert!(screen.autowrap());
+        assert!(!screen.insert_mode());
+        assert!(!screen.bracketed_paste());
+        assert_eq!(screen.scrollback_len(), 0);
+        assert_eq!(screen.cursor(), Cursor { row: 0, col: 0 });
+        assert_eq!(screen.line(0).unwrap()[0].fg, Color::Default);
+        assert_eq!(screen.line_text(0), Some(String::new()));
+        // Tab stops are back to every 8 columns.
+        screen.apply(&Op::CursorPosition { row: 0, col: 0 });
+        screen.apply(&Op::Tab);
+        assert_eq!(screen.cursor(), Cursor { row: 0, col: 8 });
+        // RIS also leaves the alternate screen if one was active.
+        screen.apply_all(&Parser::new().feed(b"\x1b[?1049habc"));
+        screen.apply(&Op::Reset);
+        assert_eq!(screen.line_text(0), Some(String::new()));
+    }
+
+    #[test]
+    fn erase_display_3_drops_scrollback_only() {
+        let mut screen = Screen::new(6, 2);
+        screen.apply_all(&Parser::new().feed(b"one\ntwo\nthree"));
+        assert_eq!(screen.scrollback_len(), 1);
+        screen.apply(&Op::EraseDisplay(3));
+        assert_eq!(screen.scrollback_len(), 0);
+        // The visible screen and the cursor stay put.
+        assert_eq!(screen.line_text(0), Some("two".to_owned()));
+        assert_eq!(screen.cursor(), Cursor { row: 1, col: 5 });
+    }
+
+    #[test]
+    fn decaln_fills_the_screen_with_e() {
+        let mut screen = Screen::new(4, 2);
+        screen.apply_all(&Parser::new().feed(b"\x1b#8"));
+        assert_eq!(screen.line_text(0), Some("EEEE".to_owned()));
+        assert_eq!(screen.line_text(1), Some("EEEE".to_owned()));
+        assert_eq!(screen.cursor(), Cursor { row: 0, col: 0 });
     }
 
     #[test]

@@ -37,6 +37,10 @@ pub enum Op {
     SetInsertMode(bool),
     /// Set a tab stop at the cursor column (HTS `ESC H`).
     SetTabStop,
+    /// Full reset (RIS `ESC c`): clear everything and restore defaults.
+    Reset,
+    /// Align screen (DECALN `ESC # 8`): fill the display with `E`.
+    AlignScreen,
     /// Clear tab stops (TBC `CSI g`): `0` at the cursor, `3` everywhere.
     ClearTabStop(u8),
     /// Move right to the next tab stops (CHT `CSI I`).
@@ -124,6 +128,8 @@ enum State {
     Charset {
         group: u8,
     },
+    /// Saw `ESC #`: the next byte completes a DEC function (`ESC # 8`).
+    Sharp,
 }
 
 /// Incremental byte parser. Keeps incomplete sequences across `feed` calls.
@@ -219,6 +225,19 @@ impl Parser {
                     ops.push(Op::RestoreCursor);
                     self.state = State::Ground;
                 }
+                b'c' => {
+                    // RIS: the terminal comes back up as if freshly started.
+                    self.flush_utf8(ops);
+                    ops.push(Op::Reset);
+                    self.g0_graphics = false;
+                    self.g1_graphics = false;
+                    self.shift_out = false;
+                    self.state = State::Ground;
+                }
+                b'#' => {
+                    self.flush_utf8(ops);
+                    self.state = State::Sharp;
+                }
                 _ => {
                     // Unknown escape: drop it.
                     self.state = State::Ground;
@@ -227,6 +246,13 @@ impl Parser {
             State::Csi { .. } => self.feed_csi(byte, ops),
             State::Osc { .. } => self.feed_osc(byte, ops),
             State::OscEnd { .. } => self.feed_osc_end(byte, ops),
+            State::Sharp => {
+                // Only `ESC # 8` (DECALN) is acted on.
+                if byte == b'8' {
+                    ops.push(Op::AlignScreen);
+                }
+                self.state = State::Ground;
+            }
             State::Charset { group } => {
                 // Only `0` selects DEC Special Graphics; every other
                 // designation (notably `B` for ASCII) means no mapping.
@@ -753,6 +779,16 @@ mod tests {
         assert_eq!(parse(b"\x1b[ q"), vec![Op::SetCursorStyle(0)]);
         // Without the SP intermediate it is not DECSCUSR.
         assert!(parse(b"\x1b[3q").is_empty());
+    }
+
+    #[test]
+    fn reset_and_alignment_sequences_parse() {
+        // RIS and DECALN; `ESC #` with anything else is dropped.
+        assert_eq!(parse(b"\x1bc"), vec![Op::Reset]);
+        assert_eq!(parse(b"\x1b#8"), vec![Op::AlignScreen]);
+        assert!(parse(b"\x1b#3").is_empty());
+        // ED 3 erases the scrollback only.
+        assert_eq!(parse(b"\x1b[3J"), vec![Op::EraseDisplay(3)]);
     }
 
     #[test]
