@@ -353,7 +353,7 @@ mod tests {
             resolved
                 .mounts
                 .iter()
-                .any(|mount| mount.container == PathBuf::from("/home/velink")),
+                .any(|mount| mount.container == "/home/velink"),
             "desktop apps persist /home/velink: {:?}",
             resolved.mounts
         );

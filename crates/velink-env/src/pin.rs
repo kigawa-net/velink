@@ -42,9 +42,8 @@ pub fn insert_image_digest(text: &str, digest: &str) -> Result<String, String> {
     let mut block_end = image_index + 1;
     while block_end < lines.len() {
         let line = lines[block_end];
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
-            block_end += 1;
-        } else if indent_of(line) > image_indent {
+        let blank = line.trim().is_empty() || line.trim_start().starts_with('#');
+        if blank || indent_of(line) > image_indent {
             block_end += 1;
         } else {
             break;

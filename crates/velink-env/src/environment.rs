@@ -1731,7 +1731,7 @@ spec:
             resolved
                 .mounts
                 .iter()
-                .any(|mount| mount.container == PathBuf::from("/home/velink"))
+                .any(|mount| mount.container == "/home/velink")
         );
         // Locking the example must work without a container CLI.
         let lock = environment.computed_lock().unwrap();
