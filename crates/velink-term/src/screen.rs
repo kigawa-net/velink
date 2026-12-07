@@ -114,6 +114,9 @@ pub struct Screen {
     /// Focus reporting (DECSET 1004): tell the application `ESC [ I` on
     /// focus in and `ESC [ O` on focus out.
     focus_report: bool,
+    /// Origin mode (DECOM ?6): cursor addressing is relative to the top
+    /// of the scroll region and cannot leave it.
+    origin_mode: bool,
     /// Alternate screen grid (DEC 1047/1049). Swapped with `grid`
     /// while active so the main screen is preserved underneath.
     alt_grid: Vec<Vec<Cell>>,
@@ -152,6 +155,7 @@ impl Screen {
             mouse_mode: MouseMode::Off,
             mouse_sgr: false,
             focus_report: false,
+            origin_mode: false,
             alt_grid: vec![vec![Cell::default(); cols]; rows],
             alt_cursor: Cursor { row: 0, col: 0 },
             use_alt: false,
@@ -184,6 +188,11 @@ impl Screen {
     /// Whether text wraps at the right edge (DECAWM ?7, on by default).
     pub fn autowrap(&self) -> bool {
         self.autowrap
+    }
+
+    /// Whether cursor addressing is relative to the scroll region.
+    pub fn origin_mode(&self) -> bool {
+        self.origin_mode
     }
 
     /// Whether the application asked for focus reports (DECSET 1004).
@@ -341,7 +350,12 @@ impl Screen {
                 self.cursor.col = self.cursor.col.saturating_sub(*count as usize)
             }
             Op::CursorPosition { row, col } => {
-                self.cursor.row = (*row as usize).min(self.rows - 1);
+                if self.origin_mode {
+                    // Relative to the scroll region, and clamped to it.
+                    self.cursor.row = (self.scroll_top + *row as usize).min(self.scroll_bottom);
+                } else {
+                    self.cursor.row = (*row as usize).min(self.rows - 1);
+                }
                 self.cursor.col = (*col as usize).min(self.cols - 1);
             }
             Op::EraseDisplay(mode) => self.erase_display(*mode),
@@ -403,6 +417,14 @@ impl Screen {
                 1003 => self.mouse_mode = MouseMode::Motion,
                 1006 => self.mouse_sgr = true,
                 1004 => self.focus_report = true,
+                6 => {
+                    self.origin_mode = true;
+                    // Entering origin mode homes into the scroll region.
+                    self.cursor = Cursor {
+                        row: self.scroll_top,
+                        col: 0,
+                    };
+                }
                 _ => {}
             }
         }
@@ -423,6 +445,11 @@ impl Screen {
                 1000 | 1002 | 1003 => self.mouse_mode = MouseMode::Off,
                 1006 => self.mouse_sgr = false,
                 1004 => self.focus_report = false,
+                6 => {
+                    self.origin_mode = false;
+                    // Leaving it homes to the absolute top-left.
+                    self.cursor = Cursor { row: 0, col: 0 };
+                }
                 _ => {}
             }
         }
@@ -576,6 +603,8 @@ impl Screen {
         if top == 0 && bottom == 0 {
             self.scroll_top = 0;
             self.scroll_bottom = self.rows - 1;
+            // Resetting the region covers the whole screen, so the home
+            // is row 0 in either origin mode.
             self.cursor = Cursor { row: 0, col: 0 };
             return;
         }
@@ -646,6 +675,7 @@ impl Screen {
         self.mouse_mode = MouseMode::Off;
         self.mouse_sgr = false;
         self.focus_report = false;
+        self.origin_mode = false;
     }
 
     /// Move right `count` tab stops, stopping at the last column.
@@ -1255,6 +1285,38 @@ mod tests {
         assert_eq!(screen.line_text(4), Some("C".to_owned()));
         screen.apply(&Op::ScrollUp(1));
         assert_eq!(screen.scrollback_len(), 1);
+    }
+
+    #[test]
+    fn origin_mode_makes_cursor_addressing_relative() {
+        let mut screen = Screen::new(10, 6);
+        screen.apply_all(&Parser::new().feed(b"\x1b[3;5r"));
+        assert_eq!(screen.cursor(), Cursor { row: 2, col: 0 });
+        // Absolute addressing while origin mode is off.
+        screen.apply_all(&Parser::new().feed(b"\x1b[1;1H"));
+        assert_eq!(screen.cursor(), Cursor { row: 0, col: 0 });
+        // Turning origin mode on homes into the region.
+        screen.apply_all(&Parser::new().feed(b"\x1b[?6h"));
+        assert!(screen.origin_mode());
+        assert_eq!(screen.cursor(), Cursor { row: 2, col: 0 });
+        // Rows are now relative to the region top and cannot leave it.
+        screen.apply_all(&Parser::new().feed(b"\x1b[1;4H"));
+        assert_eq!(screen.cursor(), Cursor { row: 2, col: 3 });
+        screen.apply_all(&Parser::new().feed(b"\x1b[99;1H"));
+        assert_eq!(screen.cursor(), Cursor { row: 4, col: 0 });
+        // The region itself is untouched: rows below it are unreachable.
+        screen.apply_all(&Parser::new().feed(b"\x1b[1;1H"));
+        assert_eq!(screen.cursor(), Cursor { row: 2, col: 0 });
+        // Turning it off homes absolutely again.
+        screen.apply_all(&Parser::new().feed(b"\x1b[?6l"));
+        assert!(!screen.origin_mode());
+        assert_eq!(screen.cursor(), Cursor { row: 0, col: 0 });
+        // Reset restores addressing to absolute rows.
+        screen.apply_all(&Parser::new().feed(b"\x1b[?6h\x1b[6;1H"));
+        assert_eq!(screen.cursor(), Cursor { row: 4, col: 0 });
+        screen.apply(&Op::Reset);
+        screen.apply_all(&Parser::new().feed(b"\x1b[6;1H"));
+        assert_eq!(screen.cursor(), Cursor { row: 5, col: 0 });
     }
 
     #[test]
