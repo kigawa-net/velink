@@ -103,6 +103,12 @@ pub enum Op {
     RequestDeviceAttributes {
         secondary: bool,
     },
+    /// Device status report (`CSI 5 n`). The shell answers `CSI 0 n`
+    /// ("terminal is OK").
+    RequestStatusReport,
+    /// Text area size in characters (`CSI 18 t`). The shell answers with
+    /// `CSI 8 ; rows ; cols t`.
+    RequestTextAreaSize,
     /// DEC private mode set (`CSI ? ... h`). Only 1047/1048/1049
     /// (alternate screen) and 25 (cursor) are acted on; the rest are ignored.
     DecSet(Vec<u16>),
@@ -477,6 +483,11 @@ impl Parser {
                     }
                     // DSR 6: the shell replies with the cursor position.
                     b'n' if csi_flag(params, *seen) == 6 => Some(Op::RequestCursorPosition),
+                    // DSR 5: the shell answers "OK".
+                    b'n' if csi_flag(params, *seen) == 5 => Some(Op::RequestStatusReport),
+                    // Window manipulation: only the bare text area size
+                    // in characters (`CSI 18 t`) is answered.
+                    b't' if params.len() == 1 && params[0] == 18 => Some(Op::RequestTextAreaSize),
                     // DA1 (`CSI c` / `CSI 0 c`) and DA2 (`CSI > c`): the
                     // shell replies with what this terminal is.
                     b'c' if *private == Some(b'>') => {
@@ -967,10 +978,23 @@ mod tests {
 
     #[test]
     fn cursor_report_request_parses() {
-        // DSR 6 asks where the cursor is; 5 (status) is not acted on.
+        // DSR 6 asks where the cursor is, 5 asks for a status reply.
         assert_eq!(parse(b"\x1b[6n"), vec![Op::RequestCursorPosition]);
         assert_eq!(parse(b"\x1b[?6n"), vec![Op::RequestCursorPosition]);
-        assert!(parse(b"\x1b[5n").is_empty());
+        assert_eq!(parse(b"\x1b[5n"), vec![Op::RequestStatusReport]);
+        // Other DSR codes are not acted on.
+        assert!(parse(b"\x1b[0n").is_empty());
+        assert!(parse(b"\x1b[2n").is_empty());
+    }
+
+    #[test]
+    fn window_text_area_size_query_parses() {
+        assert_eq!(parse(b"\x1b[18t"), vec![Op::RequestTextAreaSize]);
+        // Other window manipulation codes are left alone.
+        assert!(parse(b"\x1b[14t").is_empty());
+        assert!(parse(b"\x1b[16t").is_empty());
+        assert!(parse(b"\x1b[8;24;80t").is_empty());
+        assert!(parse(b"\x1b[18;1t").is_empty());
     }
 
     #[test]

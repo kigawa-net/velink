@@ -3412,6 +3412,21 @@ impl Shell {
                         let _ = state.write(reply.as_bytes());
                     }
                 }
+                // Status and text-area queries: answer in place so an
+                // application waiting on the reply does not stall.
+                if ops
+                    .iter()
+                    .any(|op| matches!(op, velink_term::Op::RequestStatusReport))
+                {
+                    let _ = state.write(b"\x1b[0n");
+                }
+                if ops
+                    .iter()
+                    .any(|op| matches!(op, velink_term::Op::RequestTextAreaSize))
+                {
+                    let reply = text_area_size_reply(state.screen.rows(), state.screen.cols());
+                    let _ = state.write(reply.as_bytes());
+                }
                 if let Some(title) = state.screen.title() {
                     titles.push((id, title.to_owned()));
                 }
@@ -4245,6 +4260,11 @@ fn cursor_rect(at: egui::Pos2, char_width: f32, row_height: f32, shape: TermCurs
         }
         TermCursorShape::Bar => Rect::from_min_size(at, vec2(2.0, row_height)),
     }
+}
+
+/// Reply to a text-area size query: `CSI 8 ; rows ; cols t`.
+fn text_area_size_reply(rows: usize, cols: usize) -> String {
+    format!("\x1b[8;{rows};{cols}t")
 }
 
 /// Reply to a device attributes query: a VT102 for DA1, and an xterm
@@ -6001,6 +6021,12 @@ mod tests {
         let bar = cursor_rect(at, 8.0, 16.0, TermCursorShape::Bar);
         assert_eq!(bar.size(), egui::vec2(2.0, 16.0));
         assert_eq!(bar.min, at);
+    }
+
+    #[test]
+    fn text_area_size_reply_reports_rows_and_cols() {
+        assert_eq!(text_area_size_reply(24, 80), "\x1b[8;24;80t");
+        assert_eq!(text_area_size_reply(1, 2), "\x1b[8;1;2t");
     }
 
     #[test]

@@ -379,6 +379,7 @@ impl Screen {
             Op::SetClipboard(_) => {}
             // Device attribute queries are answered by the shell.
             Op::RequestDeviceAttributes { .. } => {}
+            Op::RequestStatusReport | Op::RequestTextAreaSize => {}
             Op::SetCursorVisible(visible) => self.cursor_visible = *visible,
             Op::SetCursorStyle(style) => {
                 self.cursor_shape = match style {
