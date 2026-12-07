@@ -34,6 +34,10 @@ pub enum Action {
         tab: TabId,
         index: usize,
     },
+    MoveTabToWorkspace {
+        tab: TabId,
+        workspace: WorkspaceId,
+    },
     MoveTabToPane {
         tab: TabId,
         target: TabId,
@@ -410,6 +414,27 @@ pub fn dynamic_items(
     items
 }
 
+/// Entries that move the focused tab into another workspace (WS-09).
+/// Workspaces already active are skipped: moving there is a no-op.
+pub fn move_tab_items(
+    focused: Option<(TabId, String)>,
+    workspaces: impl Iterator<Item = (WorkspaceId, String, bool)>,
+) -> Vec<PaletteItem> {
+    let Some((tab, title)) = focused else {
+        return Vec::new();
+    };
+    workspaces
+        .filter(|(_, _, active)| !active)
+        .map(|(id, name, _)| {
+            PaletteItem::new(
+                format!("Move Tab to Workspace: {name}"),
+                title.clone(),
+                Action::MoveTabToWorkspace { tab, workspace: id },
+            )
+        })
+        .collect()
+}
+
 /// History entries, newest first.
 pub fn history_items(entries: impl Iterator<Item = (String, String)>) -> Vec<PaletteItem> {
     entries
@@ -492,6 +517,33 @@ mod tests {
         assert_eq!(resume.label, "Resume Focused App");
         // Detach keeps running, suspend freezes: they are different actions.
         assert_ne!(suspend.action, resume.action);
+    }
+
+    #[test]
+    fn move_tab_entries_skip_the_active_workspace() {
+        let first = WorkspaceId(1);
+        let second = WorkspaceId(2);
+        let workspaces = vec![
+            (first, "Main".to_owned(), true),
+            (second, "Dev".to_owned(), false),
+        ];
+        let items = move_tab_items(Some((TabId(7), "Docs".to_owned())), workspaces.into_iter());
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "Move Tab to Workspace: Dev");
+        assert_eq!(items[0].detail, "Docs");
+        assert_eq!(
+            items[0].action,
+            Action::MoveTabToWorkspace {
+                tab: TabId(7),
+                workspace: second,
+            }
+        );
+        // Without a focused tab there is nothing to move.
+        let workspaces = vec![
+            (first, "Main".to_owned(), true),
+            (second, "Dev".to_owned(), false),
+        ];
+        assert!(move_tab_items(None, workspaces.into_iter()).is_empty());
     }
 
     #[test]

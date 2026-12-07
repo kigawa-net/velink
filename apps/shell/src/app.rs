@@ -1745,6 +1745,58 @@ impl Shell {
         self.chrome_hold_until = self.now + 1.2;
     }
 
+    /// Move `tab` into another workspace (WS-09). The tab keeps its content,
+    /// window binding and pending launch: only the owning workspace changes,
+    /// so a running application is not disturbed. When the focused tab leaves,
+    /// focus falls back to the first visible tab of this workspace; when the
+    /// source pane is left without a visible tab, the first remaining tab is
+    /// shown again.
+    fn move_tab_to_workspace(&mut self, tab: TabId, workspace: WorkspaceId) {
+        let target_name = self
+            .workspaces
+            .get(workspace)
+            .map(|target| target.name.clone())
+            .unwrap_or_default();
+        if self
+            .workspaces
+            .move_tab_to_workspace(tab, workspace)
+            .is_err()
+        {
+            self.toast("Could not move this tab".to_owned());
+            return;
+        }
+        if self.focused == Some(tab) {
+            let fallback = self
+                .workspaces
+                .active()
+                .and_then(|active| active.browser.layout())
+                .and_then(|layout| layout.leaves().first().copied())
+                .or_else(|| {
+                    self.workspaces.active().and_then(|active| {
+                        active.browser.tabs_in_order().first().map(|next| next.id)
+                    })
+                });
+            if let Some(next) = fallback {
+                let browser = &mut self
+                    .workspaces
+                    .active_mut()
+                    .expect("the shell always has an active workspace")
+                    .browser;
+                if browser.layout().is_none() {
+                    let _ = browser.set_layout(velink_core::LayoutNode::Leaf { tab_id: next });
+                }
+                self.focused = Some(next);
+            } else {
+                self.focused = None;
+                self.open_internal_tab(START_URL);
+            }
+        }
+        self.audit
+            .log("tab_move_workspace", &format!("{tab:?} -> {target_name}"));
+        self.persist_now();
+        self.toast(format!("Tab moved to {target_name}"));
+    }
+
     fn split(&mut self, axis: SplitAxis) {
         let Some(current) = self.focused else {
             return;
@@ -1990,6 +2042,9 @@ impl Shell {
             Action::MoveTabLeft => self.move_tab(-1),
             Action::MoveTabRight => self.move_tab(1),
             Action::ReorderTab { tab, index } => self.move_tab_to(tab, index),
+            Action::MoveTabToWorkspace { tab, workspace } => {
+                self.move_tab_to_workspace(tab, workspace);
+            }
             Action::MoveTabToPane {
                 tab,
                 target,
@@ -4174,19 +4229,30 @@ impl Shell {
 
     fn draw_palette(&mut self, ctx: &egui::Context) {
         let mut items = commands::static_items();
-        items.extend(commands::dynamic_items(
-            self.workspaces.iter().map(|workspace| {
+        let workspaces: Vec<(WorkspaceId, String, bool)> = self
+            .workspaces
+            .iter()
+            .map(|workspace| {
                 (
                     workspace.id,
                     workspace.name.clone(),
                     Some(workspace.id) == self.workspaces.active_id(),
                 )
-            }),
+            })
+            .collect();
+        items.extend(commands::dynamic_items(
+            workspaces.iter().cloned(),
             self.active_browser()
                 .tabs_in_order()
                 .iter()
                 .map(|tab| (tab.id, tab.title.clone(), Some(tab.id) == self.focused)),
         ));
+        let focused = self.focused.and_then(|id| {
+            self.active_browser()
+                .tab(id)
+                .map(|tab| (id, tab.title.clone()))
+        });
+        items.extend(commands::move_tab_items(focused, workspaces.into_iter()));
         items.extend(commands::history_items(
             self.history
                 .recent(20)

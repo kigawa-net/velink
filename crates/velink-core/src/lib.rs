@@ -814,6 +814,41 @@ impl WorkspaceSet {
         Ok(())
     }
 
+    /// Move `tab` into another workspace (WS-09). Layouts on both sides are
+    /// repaired by `close_tab` / `add_tab`: the source split collapses and
+    /// the tab starts as a background tab in the target. Moving within the
+    /// same workspace is rejected so callers notice the no-op.
+    pub fn move_tab_to_workspace(
+        &mut self,
+        tab: TabId,
+        target: WorkspaceId,
+    ) -> Result<(), ModelError> {
+        if !self.workspaces.contains_key(&target) {
+            return Err(ModelError::UnknownWorkspace);
+        }
+        let source = self
+            .iter()
+            .find(|workspace| workspace.browser.tab(tab).is_some())
+            .map(|workspace| workspace.id)
+            .ok_or(ModelError::UnknownTab)?;
+        if source == target {
+            return Err(ModelError::InvalidMove);
+        }
+        let moved = self
+            .workspaces
+            .get_mut(&source)
+            .expect("source workspace exists")
+            .browser
+            .close_tab(tab)?;
+        self.workspaces
+            .get_mut(&target)
+            .expect("target workspace exists")
+            .browser
+            .add_tab(moved)
+            .expect("a moved tab ID cannot collide");
+        Ok(())
+    }
+
     /// Workspaces in creation order.
     pub fn iter(&self) -> impl Iterator<Item = &Workspace> {
         self.order.iter().filter_map(|id| self.workspaces.get(id))
@@ -1058,5 +1093,59 @@ mod tests {
             state.move_tab_to_pane(TabId(9), TabId(1), SplitAxis::Horizontal, 0.5, false),
             Err(ModelError::InvalidMove)
         );
+    }
+
+    #[test]
+    fn tabs_move_between_workspaces_with_their_content() {
+        let mut set = WorkspaceSet::with_default();
+        let first = set.active_id().unwrap();
+        let second = set.create("Development").unwrap();
+        set.get_mut(first)
+            .unwrap()
+            .browser
+            .add_tab(internal_tab(1, "https://a.example"))
+            .unwrap();
+        set.get_mut(first)
+            .unwrap()
+            .browser
+            .add_tab(internal_tab(2, "https://b.example"))
+            .unwrap();
+
+        set.move_tab_to_workspace(TabId(1), second).unwrap();
+        assert!(set.get(first).unwrap().browser.tab(TabId(1)).is_none());
+        let moved = set.get(second).unwrap().browser.tab(TabId(1)).unwrap();
+        assert_eq!(moved.title, "https://a.example");
+        // The moved-out visible tab leaves no pane behind; the remaining tab
+        // stays as a background tab until the shell shows it again.
+        assert!(set.get(first).unwrap().browser.layout().is_none());
+        assert!(set.get(first).unwrap().browser.tab(TabId(2)).is_some());
+    }
+
+    #[test]
+    fn moving_a_tab_validates_both_sides() {
+        let mut set = WorkspaceSet::with_default();
+        let first = set.active_id().unwrap();
+        let second = set.create("Development").unwrap();
+        set.get_mut(first)
+            .unwrap()
+            .browser
+            .add_tab(internal_tab(1, "https://a.example"))
+            .unwrap();
+
+        assert_eq!(
+            set.move_tab_to_workspace(TabId(1), first),
+            Err(ModelError::InvalidMove)
+        );
+        assert_eq!(
+            set.move_tab_to_workspace(TabId(9), second),
+            Err(ModelError::UnknownTab)
+        );
+        assert_eq!(
+            set.move_tab_to_workspace(TabId(1), WorkspaceId(999)),
+            Err(ModelError::UnknownWorkspace)
+        );
+        // Failed moves change nothing.
+        assert!(set.get(first).unwrap().browser.tab(TabId(1)).is_some());
+        assert!(set.get(second).unwrap().browser.tab(TabId(1)).is_none());
     }
 }
