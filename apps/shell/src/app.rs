@@ -3404,6 +3404,14 @@ impl Shell {
                     let reply = cursor_position_reply(cursor.row, cursor.col);
                     let _ = state.write(reply.as_bytes());
                 }
+                // DA: identify the terminal so full-screen applications
+                // know which capabilities to rely on.
+                for op in &ops {
+                    if let velink_term::Op::RequestDeviceAttributes { secondary } = op {
+                        let reply = device_attributes_reply(*secondary);
+                        let _ = state.write(reply.as_bytes());
+                    }
+                }
                 if let Some(title) = state.screen.title() {
                     titles.push((id, title.to_owned()));
                 }
@@ -4236,6 +4244,16 @@ fn cursor_rect(at: egui::Pos2, char_width: f32, row_height: f32, shape: TermCurs
             Rect::from_min_size(pos2(at.x, at.y + row_height - 2.0), vec2(char_width, 2.0))
         }
         TermCursorShape::Bar => Rect::from_min_size(at, vec2(2.0, row_height)),
+    }
+}
+
+/// Reply to a device attributes query: a VT102 for DA1, and an xterm
+/// version for DA2. Both are what tmux, vim and ncurses probe for.
+fn device_attributes_reply(secondary: bool) -> String {
+    if secondary {
+        "\x1b[>0;10;1c".to_owned()
+    } else {
+        "\x1b[?6c".to_owned()
     }
 }
 
@@ -5983,6 +6001,12 @@ mod tests {
         let bar = cursor_rect(at, 8.0, 16.0, TermCursorShape::Bar);
         assert_eq!(bar.size(), egui::vec2(2.0, 16.0));
         assert_eq!(bar.min, at);
+    }
+
+    #[test]
+    fn device_attributes_replies_identify_the_terminal() {
+        assert_eq!(device_attributes_reply(false), "\x1b[?6c");
+        assert_eq!(device_attributes_reply(true), "\x1b[>0;10;1c");
     }
 
     #[test]

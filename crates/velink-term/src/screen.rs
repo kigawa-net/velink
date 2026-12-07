@@ -363,6 +363,8 @@ impl Screen {
             // Clipboard writes leave no screen state; the shell acts on
             // them straight from the op stream.
             Op::SetClipboard(_) => {}
+            // Device attribute queries are answered by the shell.
+            Op::RequestDeviceAttributes { .. } => {}
             Op::SetCursorVisible(visible) => self.cursor_visible = *visible,
             Op::SetCursorStyle(style) => {
                 self.cursor_shape = match style {

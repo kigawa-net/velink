@@ -97,6 +97,12 @@ pub enum Op {
     /// Report the cursor position (DSR `CSI 6 n`). The shell answers with
     /// `CSI row ; col R` on the PTY; `row`/`col` are 1-based.
     RequestCursorPosition,
+    /// Ask for the device attributes (DA). `secondary` is set for
+    /// `CSI > c` (DA2); plain `CSI c` and `CSI 0 c` are DA1. The shell
+    /// answers on the PTY.
+    RequestDeviceAttributes {
+        secondary: bool,
+    },
     /// DEC private mode set (`CSI ? ... h`). Only 1047/1048/1049
     /// (alternate screen) and 25 (cursor) are acted on; the rest are ignored.
     DecSet(Vec<u16>),
@@ -471,6 +477,16 @@ impl Parser {
                     }
                     // DSR 6: the shell replies with the cursor position.
                     b'n' if csi_flag(params, *seen) == 6 => Some(Op::RequestCursorPosition),
+                    // DA1 (`CSI c` / `CSI 0 c`) and DA2 (`CSI > c`): the
+                    // shell replies with what this terminal is.
+                    b'c' if *private == Some(b'>') => {
+                        Some(Op::RequestDeviceAttributes { secondary: true })
+                    }
+                    b'c' if private.is_none()
+                        && (params.first().is_none_or(|value| *value == 0)) =>
+                    {
+                        Some(Op::RequestDeviceAttributes { secondary: false })
+                    }
                     b'r' => Some(Op::SetScrollRegion {
                         // A bare `CSI r` arrives as `[0]`; both zero
                         // means "reset to the full screen".
@@ -926,6 +942,30 @@ mod tests {
     }
 
     #[test]
+    fn device_attribute_queries_parse() {
+        // DA1: plain and explicit zero; DA2 uses the `>` private marker.
+        assert_eq!(
+            parse(b"\x1b[c"),
+            vec![Op::RequestDeviceAttributes { secondary: false }]
+        );
+        assert_eq!(
+            parse(b"\x1b[0c"),
+            vec![Op::RequestDeviceAttributes { secondary: false }]
+        );
+        assert_eq!(
+            parse(b"\x1b[>c"),
+            vec![Op::RequestDeviceAttributes { secondary: true }]
+        );
+        assert_eq!(
+            parse(b"\x1b[>0c"),
+            vec![Op::RequestDeviceAttributes { secondary: true }]
+        );
+        // Other parameters are not a device attributes request.
+        assert!(parse(b"\x1b[3c").is_empty());
+        assert!(parse(b"\x1b[?c").is_empty());
+    }
+
+    #[test]
     fn cursor_report_request_parses() {
         // DSR 6 asks where the cursor is; 5 (status) is not acted on.
         assert_eq!(parse(b"\x1b[6n"), vec![Op::RequestCursorPosition]);
@@ -1100,8 +1140,14 @@ mod tests {
                 Op::Text('C'),
             ]
         );
-        // Device attributes and non-DEC prefixes still vanish.
-        assert_eq!(parse(b"\x1b[>0c\x1b[?1;2cX"), vec![Op::Text('X')]);
+        // Non-DEC prefixes still vanish; DA2 is now a known request.
+        assert_eq!(
+            parse(b"\x1b[>0c\x1b[?1;2cX"),
+            vec![
+                Op::RequestDeviceAttributes { secondary: true },
+                Op::Text('X'),
+            ]
+        );
     }
 
     #[test]
