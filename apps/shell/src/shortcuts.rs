@@ -109,6 +109,16 @@ pub const ACTIONS: &[Action] = &[
         default: "Ctrl+Shift+Q",
     },
     Action {
+        id: "app.suspend",
+        label: "Suspend focused app",
+        default: "Ctrl+Alt+S",
+    },
+    Action {
+        id: "app.resume",
+        label: "Resume focused app",
+        default: "Ctrl+Alt+R",
+    },
+    Action {
         id: "app.quit",
         label: "Quit",
         default: "Ctrl+Q",

@@ -228,6 +228,15 @@ pub enum Request {
     CloseWindow {
         window: u64,
     },
+    /// Freeze the application behind a window (SS-04). The compositor keeps
+    /// the window and its last frame; the runtime pauses the process.
+    Suspend {
+        window: u64,
+    },
+    /// Thaw a window suspended with `Suspend` (SS-05).
+    Resume {
+        window: u64,
+    },
     Focus {
         window: u64,
     },
@@ -523,6 +532,16 @@ impl Client {
 
     pub fn close_window(&mut self, window: u64) -> io::Result<()> {
         expect_ok(self.request(&Request::CloseWindow { window })?)
+    }
+
+    /// Freeze the application behind `window` (SS-04).
+    pub fn suspend(&mut self, window: u64) -> io::Result<()> {
+        expect_ok(self.request(&Request::Suspend { window })?)
+    }
+
+    /// Thaw a window frozen with [`Client::suspend`] (SS-05).
+    pub fn resume(&mut self, window: u64) -> io::Result<()> {
+        expect_ok(self.request(&Request::Resume { window })?)
     }
 
     pub fn set_clipboard(&mut self, text: &str) -> io::Result<()> {
@@ -929,6 +948,60 @@ mod tests {
                 },
             ])
             .unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn suspend_and_resume_carry_the_window_id() {
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("suspend.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            for expected in 0..2 {
+                let (request, payload): (Request, Vec<u8>) = read_message(&mut stream).unwrap();
+                assert!(payload.is_empty());
+                match (expected, request) {
+                    (0, Request::Suspend { window: 42 }) => {}
+                    (1, Request::Resume { window: 42 }) => {}
+                    (_, other) => panic!("unexpected request: {other:?}"),
+                }
+                write_message(&mut stream, &Response::Ok, &[]).unwrap();
+            }
+        });
+
+        let mut client = Client::connect(&path).unwrap();
+        client.suspend(42).unwrap();
+        client.resume(42).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn suspend_failure_surfaces_as_an_error() {
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("suspend-error.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (request, _): (Request, Vec<u8>) = read_message(&mut stream).unwrap();
+            assert!(matches!(request, Request::Suspend { window: 9 }));
+            write_message(
+                &mut stream,
+                &Response::Error {
+                    message: "window 9 has no application process".to_owned(),
+                },
+                &[],
+            )
+            .unwrap();
+        });
+
+        let mut client = Client::connect(&path).unwrap();
+        let error = client.suspend(9).unwrap_err();
+        assert!(error.to_string().contains("no application process"));
         server.join().unwrap();
     }
 

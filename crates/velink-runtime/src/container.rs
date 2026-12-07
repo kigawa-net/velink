@@ -660,6 +660,48 @@ impl RuntimeProvider for ContainerRuntime {
             self.remove_container(&name);
         }
     }
+
+    fn suspend(&mut self, process: RuntimeProcess) -> Result<(), RuntimeError> {
+        let name = self.name_of(process)?;
+        self.container_verb(&name, "pause", "pause")
+    }
+
+    fn resume(&mut self, process: RuntimeProcess) -> Result<(), RuntimeError> {
+        let name = self.name_of(process)?;
+        self.container_verb(&name, "unpause", "unpause")
+    }
+}
+
+impl ContainerRuntime {
+    /// The container name behind a handle, so a stale ID cannot pause an
+    /// unrelated container.
+    fn name_of(&self, process: RuntimeProcess) -> Result<String, RuntimeError> {
+        self.children
+            .iter()
+            .find(|running| running.process == process)
+            .map(|running| running.name.clone())
+            .ok_or(RuntimeError::UnknownProcess(process))
+    }
+
+    /// Run one container CLI verb (`pause`/`unpause`) against a container.
+    /// `rm -f` works on a paused container, so cleanup is unaffected.
+    fn container_verb(&self, name: &str, verb: &str, label: &str) -> Result<(), RuntimeError> {
+        let mut command = Command::new(&self.config.binary);
+        command
+            .args([verb, name])
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped());
+        let output = output_with_retry(&mut command)
+            .map_err(|error| RuntimeError::Backend(format!("could not {label} {name}: {error}")))?;
+        if !output.status.success() {
+            return Err(RuntimeError::Backend(format!(
+                "could not {label} {}: {}",
+                name,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl ContainerRuntime {
@@ -748,7 +790,11 @@ fn repository_of(reference: &str) -> String {
     let reference = reference.split('@').next().unwrap_or(reference);
     let tail_start = reference.rfind('/').map_or(0, |index| index + 1);
     match reference[tail_start..].find(':') {
-        Some(colon) => format!("{}{}", &reference[..tail_start], &reference[tail_start..tail_start + colon]),
+        Some(colon) => format!(
+            "{}{}",
+            &reference[..tail_start],
+            &reference[tail_start..tail_start + colon]
+        ),
         None => reference.to_owned(),
     }
 }
@@ -767,11 +813,7 @@ fn with_default_tag(reference: &str) -> String {
 /// to the only entry, which is what single-repository images carry.
 fn parse_repo_digests(stdout: &str, reference: &str) -> Option<String> {
     let report: serde_json::Value = serde_json::from_str(stdout).ok()?;
-    let entries = report
-        .as_array()?
-        .first()?
-        .get("RepoDigests")?
-        .as_array()?;
+    let entries = report.as_array()?.first()?.get("RepoDigests")?.as_array()?;
     let wanted = repository_of(reference);
     let mut single: Option<&str> = None;
     let mut count = 0;
@@ -1055,7 +1097,10 @@ mod tests {
         );
         assert_eq!(parse_repo_digests(&two, "c:latest"), None);
         assert_eq!(parse_repo_digests("not json", "alpine"), None);
-        assert_eq!(parse_repo_digests(r#"[{{"RepoDigests":[]}}]"#, "alpine"), None);
+        assert_eq!(
+            parse_repo_digests(r#"[{{"RepoDigests":[]}}]"#, "alpine"),
+            None
+        );
     }
 
     #[cfg(unix)]
@@ -1318,6 +1363,87 @@ mod tests {
         assert!(recorded.contains("pause\nvelink-editor-9"), "{recorded}");
         assert!(recorded.contains("unpause\nvelink-editor-9"), "{recorded}");
         assert!(!recorded.contains("velink-browser-2"), "{recorded}");
+    }
+
+    /// Real container pause/unpause against the local CLI. Ignored by default
+    /// because it needs a daemon and a pinned image; run with
+    /// `VELINK_TEST_CONTAINER=docker cargo test -p velink-runtime -- --ignored`.
+    #[test]
+    #[ignore = "requires a running container CLI and a pinned local image"]
+    fn container_cli_pauses_and_resumes_a_running_container() {
+        let binary = std::env::var("VELINK_TEST_CONTAINER").unwrap_or_else(|_| "docker".to_owned());
+        let config = ContainerConfig::new(binary.clone());
+        if !cli_available(&config) {
+            eprintln!("skipping: {binary} is not available");
+            return;
+        }
+        let image = std::env::var("VELINK_TEST_IMAGE").unwrap_or_else(|_| {
+            "alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"
+                .to_owned()
+        });
+        let spec = LaunchSpec::oci(
+            "e2e-pause",
+            image,
+            vec!["/bin/sh".into(), "-c".into(), "exec sleep 60".into()],
+        )
+        .with_network(NetworkPolicy::None);
+
+        let mut runtime = ContainerRuntime::new(config);
+        let process = runtime.create(&spec).expect("create container");
+        let name = runtime.name_of(process).expect("container name");
+        // `docker run` is in the foreground, so the container appears a moment
+        // after spawn.
+        for _ in 0..100 {
+            let inspect = Command::new(&runtime.config.binary)
+                .args(["inspect", "--format", "{{.State.Status}}", &name])
+                .output()
+                .expect("inspect");
+            if inspect.status.success() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        runtime.suspend(process).expect("pause container");
+        let status = Command::new(&runtime.config.binary)
+            .args(["inspect", "--format", "{{.State.Status}}", &name])
+            .output()
+            .expect("inspect");
+        assert_eq!(
+            String::from_utf8_lossy(&status.stdout).trim(),
+            "paused",
+            "the container should be frozen"
+        );
+
+        runtime.resume(process).expect("unpause container");
+        let status = Command::new(&runtime.config.binary)
+            .args(["inspect", "--format", "{{.State.Status}}", &name])
+            .output()
+            .expect("inspect");
+        assert_eq!(
+            String::from_utf8_lossy(&status.stdout).trim(),
+            "running",
+            "the container should run again"
+        );
+
+        // Stopping a paused container must still clean it up.
+        runtime.suspend(process).expect("pause container");
+        runtime.stop(process).expect("stop paused container");
+        let left = Command::new(&runtime.config.binary)
+            .args([
+                "ps",
+                "-a",
+                "--filter",
+                &format!("name={name}"),
+                "--format",
+                "{{.Names}}",
+            ])
+            .output()
+            .expect("ps");
+        assert!(
+            String::from_utf8_lossy(&left.stdout).trim().is_empty(),
+            "the paused container should be gone"
+        );
     }
 
     /// Real container run against the local CLI. Ignored by default because it

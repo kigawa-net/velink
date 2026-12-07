@@ -65,6 +65,8 @@ pub enum Action {
     ToggleFullscreen,
     ClearHistory,
     ClearBookmarks,
+    Suspend,
+    Resume,
     Detach,
     Quit,
 }
@@ -235,6 +237,8 @@ pub fn static_items() -> Vec<PaletteItem> {
         PaletteItem::new("Toggle Fullscreen", "F11", Action::ToggleFullscreen),
         PaletteItem::new("Clear History", "", Action::ClearHistory),
         PaletteItem::new("Clear Bookmarks", "", Action::ClearBookmarks),
+        PaletteItem::new("Suspend Focused App", "pause its process", Action::Suspend),
+        PaletteItem::new("Resume Focused App", "continue its process", Action::Resume),
         PaletteItem::new(
             "Detach (Leave Windows Running)",
             "Ctrl+Shift+Q",
@@ -471,6 +475,23 @@ mod tests {
     fn unmatched_queries_return_nothing() {
         let items = items();
         assert!(filter_items(&items, "zzz").is_empty());
+    }
+
+    #[test]
+    fn suspend_and_resume_are_offered_for_the_focused_tab() {
+        let items = static_items();
+        let suspend = items
+            .iter()
+            .find(|item| item.action == Action::Suspend)
+            .expect("a suspend entry");
+        assert_eq!(suspend.label, "Suspend Focused App");
+        let resume = items
+            .iter()
+            .find(|item| item.action == Action::Resume)
+            .expect("a resume entry");
+        assert_eq!(resume.label, "Resume Focused App");
+        // Detach keeps running, suspend freezes: they are different actions.
+        assert_ne!(suspend.action, resume.action);
     }
 
     #[test]

@@ -34,6 +34,7 @@ cargo run -p velink-shell
 | 設定 | `Ctrl+,` |
 | フルスクリーン | `F11` |
 | Detach（ウィンドウを残して終了） | `Ctrl+Shift+Q` |
+| フォーカス中のアプリを一時停止 / 再開 | `Ctrl+Alt+S` / `Ctrl+Alt+R` |
 | 終了 | `Ctrl+Q` |
 
 タブはドラッグ＆ドロップでも並べ替えできます。
@@ -47,6 +48,13 @@ Detach を選ぶと Shell だけが終了し、compositor とウィンドウは�
 `~/.config/velink/compositor.json` に記録され、compositor が死んでいる場合は
 この記録は捨てて新しい compositor を起動します。Ctrl+Q の終了は compositor と
 アプリも一緒に停止します。
+
+**Suspend Focused App** / **Resume Focused App**（`Ctrl+Alt+S` / `Ctrl+Alt+R`）は、
+フォーカス中のタブのプロセスを一時停止・再開します（SS-04 / SS-05）。ウィンドウは
+最後のフレームを保ったまま、ホストプロセスは SIGSTOP でその子孫ごと、コンテナは
+`docker`/`podman pause` で凍結されます。ローカルのターミナルタブは Shell 自身が
+PTY を所有しているため、こちらも同じくプロセスタリーごと停止します。
+停止中は描画も入力も止まり、**Resume** で元通りになります。
 
 Workspace、タブ、分割レイアウト、フォーカスは `~/.config/velink/session.json`（`XDG_CONFIG_HOME` を尊重）に
 保存され、次回起動時に復元されます。外部ブラウザのプロセスは復元せず、タブは「closed」として表示します。

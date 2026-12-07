@@ -160,6 +160,26 @@ impl TerminalState {
     }
 }
 
+impl Drop for TerminalState {
+    /// Closing a suspended terminal must not leave its tree frozen: a stopped
+    /// child ignores `SIGTERM`, so run it again before the PTY is dropped.
+    ///
+    /// Only a child that is still running is thawed: once `try_wait` has
+    /// reaped it the pid may belong to someone else.
+    fn drop(&mut self) {
+        let running = match &mut self.backend {
+            TerminalBackend::Local(pty) => matches!(pty.try_wait(), Ok(None)),
+            TerminalBackend::Remote(_) => false,
+        };
+        if !running {
+            return;
+        }
+        if let TerminalBackend::Local(pty) = &self.backend {
+            let _ = velink_runtime::resume_pid(pty.pid());
+        }
+    }
+}
+
 struct PopupView {
     texture: egui::TextureId,
     offset: (i32, i32),
@@ -2052,6 +2072,8 @@ impl Shell {
                 self.toast("Bookmarks cleared".to_owned());
             }
             Action::Detach => self.detach_session(ctx),
+            Action::Suspend => self.set_suspended(true),
+            Action::Resume => self.set_suspended(false),
             Action::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
         }
     }
@@ -2080,6 +2102,71 @@ impl Shell {
                 self.session = Some(session);
                 self.toast(format!("Could not detach: {error}"));
             }
+        }
+    }
+
+    /// Freeze or thaw the process behind the focused tab (SS-04 / SS-05).
+    ///
+    /// A window tab goes through the compositor, which knows the runtime
+    /// handle; a local terminal owns its PTY in this process, so its tree is
+    /// signalled directly.
+    fn set_suspended(&mut self, suspend: bool) {
+        let verb = if suspend { "Suspend" } else { "Resume" };
+        let Some(tab) = self.focused else {
+            self.toast(format!("{verb}: no focused tab"));
+            return;
+        };
+        if let Some(state) = self.terminals.get_mut(&tab) {
+            let pid = match &state.backend {
+                TerminalBackend::Local(pty) => pty.pid(),
+                TerminalBackend::Remote(_) => {
+                    self.toast(format!("{verb}: remote terminals are managed by exkes"));
+                    return;
+                }
+            };
+            let result = if suspend {
+                velink_runtime::suspend_pid(pid)
+            } else {
+                velink_runtime::resume_pid(pid)
+            };
+            match result {
+                Ok(()) => {
+                    self.audit
+                        .log("terminal_suspend", &format!("{tab:?} suspend={suspend}"));
+                    self.toast(if suspend {
+                        "Terminal suspended".to_owned()
+                    } else {
+                        "Terminal resumed".to_owned()
+                    });
+                }
+                Err(error) => self.toast(format!("{verb} failed: {error}")),
+            }
+            return;
+        }
+        let Some(window) = self.active_browser().tab(tab).and_then(external_window_id) else {
+            self.toast(format!("{verb}: this tab has no application process"));
+            return;
+        };
+        let Some(session) = self.session.as_mut() else {
+            self.toast(format!("{verb}: no browser runtime"));
+            return;
+        };
+        let result = if suspend {
+            session.client().suspend(window)
+        } else {
+            session.client().resume(window)
+        };
+        match result {
+            Ok(()) => {
+                self.audit
+                    .log("app_suspend", &format!("{window} suspend={suspend}"));
+                self.toast(if suspend {
+                    "Application suspended".to_owned()
+                } else {
+                    "Application resumed".to_owned()
+                });
+            }
+            Err(error) => self.toast(format!("{verb} failed: {error}")),
         }
     }
 
@@ -2162,6 +2249,10 @@ impl Shell {
             self.split(SplitAxis::Horizontal);
         } else if self.action_pressed(ctx, "tab.next") {
             self.cycle_tab(1);
+        } else if self.action_pressed(ctx, "app.suspend") {
+            self.execute(Action::Suspend, ctx);
+        } else if self.action_pressed(ctx, "app.resume") {
+            self.execute(Action::Resume, ctx);
         } else if self.action_pressed(ctx, "session.detach") {
             self.execute(Action::Detach, ctx);
         } else if self.action_pressed(ctx, "app.quit") {

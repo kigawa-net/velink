@@ -292,6 +292,17 @@ pub trait RuntimeProvider: Send {
 
     /// Stop every application owned by this provider.
     fn stop_all(&mut self);
+
+    /// Temporarily freeze the application (SS-04). Providers that cannot
+    /// suspend report `Unsupported` instead of silently ignoring it.
+    fn suspend(&mut self, _process: RuntimeProcess) -> Result<(), RuntimeError> {
+        Err(RuntimeError::Unsupported("suspend"))
+    }
+
+    /// Resume a suspended application (SS-05).
+    fn resume(&mut self, _process: RuntimeProcess) -> Result<(), RuntimeError> {
+        Err(RuntimeError::Unsupported("resume"))
+    }
 }
 
 /// Host-process backend used by the current MVP.
@@ -342,6 +353,14 @@ impl LocalNativeRuntime {
         self.children.len()
     }
 
+    /// Look up a handle so a stale ID cannot signal an unrelated process.
+    fn index(&self, process: RuntimeProcess) -> Result<(), RuntimeError> {
+        self.children
+            .iter()
+            .any(|child| child.id() == process.id)
+            .then_some(())
+            .ok_or(RuntimeError::UnknownProcess(process))
+    }
     fn launch_request(target: &LaunchTarget) -> Result<BrowserLaunch, RuntimeError> {
         let LaunchTarget::Browser { kind, url } = target else {
             return Err(RuntimeError::Unsupported(
@@ -461,6 +480,117 @@ impl RuntimeProvider for LocalNativeRuntime {
             let _ = child.terminate();
         }
     }
+
+    fn suspend(&mut self, process: RuntimeProcess) -> Result<(), RuntimeError> {
+        self.index(process)?;
+        suspend_pid(process.id)
+    }
+
+    fn resume(&mut self, process: RuntimeProcess) -> Result<(), RuntimeError> {
+        self.index(process)?;
+        resume_pid(process.id)
+    }
+}
+
+/// Deliver `sig` to `pid`. A vanished process is an error rather than a
+/// no-op: the caller should learn that the handle is stale.
+fn signal(pid: u32, sig: libc::c_int) -> Result<(), RuntimeError> {
+    // SAFETY: `kill` with a signal number is always safe to call; a negative
+    // result only reports an error for this pid.
+    if unsafe { libc::kill(pid as libc::pid_t, sig) } == 0 {
+        Ok(())
+    } else {
+        Err(RuntimeError::Backend(format!(
+            "could not signal {pid}: {}",
+            std::io::Error::last_os_error()
+        )))
+    }
+}
+
+/// Every live descendant of `root`, discovered by walking `/proc`.
+///
+/// `SIGSTOP` only reaches one process, and a browser or a shell forks
+/// children that would keep running. The process group cannot be used
+/// because spawned children share the compositor's group.
+fn descendants(root: u32) -> Vec<u32> {
+    let mut parents: Vec<(u32, u32)> = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else { continue };
+        let Ok(pid) = text.parse::<u32>() else {
+            continue;
+        };
+        if let Some(ppid) = parent_of(pid) {
+            parents.push((pid, ppid));
+        }
+    }
+    let mut found = Vec::new();
+    let mut frontier = vec![root];
+    while let Some(current) = frontier.pop() {
+        for (pid, ppid) in &parents {
+            if *ppid == current && !found.contains(pid) {
+                found.push(*pid);
+                frontier.push(*pid);
+            }
+        }
+    }
+    found
+}
+
+/// The parent of `/proc/<pid>/stat`. Fields after the parenthesised command
+/// name are `state ppid ...`, and the name itself may contain spaces.
+fn parent_of(pid: u32) -> Option<u32> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = text.rsplit_once(')')?.1;
+    after.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Freeze `root` and everything it spawned (SS-04).
+///
+/// `SIGSTOP` only reaches one process, and a browser or a shell forks
+/// children that would keep running. The process group cannot be used
+/// because spawned children share the caller's group.
+///
+/// The root stops first so it cannot fork anything new while the tree is
+/// walked; a second pass picks up children a surviving descendant started.
+pub fn suspend_pid(root: u32) -> Result<(), RuntimeError> {
+    signal(root, libc::SIGSTOP)?;
+    let mut stopped = vec![root];
+    loop {
+        let mut added = false;
+        for pid in descendants(root) {
+            if stopped.contains(&pid) {
+                continue;
+            }
+            // SAFETY: a child may have exited between the walk and the
+            // signal; failing to signal it is not worth reporting.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGSTOP);
+            }
+            stopped.push(pid);
+            added = true;
+        }
+        if !added {
+            return Ok(());
+        }
+    }
+}
+
+/// Thaw the tree frozen by [`suspend_pid`] (SS-05).
+pub fn resume_pid(root: u32) -> Result<(), RuntimeError> {
+    // Collect while the root is still stopped, so nothing forks away.
+    let tree = descendants(root);
+    signal(root, libc::SIGCONT)?;
+    for pid in tree {
+        // SAFETY: a descendant may have exited meanwhile; nothing to do.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGCONT);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -505,6 +635,93 @@ mod tests {
         let mut runtime = LocalNativeRuntime::new();
         let result = runtime.stop(RuntimeProcess { id: 4242 });
         assert!(matches!(result, Err(RuntimeError::UnknownProcess(_))));
+    }
+
+    /// The state column of `/proc/<pid>/stat` (`T` means stopped). `None`
+    /// when the process is already gone.
+    fn state(pid: u32) -> Option<char> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // The command name is parenthesised and may contain spaces.
+        text.rsplit_once(')')?.1.trim().chars().next()
+    }
+
+    fn wait_for_state(pid: u32, wanted: char) {
+        let mut last = None;
+        for _ in 0..500 {
+            match state(pid) {
+                Some(found) if found == wanted => return,
+                other => last = other,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("pid {pid} never reached state {wanted}, last seen {last:?}");
+    }
+
+    #[test]
+    fn suspend_freezes_a_process_and_resume_thaws_it() {
+        let mut runtime = LocalNativeRuntime::new();
+        let process = runtime
+            .create(&LaunchSpec::command("sleeper", "sleep", vec!["30".into()]))
+            .unwrap();
+
+        runtime.suspend(process).unwrap();
+        wait_for_state(process.id, 'T');
+
+        runtime.resume(process).unwrap();
+        wait_for_state(process.id, 'S');
+
+        runtime.stop(process).unwrap();
+    }
+
+    #[test]
+    fn suspend_reaches_children_the_root_spawned() {
+        let mut runtime = LocalNativeRuntime::new();
+        // The shell forks `sleep` and waits, so the tree is two deep.
+        let process = runtime
+            .create(&LaunchSpec::command(
+                "sleeper",
+                "sh",
+                vec!["-c".into(), "sleep 30 & wait".into()],
+            ))
+            .unwrap();
+        let child = {
+            let mut found = None;
+            for _ in 0..200 {
+                found = descendants(process.id).first().copied();
+                if found.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            found.expect("the shell spawned a child")
+        };
+
+        runtime.suspend(process).unwrap();
+        wait_for_state(process.id, 'T');
+        wait_for_state(child, 'T');
+
+        runtime.resume(process).unwrap();
+        wait_for_state(process.id, 'S');
+        wait_for_state(child, 'S');
+
+        runtime.stop(process).unwrap();
+        // The grandchild is not owned by the handle, so stop it by hand.
+        unsafe {
+            libc::kill(child as libc::pid_t, libc::SIGKILL);
+        }
+    }
+
+    #[test]
+    fn suspending_a_stale_handle_is_reported() {
+        let mut runtime = LocalNativeRuntime::new();
+        assert!(matches!(
+            runtime.suspend(RuntimeProcess { id: 4242 }),
+            Err(RuntimeError::UnknownProcess(_))
+        ));
+        assert!(matches!(
+            runtime.resume(RuntimeProcess { id: 4242 }),
+            Err(RuntimeError::UnknownProcess(_))
+        ));
     }
 
     #[test]

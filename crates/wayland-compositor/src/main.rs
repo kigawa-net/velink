@@ -205,6 +205,18 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> 
                 shared.close_window(window);
                 Response::Ok
             }
+            Request::Suspend { window } => match shared.suspend_window(window) {
+                Ok(()) => Response::Ok,
+                Err(error) => Response::Error {
+                    message: error.to_string(),
+                },
+            },
+            Request::Resume { window } => match shared.resume_window(window) {
+                Ok(()) => Response::Ok,
+                Err(error) => Response::Error {
+                    message: error.to_string(),
+                },
+            },
             Request::Focus { window } => {
                 shared.focus(window);
                 Response::Ok

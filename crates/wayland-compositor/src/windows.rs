@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use velink_core::BrowserKind;
 use velink_ipc::{Browser, Frame, FrameHeader, PixelFormat, WindowInfo};
 use velink_runtime::{
-    ContainerRuntime, LaunchSpec, LocalNativeRuntime, MountSpec, NetworkPolicy, RuntimeProvider,
+    ContainerRuntime, LaunchSpec, LocalNativeRuntime, MountSpec, NetworkPolicy, RuntimeProcess,
+    RuntimeProvider,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -114,6 +115,20 @@ impl WindowTable {
 
     pub fn cancel_launch(&mut self, launch: u64) {
         self.pending_launches.retain(|id| *id != launch);
+    }
+
+    /// The launch request behind a window, following popup parents so a
+    /// dialog can suspend the application that owns it.
+    pub fn launch_of(&self, id: u64) -> Option<u64> {
+        let mut current = id;
+        for _ in 0..32 {
+            let window = self.windows.get(&current)?;
+            if let Some(launch) = window.launch {
+                return Some(launch);
+            }
+            current = window.parent?;
+        }
+        None
     }
 
     /// Create a window, binding it to the oldest pending launch request.
@@ -448,6 +463,24 @@ pub struct Shared {
     cursor: Mutex<String>,
     runtime: Mutex<Box<dyn RuntimeProvider>>,
     containers: Mutex<ContainerRuntime>,
+    /// Launch request → the runtime handle behind it, so a window can be
+    /// suspended and resumed (SS-04 / SS-05). Entries are dropped when the
+    /// process is reaped.
+    launches: Mutex<BTreeMap<u64, Started>>,
+}
+
+/// A launch request that produced a running application.
+#[derive(Clone, Copy)]
+struct Started {
+    provider: Provider,
+    process: RuntimeProcess,
+}
+
+/// Which runtime owns a launched application.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Provider {
+    Native,
+    Container,
 }
 
 impl Default for Shared {
@@ -481,6 +514,7 @@ impl Shared {
             cursor: Mutex::new("default".to_owned()),
             runtime: Mutex::new(Box::new(LocalNativeRuntime::new())),
             containers: Mutex::new(ContainerRuntime::from_env()),
+            launches: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -593,7 +627,8 @@ impl Shared {
         }
         let created = self.runtime.lock().expect("runtime provider").create(&spec);
         match created {
-            Ok(_) => {
+            Ok(process) => {
+                self.remember(launch, Provider::Native, process);
                 self.reap();
                 Ok(())
             }
@@ -607,9 +642,44 @@ impl Shared {
         }
     }
 
+    /// Remember which runtime process a launch produced, so the window it
+    /// binds to can be suspended later.
+    fn remember(&self, launch: u64, provider: Provider, process: RuntimeProcess) {
+        self.launches
+            .lock()
+            .expect("launches")
+            .insert(launch, Started { provider, process });
+    }
+
     fn reap(&self) {
-        self.runtime.lock().expect("runtime provider").reap();
-        self.containers.lock().expect("container runtime").reap();
+        let native = self.runtime.lock().expect("runtime provider").reap();
+        let containers = self.containers.lock().expect("container runtime").reap();
+        if native.is_empty() && containers.is_empty() {
+            return;
+        }
+        // Drop handles whose process exited so a stale launch can never
+        // signal an unrelated pid. The pending launch goes with them: a
+        // window must not bind to an application that already died.
+        let mut launches = self.launches.lock().expect("launches");
+        let mut dead = Vec::new();
+        launches.retain(|launch, started| {
+            let exited = match started.provider {
+                Provider::Native => native.iter().any(|exit| exit.process == started.process),
+                Provider::Container => containers
+                    .iter()
+                    .any(|exit| exit.process == started.process),
+            };
+            if exited {
+                dead.push(*launch);
+            }
+            !exited
+        });
+        if !dead.is_empty() {
+            let mut table = self.table.lock().expect("window table");
+            for launch in dead {
+                table.cancel_launch(launch);
+            }
+        }
     }
 
     pub fn list_windows(&self) -> Vec<WindowInfo> {
@@ -671,7 +741,8 @@ impl Shared {
             .expect("container runtime")
             .create(&spec);
         match created {
-            Ok(_) => {
+            Ok(process) => {
+                self.remember(launch, Provider::Container, process);
                 self.reap();
                 Ok(launch)
             }
@@ -723,7 +794,8 @@ impl Shared {
         }
         let created = self.runtime.lock().expect("runtime provider").create(&spec);
         match created {
-            Ok(_) => {
+            Ok(process) => {
+                self.remember(launch, Provider::Native, process);
                 self.reap();
                 Ok(launch)
             }
@@ -781,7 +853,8 @@ impl Shared {
                         .with_env("QT_QPA_PLATFORM", "wayland");
                     let created = self.runtime.lock().expect("runtime provider").create(&spec);
                     match created {
-                        Ok(_) => {
+                        Ok(process) => {
+                            self.remember(launch, Provider::Native, process);
                             self.reap();
                             Ok(launch)
                         }
@@ -846,7 +919,8 @@ impl Shared {
                     .expect("container runtime")
                     .create(&spec);
                 match created {
-                    Ok(_) => {
+                    Ok(process) => {
+                        self.remember(launch, Provider::Container, process);
                         self.reap();
                         Ok(launch)
                     }
@@ -1005,10 +1079,72 @@ impl Shared {
     }
 
     pub fn close_window(&self, window: u64) {
+        // A suspended application never reads the close request, so let it
+        // run again first; best effort, a stale handle simply does nothing.
+        let _ = self.resume_window(window);
         self.commands
             .lock()
             .expect("commands")
             .push_back(CompositorCommand::Close { window });
+    }
+
+    /// Freeze the application behind `window` (SS-04). The window keeps its
+    /// last frame; only the process stops.
+    pub fn suspend_window(&self, window: u64) -> io::Result<()> {
+        self.set_suspended(window, true)
+    }
+
+    /// Thaw a window frozen with [`Shared::suspend_window`] (SS-05).
+    pub fn resume_window(&self, window: u64) -> io::Result<()> {
+        self.set_suspended(window, false)
+    }
+
+    fn set_suspended(&self, window: u64, suspend: bool) -> io::Result<()> {
+        let launch = self
+            .table
+            .lock()
+            .expect("window table")
+            .launch_of(window)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("window {window} has no application process"),
+                )
+            })?;
+        let started = self
+            .launches
+            .lock()
+            .expect("launches")
+            .get(&launch)
+            .copied()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("window {window}: the application is no longer running"),
+                )
+            })?;
+        let operation = if suspend { "suspend" } else { "resume" };
+        let result = match started.provider {
+            Provider::Native => {
+                let mut runtime = self.runtime.lock().expect("runtime provider");
+                if suspend {
+                    runtime.suspend(started.process)
+                } else {
+                    runtime.resume(started.process)
+                }
+            }
+            Provider::Container => {
+                let mut containers = self.containers.lock().expect("container runtime");
+                if suspend {
+                    containers.suspend(started.process)
+                } else {
+                    containers.resume(started.process)
+                }
+            }
+        };
+        result.map_err(|error| {
+            io::Error::other(format!("could not {operation} window {window}: {error}"))
+        })
     }
 
     pub fn focus(&self, window: u64) {
@@ -1299,6 +1435,72 @@ mod tests {
         assert_eq!(reaped, 1);
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "wayland-99");
         assert_eq!(std::fs::read_to_string(&env_log).unwrap(), "from-ipc");
+    }
+
+    /// The state column of `/proc/<pid>/stat` (`T` means stopped). `None`
+    /// when the process is already gone.
+    fn process_state(pid: u32) -> Option<char> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        text.rsplit_once(')')?.1.trim().chars().next()
+    }
+
+    fn wait_for_state(pid: u32, wanted: char) {
+        let mut last = None;
+        for _ in 0..500 {
+            match process_state(pid) {
+                Some(found) if found == wanted => return,
+                other => last = other,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("pid {pid} never reached {wanted}, last seen {last:?}");
+    }
+
+    #[test]
+    fn suspending_a_window_freezes_its_application() {
+        let shared = Shared::new();
+        shared.set_wayland_display("wayland-99");
+        // A plain `sleep` avoids creating an executable the test would have to
+        // exec straight after writing it (ETXTBSY under parallel tests).
+        let launch = shared
+            .launch_host("sleeper", "sleep", &["30".to_owned()], &[])
+            .unwrap();
+        // The first window to appear binds to the pending launch, exactly as
+        // a real client does.
+        let window = shared.open_window();
+
+        shared.suspend_window(window).unwrap();
+        let started = shared.launches.lock().expect("launches")[&launch];
+        wait_for_state(started.process.id, 'T');
+
+        shared.resume_window(window).unwrap();
+        wait_for_state(started.process.id, 'S');
+
+        shared.shutdown();
+    }
+
+    #[test]
+    fn suspending_a_window_without_an_application_is_reported() {
+        let shared = Shared::new();
+        shared.set_wayland_display("wayland-99");
+        let window = shared.open_window();
+        let error = shared.suspend_window(window).unwrap_err();
+        assert!(error.to_string().contains("no application process"));
+        let error = shared.resume_window(window).unwrap_err();
+        assert!(error.to_string().contains("no application process"));
+    }
+
+    #[test]
+    fn dialogs_suspend_the_application_that_owns_them() {
+        let mut table = WindowTable::default();
+        let launch = table.request_launch();
+        let owner = table.open_window();
+        let dialog = table.open_popup(owner, 4, 4).unwrap();
+        assert_eq!(table.launch_of(owner), Some(launch));
+        assert_eq!(table.launch_of(dialog), Some(launch));
+        // An unrelated window has nothing to suspend.
+        let other = table.open_window();
+        assert_eq!(table.launch_of(other), None);
     }
 
     #[test]
