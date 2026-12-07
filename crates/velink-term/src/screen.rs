@@ -857,6 +857,50 @@ fn ch_width(ch: char) -> usize {
         | '\u{FE30}'..='\u{FE4F}'
         | '\u{FF00}'..='\u{FF60}'
         | '\u{FFE0}'..='\u{FFE6}'
+        // Emoji with pictographic presentation: they render two cells
+        // wide, so leaving them at one would shift everything after.
+        | '\u{1F000}'..='\u{1F0FF}'
+        | '\u{1F100}'..='\u{1F1FF}' // regional indicators (flags)
+        | '\u{1F200}'..='\u{1F2FF}'
+        | '\u{1F300}'..='\u{1F5FF}'
+        | '\u{1F600}'..='\u{1F64F}'
+        | '\u{1F680}'..='\u{1F6FF}'
+        | '\u{1F780}'..='\u{1F7FF}'
+        | '\u{1F900}'..='\u{1F9FF}'
+        | '\u{1FA70}'..='\u{1FAFF}'
+        | '\u{231A}'..='\u{231B}'
+        | '\u{23E9}'..='\u{23EC}'
+        | '\u{23F0}'
+        | '\u{23F3}'
+        | '\u{25FD}'..='\u{25FE}'
+        | '\u{2614}'..='\u{2615}'
+        | '\u{2648}'..='\u{2653}'
+        | '\u{267F}'
+        | '\u{2693}'
+        | '\u{26A1}'
+        | '\u{26AA}'..='\u{26AB}'
+        | '\u{26BD}'..='\u{26BE}'
+        | '\u{26C4}'..='\u{26C5}'
+        | '\u{26CE}'
+        | '\u{26D4}'
+        | '\u{26EA}'
+        | '\u{26F2}'..='\u{26F3}'
+        | '\u{26F5}'
+        | '\u{26FA}'
+        | '\u{26FD}'
+        | '\u{2705}'
+        | '\u{270A}'..='\u{270B}'
+        | '\u{2728}'
+        | '\u{274C}'
+        | '\u{274E}'
+        | '\u{2753}'..='\u{2755}'
+        | '\u{2757}'
+        | '\u{2795}'..='\u{2797}'
+        | '\u{27B0}'
+        | '\u{27BF}'
+        | '\u{2B1B}'..='\u{2B1C}'
+        | '\u{2B50}'
+        | '\u{2B55}'
     ) {
         2
     } else {
@@ -1537,6 +1581,32 @@ mod tests {
         let screen = run("あa", 10, 5);
         assert_eq!(screen.line_text(0), Some("あa".to_owned()));
         assert_eq!(screen.cursor(), Cursor { row: 0, col: 3 });
+    }
+
+    #[test]
+    fn emoji_and_symbols_take_two_columns() {
+        // Pictographic emoji and Emoji_Presentation symbols are two cells
+        // wide; the text symbols next to them stay one.
+        for ch in [
+            '\u{1F600}',
+            '\u{1F680}',
+            '\u{1F916}',
+            '\u{2705}',
+            '\u{2B55}',
+        ] {
+            assert_eq!(ch_width(ch), 2, "{ch:?} should be wide");
+        }
+        for ch in ['a', '\u{2764}', '\u{2603}', '\u{00E9}'] {
+            assert_eq!(ch_width(ch), 1, "{ch:?} should be narrow");
+        }
+        // A wide emoji occupies two cells, so the cursor lands past the
+        // spacer and text after it stays aligned.
+        let screen = run("\u{1F600}x", 10, 5);
+        assert_eq!(screen.cursor(), Cursor { row: 0, col: 3 });
+        let line = screen.line(0).unwrap();
+        assert_eq!(line[0].ch, '\u{1F600}');
+        assert_eq!(line[1].ch, '\0');
+        assert_eq!(line[2].ch, 'x');
     }
 
     #[test]

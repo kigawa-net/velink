@@ -3503,7 +3503,12 @@ impl Shell {
             let Some(line) = state.screen.visible_line(row) else {
                 continue;
             };
+            // `col` is the cell under the cursor; `run_start` is where the
+            // current run began. They differ because a wide character is
+            // two cells but only one `char`, and its spacer cell lands in
+            // the middle of the run.
             let mut col = 0;
+            let mut run_start = 0;
             let mut run = String::new();
             let mut run_fg = TermColor::Default;
             let mut run_bg = TermColor::Default;
@@ -3513,6 +3518,7 @@ impl Shell {
             let mut run_inverse = false;
             let mut run_strike = false;
             let flush_run = |col: &mut usize,
+                             run_start: &mut usize,
                              run: &mut String,
                              fg: TermColor,
                              bg: TermColor,
@@ -3524,9 +3530,10 @@ impl Shell {
                 if run.is_empty() {
                     return;
                 }
-                let width = run.chars().count();
+                // Width in cells, not chars: a wide glyph covers two.
+                let width = *col - *run_start;
                 let at = pos2(
-                    origin.x + *col as f32 * char_width,
+                    origin.x + *run_start as f32 * char_width,
                     origin.y + row as f32 * row_height,
                 );
                 let (fg, bg) = resolve_inverse(fg, bg, inverse);
@@ -3564,10 +3571,12 @@ impl Shell {
                         Stroke::new(1.0_f32, text_color),
                     );
                 }
-                *col += width;
+                *run_start = *col;
             };
             for cell in line.iter() {
                 if cell.ch == '\0' {
+                    // The spacer half of a wide character: consume the
+                    // column, keep the run going.
                     col += 1;
                     continue;
                 }
@@ -3581,6 +3590,7 @@ impl Shell {
                 {
                     flush_run(
                         &mut col,
+                        &mut run_start,
                         &mut run,
                         run_fg,
                         run_bg,
@@ -3599,9 +3609,11 @@ impl Shell {
                     run_strike = cell.strikethrough;
                 }
                 run.push(cell.ch);
+                col += 1;
             }
             flush_run(
                 &mut col,
+                &mut run_start,
                 &mut run,
                 run_fg,
                 run_bg,
