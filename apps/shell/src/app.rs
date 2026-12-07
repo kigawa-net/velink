@@ -93,6 +93,9 @@ struct TerminalState {
     preedit: String,
     /// Set once a remote session reported exit/close.
     finished: bool,
+    /// Last focus state sent to the application (`None` until it first
+    /// changes while DECSET 1004 is on).
+    focus_reported: Option<bool>,
 }
 
 impl TerminalState {
@@ -499,6 +502,7 @@ impl Shell {
                         screen: TermScreen::new(80, 24),
                         preedit: String::new(),
                         finished: false,
+                        focus_reported: None,
                     };
                     let banner = state.read();
                     let ops = state.parser.feed(&banner);
@@ -534,6 +538,7 @@ impl Shell {
                 screen,
                 preedit: String::new(),
                 finished: false,
+                focus_reported: None,
             },
         );
         Ok(())
@@ -3323,6 +3328,46 @@ impl Shell {
         }
     }
 
+    /// Tell each terminal whether it holds the focus (DECSET 1004).
+    ///
+    /// The report goes out only when the answer changes, and only to
+    /// applications that asked for it, so a plain shell never sees the
+    /// sequences.
+    fn sync_terminal_focus(&mut self, ctx: &egui::Context) {
+        let window_focused = ctx.input(|input| input.focused);
+        // Palette and settings are modal: they take focus away from the
+        // terminal underneath them.
+        let modal_open = self.palette.is_some() || self.settings_open;
+        let focused_tab = if window_focused && !modal_open {
+            self.focused
+        } else {
+            None
+        };
+        let ids: Vec<TabId> = self.terminals.keys().copied().collect();
+        for id in ids {
+            let Some(state) = self.terminals.get_mut(&id) else {
+                continue;
+            };
+            if !state.screen.focus_report() {
+                // The application stopped asking; start over so the next
+                // opt-in gets a fresh first report.
+                state.focus_reported = None;
+                continue;
+            }
+            let focused = focused_tab == Some(id);
+            if state.focus_reported == Some(focused) {
+                continue;
+            }
+            state.focus_reported = Some(focused);
+            let report = if focused {
+                b"\x1b[I".as_slice()
+            } else {
+                b"\x1b[O"
+            };
+            let _ = state.write(report);
+        }
+    }
+
     /// Read all terminal output, apply it to the screens and close tabs
     /// whose process exited. Runs once per frame, before input and drawing.
     /// Returns true while at least one terminal is still running.
@@ -4022,6 +4067,7 @@ impl eframe::App for Shell {
         self.sync_host_clipboard(ctx);
         let terminals_alive = self.pump_terminals();
         self.capture_input(ctx);
+        self.sync_terminal_focus(ctx);
         self.sync_cursor(ctx);
         self.expire_launches();
         self.draw_content(ctx);

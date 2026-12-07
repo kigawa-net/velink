@@ -111,6 +111,9 @@ pub struct Screen {
     mouse_mode: MouseMode,
     /// SGR mouse encoding (DECSET 1006) instead of the legacy byte form.
     mouse_sgr: bool,
+    /// Focus reporting (DECSET 1004): tell the application `ESC [ I` on
+    /// focus in and `ESC [ O` on focus out.
+    focus_report: bool,
     /// Alternate screen grid (DEC 1047/1049). Swapped with `grid`
     /// while active so the main screen is preserved underneath.
     alt_grid: Vec<Vec<Cell>>,
@@ -148,6 +151,7 @@ impl Screen {
             tab_stops: default_tab_stops(cols),
             mouse_mode: MouseMode::Off,
             mouse_sgr: false,
+            focus_report: false,
             alt_grid: vec![vec![Cell::default(); cols]; rows],
             alt_cursor: Cursor { row: 0, col: 0 },
             use_alt: false,
@@ -180,6 +184,11 @@ impl Screen {
     /// Whether text wraps at the right edge (DECAWM ?7, on by default).
     pub fn autowrap(&self) -> bool {
         self.autowrap
+    }
+
+    /// Whether the application asked for focus reports (DECSET 1004).
+    pub fn focus_report(&self) -> bool {
+        self.focus_report
     }
 
     /// Mouse reporting mode the application asked for.
@@ -388,6 +397,7 @@ impl Screen {
                 1002 => self.mouse_mode = MouseMode::Drag,
                 1003 => self.mouse_mode = MouseMode::Motion,
                 1006 => self.mouse_sgr = true,
+                1004 => self.focus_report = true,
                 _ => {}
             }
         }
@@ -407,6 +417,7 @@ impl Screen {
                 1 => self.app_cursor_keys = false,
                 1000 | 1002 | 1003 => self.mouse_mode = MouseMode::Off,
                 1006 => self.mouse_sgr = false,
+                1004 => self.focus_report = false,
                 _ => {}
             }
         }
@@ -629,6 +640,7 @@ impl Screen {
         self.insert_mode = false;
         self.mouse_mode = MouseMode::Off;
         self.mouse_sgr = false;
+        self.focus_report = false;
     }
 
     /// Move right `count` tab stops, stopping at the last column.
@@ -1297,6 +1309,20 @@ mod tests {
         assert_eq!(encode_mouse(true, 0, 4, 9, true), b"\x1b[<0;5;10M");
         assert_eq!(encode_mouse(true, 0, 4, 9, false), b"\x1b[<0;5;10m");
         assert_eq!(encode_mouse(true, 64, 1, 2, true), b"\x1b[<64;2;3M");
+    }
+
+    #[test]
+    fn focus_reporting_tracks_decset_1004() {
+        let mut screen = Screen::new(10, 2);
+        assert!(!screen.focus_report());
+        screen.apply_all(&Parser::new().feed(b"\x1b[?1004h"));
+        assert!(screen.focus_report());
+        screen.apply_all(&Parser::new().feed(b"\x1b[?1004l"));
+        assert!(!screen.focus_report());
+        // RIS drops it with everything else.
+        screen.apply_all(&Parser::new().feed(b"\x1b[?1004h"));
+        screen.apply(&Op::Reset);
+        assert!(!screen.focus_report());
     }
 
     #[test]
