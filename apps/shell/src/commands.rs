@@ -65,6 +65,7 @@ pub enum Action {
     ToggleFullscreen,
     ClearHistory,
     ClearBookmarks,
+    Detach,
     Quit,
 }
 
@@ -234,6 +235,11 @@ pub fn static_items() -> Vec<PaletteItem> {
         PaletteItem::new("Toggle Fullscreen", "F11", Action::ToggleFullscreen),
         PaletteItem::new("Clear History", "", Action::ClearHistory),
         PaletteItem::new("Clear Bookmarks", "", Action::ClearBookmarks),
+        PaletteItem::new(
+            "Detach (Leave Windows Running)",
+            "Ctrl+Shift+Q",
+            Action::Detach,
+        ),
         PaletteItem::new("Quit Velink", "Ctrl+Q", Action::Quit),
     ]
 }

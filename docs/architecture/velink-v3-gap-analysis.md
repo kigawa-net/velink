@@ -243,7 +243,7 @@ Terminal タブはシェル統合まで完了し、DEMO 02 の端末操作が可
 | --- | --- | --- |
 | Create | ✅ | ブラウザ起動 + ウィンドウ登録 |
 | Attach | ✅ | `velink attach` で別端末から同一 compositor セッションへ接続。VNC 再接続可 |
-| Detach | 🟡 | タブを閉じるとウィンドウは終了。VNC はサーバー側で継続 |
+| Detach | ✅ | Shell の Detach（`Ctrl+Shift+Q`）で compositor とウィンドウを残したまま Shell を終了し、次回起動で同じウィンドウへ再参加（SS-03）。VNC はサーバー側で継続 |
 | Suspend / Resume | ⬜ | 未対応 |
 | Stop | ✅ | ウィンドウクローズ・`velink stop`・compositor 終了時の一括停止 |
 | Recreate | ⬜ | 定義が無いため不可能 |

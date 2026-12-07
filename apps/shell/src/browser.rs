@@ -10,9 +10,11 @@ use crate::settings::Settings;
 
 pub struct BrowserSession {
     /// The compositor child process, when this session started it.
-    /// Attached sessions borrow someone else's compositor and must
-    /// neither kill it nor remove its socket on drop.
     child: Option<Child>,
+    /// Whether dropping this session must stop the compositor. Owned
+    /// sessions spawned it or rejoined one left by [`Self::detach`];
+    /// attached sessions borrow someone else's and must leave it alone.
+    owned: bool,
     client: Client,
     socket: PathBuf,
     private_runtime: Option<PathBuf>,
@@ -48,6 +50,7 @@ impl BrowserSession {
         match Client::connect(&socket) {
             Ok(client) => Ok(Self {
                 child: None,
+                owned: false,
                 client,
                 socket,
                 private_runtime: None,
@@ -56,12 +59,85 @@ impl BrowserSession {
         }
     }
 
+    /// Rejoin the compositor a previous shell left running with [`Self::detach`]
+    /// (SS-03), reading the record from the default location.
+    pub fn rejoin_detached() -> Option<Self> {
+        Self::rejoin(&record_path())
+    }
+
+    /// Rejoin a compositor described by the record file at `path`.
+    ///
+    /// Unlike [`Self::attach`], the rejoined session owns the compositor
+    /// again: dropping it stops the compositor and its apps. The record is
+    /// kept while the compositor runs so a crashed shell can rejoin again;
+    /// a record whose socket no longer answers is removed, so the next
+    /// start spawns a fresh compositor instead of probing a dead socket.
+    pub fn rejoin(path: &std::path::Path) -> Option<Self> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let record: DetachedRecord = match serde_json::from_str(&text) {
+            Ok(record) => record,
+            Err(_) => {
+                let _ = std::fs::remove_file(path);
+                return None;
+            }
+        };
+        match Client::connect(std::path::Path::new(&record.socket)) {
+            Ok(client) => Some(Self {
+                child: None,
+                owned: true,
+                client,
+                socket: PathBuf::from(record.socket),
+                private_runtime: record.runtime.map(PathBuf::from),
+            }),
+            Err(_) => {
+                let _ = std::fs::remove_file(path);
+                None
+            }
+        }
+    }
+
+    /// Stop owning the compositor without stopping it (SS-03): the record
+    /// file written here lets the next shell rejoin the same windows.
+    ///
+    /// Returns the socket path for the audit log.
+    pub fn detach(&mut self) -> std::io::Result<PathBuf> {
+        self.detach_at(&record_path())
+    }
+
+    /// [`Self::detach`] with an explicit record file, for tests.
+    fn detach_at(&mut self, path: &std::path::Path) -> std::io::Result<PathBuf> {
+        let record = DetachedRecord {
+            socket: self.socket.display().to_string(),
+            runtime: self
+                .private_runtime
+                .as_ref()
+                .map(|path| path.display().to_string()),
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_vec(&record).map_err(std::io::Error::other)?;
+        std::fs::write(path, json)?;
+        // The compositor (and its private runtime directory) outlives this
+        // shell: Drop must not stop, kill or clean up anything.
+        self.owned = false;
+        Ok(self.socket.clone())
+    }
+
     fn spawn_owned_with(
         settings: &Settings,
         binary_override: Option<PathBuf>,
     ) -> Result<Self, String> {
         let (runtime, private_runtime) = runtime_directory()?;
-        let socket = runtime.join(format!("velink-compositor-{}.sock", std::process::id()));
+        // A counter keeps sockets unique within the process: two sessions
+        // (tests run in parallel) must never share or unlink each other's
+        // socket.
+        static NEXT_SOCKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let serial = NEXT_SOCKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let socket = runtime.join(format!(
+            "velink-compositor-{}-{serial}.sock",
+            std::process::id()
+        ));
         if let Some(parent) = socket.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
@@ -101,6 +177,7 @@ impl BrowserSession {
                 Ok(client) => {
                     return Ok(Self {
                         child: Some(child),
+                        owned: true,
                         client,
                         socket,
                         private_runtime: private_runtime.then_some(runtime),
@@ -124,32 +201,54 @@ impl BrowserSession {
         &mut self.client
     }
 
-    #[cfg(test)]
-    pub(crate) fn socket_path(&self) -> &std::path::Path {
+    /// The compositor's IPC socket, for audit entries and tests.
+    pub fn socket_path(&self) -> &std::path::Path {
         &self.socket
     }
 }
 
 impl Drop for BrowserSession {
     fn drop(&mut self) {
-        // Only the owner tears the compositor down. Attached sessions just
-        // disconnect; windows keep running for the next shell to rejoin.
-        if self.child.is_some() {
-            // Ask for a graceful stop first so owned containers and browsers
-            // are reaped instead of orphaned. Fire-and-forget: the request
-            // is processed even if we disconnect before reading the answer,
-            // and a dead compositor fails fast here.
-            let _ = self.client.shutdown();
+        // Detached and attached sessions just disconnect; windows keep
+        // running for the next shell to rejoin.
+        if !self.owned {
+            return;
         }
+        // Ask for a graceful stop first so owned containers and browsers
+        // are reaped instead of orphaned. Fire-and-forget: the request
+        // is processed even if we disconnect before reading the answer,
+        // and a dead compositor fails fast here.
+        let _ = self.client.shutdown();
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = std::fs::remove_file(&self.socket);
+        } else {
+            // A rejoined session has no child handle: wait for the compositor
+            // to act on the shutdown request before removing its files.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline && Client::connect(&self.socket).is_ok() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
+        let _ = std::fs::remove_file(&self.socket);
         if let Some(runtime) = &self.private_runtime {
             let _ = std::fs::remove_dir_all(runtime);
         }
     }
+}
+
+/// Socket (and private runtime directory) of a compositor left running by
+/// [`BrowserSession::detach`], stored next to `session.json`.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DetachedRecord {
+    socket: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime: Option<String>,
+}
+
+/// Where [`BrowserSession::detach`] records the socket it left behind.
+fn record_path() -> PathBuf {
+    crate::session::path().with_file_name("compositor.json")
 }
 
 fn runtime_directory() -> Result<(PathBuf, bool), String> {
@@ -302,5 +401,56 @@ mod tests {
         assert!(socket.exists(), "compositor socket is live");
         drop(session);
         assert!(!socket.exists(), "owned socket is removed with the session");
+    }
+
+    /// Detach keeps the compositor alive and lets the next shell rejoin the
+    /// same windows (SS-03); quitting through the rejoined session stops it.
+    #[test]
+    fn detach_leaves_a_compositor_the_next_shell_can_rejoin() {
+        let Some(binary) = test_compositor() else {
+            eprintln!("skipping: compositor binary not built");
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let record = directory.path().join("compositor.json");
+        let mut session = BrowserSession::start_with(&Settings::default(), Some(binary), None)
+            .expect("owned compositor starts");
+        let socket = session.socket_path().to_path_buf();
+        session.detach_at(&record).expect("record is written");
+        // Dropping the detached session must leave the compositor running.
+        drop(session);
+        assert!(socket.exists(), "detached compositor keeps its socket");
+        assert!(record.exists(), "record survives for the next shell");
+
+        let mut rejoined = BrowserSession::rejoin(&record).expect("rejoin succeeds");
+        if let Err(error) = rejoined.client().list_windows() {
+            panic!("list_windows after rejoin failed: {error}");
+        }
+        // The rejoined session owns the compositor again: dropping it stops
+        // the compositor and removes the socket.
+        drop(rejoined);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while socket.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !socket.exists(),
+            "rejoined session shuts the compositor down"
+        );
+    }
+
+    /// A record pointing at a dead compositor is dropped, so the next start
+    /// spawns a fresh one instead of probing a dead socket forever.
+    #[test]
+    fn rejoin_removes_a_stale_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let record = directory.path().join("compositor.json");
+        std::fs::write(
+            &record,
+            r#"{"socket":"/nonexistent/velink-compositor.sock"}"#,
+        )
+        .unwrap();
+        assert!(BrowserSession::rejoin(&record).is_none());
+        assert!(!record.exists(), "stale record is removed");
     }
 }

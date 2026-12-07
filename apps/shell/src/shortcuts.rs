@@ -104,6 +104,11 @@ pub const ACTIONS: &[Action] = &[
         default: "Ctrl+Shift+B",
     },
     Action {
+        id: "session.detach",
+        label: "Detach (leave windows running)",
+        default: "Ctrl+Shift+Q",
+    },
+    Action {
         id: "app.quit",
         label: "Quit",
         default: "Ctrl+Q",

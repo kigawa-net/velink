@@ -351,6 +351,18 @@ impl Shell {
             closed_history: Vec::new(),
             audit: AuditLog::new(),
         };
+        // Rejoin a compositor a previous shell detached (SS-03) so its
+        // windows come back live. An explicit socket override selects an
+        // external compositor instead, which `start` attaches to lazily.
+        if std::env::var_os("VELINK_COMPOSITOR_SOCKET").is_none()
+            && let Some(session) = BrowserSession::rejoin_detached()
+        {
+            shell.audit.log(
+                "session_rejoin",
+                &session.socket_path().display().to_string(),
+            );
+            shell.session = Some(session);
+        }
         if shell
             .workspaces
             .active()
@@ -2039,7 +2051,35 @@ impl Shell {
                 }
                 self.toast("Bookmarks cleared".to_owned());
             }
+            Action::Detach => self.detach_session(ctx),
             Action::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+        }
+    }
+
+    /// Leave the compositor (and its windows) running and close the shell
+    /// (SS-03). The record file written by [`BrowserSession::detach`] lets
+    /// the next start rejoin the same windows instead of spawning a new
+    /// compositor; quitting stops everything as before.
+    fn detach_session(&mut self, ctx: &egui::Context) {
+        let Some(mut session) = self.session.take() else {
+            self.toast("No browser runtime to detach".to_owned());
+            return;
+        };
+        match session.detach() {
+            Ok(socket) => {
+                self.audit
+                    .log("session_detach", &socket.display().to_string());
+                // `owned` is now false, so dropping the session below only
+                // disconnects; the snapshot keeps the window bindings the
+                // rejoining shell needs.
+                drop(session);
+                self.persist_now();
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            Err(error) => {
+                self.session = Some(session);
+                self.toast(format!("Could not detach: {error}"));
+            }
         }
     }
 
@@ -2122,6 +2162,8 @@ impl Shell {
             self.split(SplitAxis::Horizontal);
         } else if self.action_pressed(ctx, "tab.next") {
             self.cycle_tab(1);
+        } else if self.action_pressed(ctx, "session.detach") {
+            self.execute(Action::Detach, ctx);
         } else if self.action_pressed(ctx, "app.quit") {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         } else {
