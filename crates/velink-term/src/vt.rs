@@ -84,6 +84,10 @@ pub enum Op {
     /// Window title from OSC 0/2 (`ESC ] 0 ; text BEL`). The shell shows
     /// it on the terminal tab; empty titles mean "no title".
     SetTitle(String),
+    /// Clipboard write from OSC 52 (`ESC ] 52 ; <target> ; <base64> ST`),
+    /// the way tmux, vim and ssh copy without touching the selection.
+    /// The payload is already base64-decoded and validated as UTF-8.
+    SetClipboard(String),
     /// Say whether the terminal cursor is shown (DECTCEM ?25 h/l).
     SetCursorVisible(bool),
     /// Cursor shape from DECSCUSR (`CSI Ps SP q`): 0/1 block, 2 block,
@@ -323,18 +327,25 @@ impl Parser {
         }
     }
 
-    /// Turn a terminated OSC payload into an op. Only 0 (icon and title)
-    /// and 2 (title) are understood; everything else is ignored.
+    /// Turn a terminated OSC payload into an op. 0 (icon and title) and
+    /// 2 (title) rename the tab; 52 writes the clipboard. Everything
+    /// else is ignored.
     fn emit_osc(buf: Vec<u8>, ops: &mut Vec<Op>) {
         let Some(semi) = buf.iter().position(|byte| *byte == b';') else {
             return;
         };
-        if buf[..semi] != *b"0" && buf[..semi] != *b"2" {
+        let code = &buf[..semi];
+        if code == b"0" || code == b"2" {
+            ops.push(Op::SetTitle(
+                String::from_utf8_lossy(&buf[semi + 1..]).into_owned(),
+            ));
             return;
         }
-        ops.push(Op::SetTitle(
-            String::from_utf8_lossy(&buf[semi + 1..]).into_owned(),
-        ));
+        if code == b"52" {
+            if let Some(text) = clipboard_write(&buf[semi + 1..]) {
+                ops.push(Op::SetClipboard(text));
+            }
+        }
     }
 
     fn feed_utf8(&mut self, byte: u8, ops: &mut Vec<Op>) {
@@ -622,6 +633,28 @@ fn dec_graphics(ch: char) -> char {
     TABLE[(code - 0x5f) as usize]
 }
 
+/// Decode the `OSC 52` tail (`<target> ; <base64>`). Returns `None` for
+/// a read query (`?`), a malformed payload or text that is not UTF-8, so
+/// an application never gets to inject garbage into the clipboard.
+fn clipboard_write(tail: &[u8]) -> Option<String> {
+    use base64::Engine as _;
+    let split = tail.iter().position(|byte| *byte == b';')?;
+    let payload = &tail[split + 1..];
+    if payload == b"?" {
+        // Reads would need the clipboard contents; not answered here.
+        return None;
+    }
+    // Cap the encoded size so a stray sequence cannot ask for a huge
+    // allocation (4 MiB of base64 is ~3 MiB of text).
+    if payload.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .ok()?;
+    String::from_utf8(decoded).ok()
+}
+
 fn is_utf8_start(byte: u8) -> bool {
     // A new leading byte while a sequence is incomplete means the previous
     // bytes were invalid.
@@ -810,6 +843,36 @@ mod tests {
         // other non-private modes are not acted on.
         assert_eq!(parse(b"\x1b[?4h"), vec![Op::DecSet(vec![4])]);
         assert!(parse(b"\x1b[24h").is_empty());
+    }
+
+    #[test]
+    fn osc52_writes_the_clipboard() {
+        // `52 ; c ; <base64>` decodes to the clipboard text.
+        assert_eq!(
+            parse(b"\x1b]52;c;aGVsbG8=\x07"),
+            vec![Op::SetClipboard("hello".into())]
+        );
+        // Any target works, and ST terminates too.
+        assert_eq!(
+            parse(b"\x1b]52;7;MTIz\x1b\\"),
+            vec![Op::SetClipboard("123".into())]
+        );
+        // A read query, a bad base64 payload and non-UTF-8 text are all
+        // dropped rather than reaching the clipboard.
+        assert!(parse(b"\x1b]52;c;?\x07").is_empty());
+        assert!(parse(b"\x1b]52;c;not base64!!\x07").is_empty());
+        assert!(parse(b"\x1b]52;c;/w==\x07").is_empty());
+        // A missing target or payload is ignored, and so is a payload
+        // too large to be a plausible clipboard write.
+        assert!(parse(b"\x1b]52;c\x07").is_empty());
+        assert!(parse(b"\x1b]52;\x07").is_empty());
+        let huge = "A".repeat(5 * 1024 * 1024);
+        assert!(parse(format!("\x1b]52;c;{huge}\x07").as_bytes()).is_empty());
+        // Titles still work alongside clipboard writes.
+        assert_eq!(
+            parse(b"\x1b]0;t\x07\x1b]52;c;aGk=\x07"),
+            vec![Op::SetTitle("t".into()), Op::SetClipboard("hi".into())]
+        );
     }
 
     #[test]

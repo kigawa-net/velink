@@ -360,6 +360,9 @@ impl Screen {
             Op::SetInsertMode(insert) => self.insert_mode = *insert,
             Op::SetAttributes(attrs) => self.attrs = *attrs,
             Op::SetTitle(title) => self.title = Some(title.clone()),
+            // Clipboard writes leave no screen state; the shell acts on
+            // them straight from the op stream.
+            Op::SetClipboard(_) => {}
             Op::SetCursorVisible(visible) => self.cursor_visible = *visible,
             Op::SetCursorStyle(style) => {
                 self.cursor_shape = match style {

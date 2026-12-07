@@ -239,6 +239,9 @@ pub struct Shell {
     save_failed: bool,
     next_clipboard_check: f64,
     host_clipboard_generation: u64,
+    /// Clipboard text a terminal application handed over with OSC 52,
+    /// applied to the host clipboard on the next frame.
+    pending_clipboard: Option<String>,
     next_cursor_check: f64,
     cursor_name: String,
     dragging_tab: Option<TabId>,
@@ -324,6 +327,7 @@ impl Shell {
             save_failed: false,
             next_clipboard_check: 0.0,
             host_clipboard_generation: 0,
+            pending_clipboard: None,
             next_cursor_check: 0.0,
             cursor_name: "default".to_owned(),
             dragging_tab: None,
@@ -3383,6 +3387,13 @@ impl Shell {
                 let bytes = state.read();
                 let ops = state.parser.feed(&bytes);
                 state.screen.apply_all(&ops);
+                // OSC 52 lets the application set the clipboard without
+                // going through the selection; take the last write.
+                for op in &ops {
+                    if let velink_term::Op::SetClipboard(text) = op {
+                        self.pending_clipboard = Some(text.clone());
+                    }
+                }
                 // DSR: answer the application's cursor-position query so
                 // prompts can redraw correctly. 1-based, `CSI row ; col R`.
                 if ops
@@ -4066,6 +4077,11 @@ impl eframe::App for Shell {
         self.sync_browser(ctx);
         self.sync_host_clipboard(ctx);
         let terminals_alive = self.pump_terminals();
+        if let Some(text) = self.pending_clipboard.take() {
+            self.audit
+                .log("clipboard_set", &format!("{} bytes (osc52)", text.len()));
+            ctx.copy_text(text);
+        }
         self.capture_input(ctx);
         self.sync_terminal_focus(ctx);
         self.sync_cursor(ctx);
