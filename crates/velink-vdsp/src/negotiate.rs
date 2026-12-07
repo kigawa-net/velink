@@ -64,6 +64,10 @@ pub struct AgentCaps {
     pub codecs: Vec<Codec>,
     pub max_width: u16,
     pub max_height: u16,
+    /// Generation of the runtime behind this agent. The client adopts it from
+    /// `Welcome`, so a client that reconnects to a rebuilt runtime learns the
+    /// change instead of assuming the old one is still there.
+    pub runtime_generation: u64,
 }
 
 /// The result both ends must use from then on.
@@ -180,6 +184,7 @@ mod tests {
             codecs,
             max_width: 2560,
             max_height: 1440,
+            runtime_generation: 6,
         }
     }
 

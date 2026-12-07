@@ -78,32 +78,39 @@ async fn connection(
     port: u16,
     active: Arc<AtomicBool>,
     allowed: Arc<Vec<String>>,
+    width: u16,
+    height: u16,
 ) -> Result<()> {
     if health_request(&mut stream).await? {
         return Ok(());
     }
     stream.set_nodelay(true)?;
     let mut guard = None;
+    // Which protocol the accepted socket speaks: `/vnc` relays raw RFB bytes,
+    // `/vdsp` speaks the display protocol and carries RFB inside it.
+    let mut vdsp = false;
     let websocket = tokio::time::timeout(
         Duration::from_secs(10),
         tokio_tungstenite::accept_hdr_async(stream, |request: &Request, response: Response| {
-            let status = match request.uri().path() {
-                "/vnc" if !authorized(request, &allowed) => {
+            let path = request.uri().path();
+            let status = match path {
+                "/vnc" | "/vdsp" if !authorized(request, &allowed) => {
                     eprintln!(
                         "velink-remote: rejected forwarded user {:?}",
                         forwarded_user(request)
                     );
                     StatusCode::FORBIDDEN
                 }
-                "/vnc"
+                "/vnc" | "/vdsp"
                     if active
                         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok() =>
                 {
                     guard = Some(SessionGuard(active.clone()));
+                    vdsp = path == "/vdsp";
                     return Ok(response);
                 }
-                "/vnc" => StatusCode::CONFLICT,
+                "/vnc" | "/vdsp" => StatusCode::CONFLICT,
                 _ => StatusCode::NOT_FOUND,
             };
             let mut response =
@@ -114,6 +121,9 @@ async fn connection(
     )
     .await??;
     let _guard = guard;
+    if vdsp {
+        return vdsp_connection(websocket, port, width, height).await;
+    }
     let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
     tcp.set_nodelay(true)?;
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
@@ -143,6 +153,90 @@ async fn connection(
         Result::Ok(())
     };
     tokio::select! { result = upstream => result, result = downstream => result }
+}
+
+/// Speak VDSP to the client and carry the RFB stream inside it.
+///
+/// Nothing is relayed before the handshake settles codec and geometry. After
+/// that the socket carries video frames towards the client and control or
+/// input frames towards us, and the VNC server only ever sees RFB.
+async fn vdsp_connection(
+    websocket: tokio_tungstenite::WebSocketStream<TcpStream>,
+    port: u16,
+    width: u16,
+    height: u16,
+) -> Result<()> {
+    use velink_vdsp::{
+        AgentAction, AgentCaps, AgentRelay, ClientHello, Codec, ControlMessage, PROTOCOL_VERSION,
+    };
+
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
+    tcp.set_nodelay(true)?;
+    let (mut tcp_read, mut tcp_write) = tcp.into_split();
+    let (mut ws_write, mut ws_read) = websocket.split();
+
+    let caps = AgentCaps {
+        version: PROTOCOL_VERSION,
+        // Phase 1 relays the RFB stream; encoding arrives in a later phase.
+        codecs: vec![Codec::Rfb],
+        max_width: width,
+        max_height: height,
+        runtime_generation: 0,
+    };
+    let mut relay = AgentRelay::new(&caps);
+
+    let hello = match ws_read.next().await {
+        Some(Ok(Message::Text(text))) => {
+            let message = ControlMessage::from_json(text.as_str())
+                .map_err(|error| format!("bad hello frame: {error}"))?;
+            ClientHello::from_body(&message.body).ok_or("expected a hello frame")?
+        }
+        Some(Ok(other)) => return Err(format!("expected a hello frame, got {other:?}").into()),
+        Some(Err(error)) => return Err(error.into()),
+        None => return Err("client closed before the hello".into()),
+    };
+    for body in relay.accept_hello(&hello, &caps)? {
+        let message = ControlMessage::new(relay.session().control_stamp(), body);
+        ws_write
+            .send(Message::Text(message.to_json()?.into()))
+            .await?;
+    }
+
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let count = tokio::select! {
+            count = tcp_read.read(&mut buffer) => count?,
+            message = ws_read.next() => {
+                match message {
+                    Some(Ok(Message::Text(text))) => {
+                        if let AgentAction::ToServer(bytes) = relay.on_client_text(text.as_str())? {
+                            tcp_write.write_all(&bytes).await?;
+                        }
+                    }
+                    Some(Ok(Message::Binary(data))) => {
+                        // Phase 1: the viewer's RFB input stream rides binary
+                        // frames until the client speaks semantic input.
+                        let bytes = relay.on_client_binary(&data);
+                        if !bytes.is_empty() {
+                            tcp_write.write_all(&bytes).await?;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => return Err(error.into()),
+                }
+                continue;
+            }
+        };
+        if count == 0 {
+            break;
+        }
+        let frame = relay.on_server_bytes(&buffer[..count]);
+        ws_write
+            .send(Message::Binary(frame.encode().into()))
+            .await?;
+    }
+    Ok(())
 }
 
 fn forwarded_user(request: &Request) -> String {
@@ -220,8 +314,11 @@ async fn main() -> Result<()> {
                 let active = active.clone();
                 let allowed = allowed.clone();
                 let port = config.vnc_port;
+                let (width, height) = (config.width, config.height);
                 tasks.spawn(async move {
-                    if let Err(error) = connection(stream, port, active, allowed).await {
+                    if let Err(error) =
+                        connection(stream, port, active, allowed, width, height).await
+                    {
                         eprintln!("connection ended: {error}");
                     }
                 });
@@ -249,7 +346,10 @@ mod tests {
     fn allowlist_is_open_when_unconfigured() {
         let allowed: Vec<String> = Vec::new();
         assert!(authorized(&request_with_user(None), &allowed));
-        assert!(authorized(&request_with_user(Some("anyone@example")), &allowed));
+        assert!(authorized(
+            &request_with_user(Some("anyone@example")),
+            &allowed
+        ));
     }
 
     #[test]
@@ -274,7 +374,7 @@ mod tests {
         let server_active = active.clone();
         let task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            connection(stream, 1, server_active, Arc::new(Vec::new()))
+            connection(stream, 1, server_active, Arc::new(Vec::new()), 1280, 720)
                 .await
                 .unwrap();
         });
@@ -307,12 +407,13 @@ mod tests {
                 let (first, _) = listener.accept().await.unwrap();
                 let first_active = server_active.clone();
                 let first = tokio::spawn(async move {
-                    let _ = connection(first, port, first_active, Arc::new(Vec::new())).await;
+                    let _ = connection(first, port, first_active, Arc::new(Vec::new()), 1280, 720)
+                        .await;
                     let _ = finished.send(());
                 });
                 let (second, _) = listener.accept().await.unwrap();
                 assert!(
-                    connection(second, port, server_active, Arc::new(Vec::new()))
+                    connection(second, port, server_active, Arc::new(Vec::new()), 1280, 720)
                         .await
                         .is_err()
                 );
@@ -347,6 +448,112 @@ mod tests {
             done.await.unwrap();
             assert!(!active.load(Ordering::Acquire));
             acceptor.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The display protocol, end to end: handshake, video one way, RFB the
+    /// other. The stand-in VNC server only ever sees RFB bytes, so the test
+    /// proves VDSP is a layer around it rather than a replacement for it.
+    #[tokio::test]
+    async fn vdsp_negotiates_then_carries_the_vnc_stream() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let vnc = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = vnc.local_addr().unwrap().port();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let active = Arc::new(AtomicBool::new(false));
+            let server_active = active.clone();
+            let acceptor = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                connection(stream, port, server_active, Arc::new(Vec::new()), 1280, 720)
+                    .await
+                    .unwrap();
+            });
+
+            let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/vdsp"))
+                .await
+                .unwrap();
+            let (mut sink, mut source) = ws.split();
+            // The agent opens its side of the VNC connection during setup.
+            let (mut backend, _) = vnc.accept().await.unwrap();
+
+            // The client adapter drives the handshake, not ad-hoc JSON.
+            let mut client = velink_vdsp::ClientRelay::new();
+            let hello = client.hello(1920, 1080).unwrap();
+            sink.send(Message::Text(hello.to_json().unwrap().into()))
+                .await
+                .unwrap();
+            // Welcome, SurfaceCreated and StreamReady, in that order.
+            for _ in 0..3 {
+                let Some(Ok(Message::Text(text))) = source.next().await else {
+                    panic!("expected control frames after the hello");
+                };
+                let message = velink_vdsp::ControlMessage::from_json(text.as_str()).unwrap();
+                if matches!(message.body, velink_vdsp::ControlBody::Welcome { .. }) {
+                    client.accept_welcome(&message).unwrap();
+                } else {
+                    client.on_agent_text(text.as_str()).unwrap();
+                }
+            }
+            assert_eq!(client.session().codec, Some(velink_vdsp::Codec::Rfb));
+            // The agent caps at the framebuffer, not at what the client asked.
+            assert_eq!(
+                (client.session().width, client.session().height),
+                (1280, 720)
+            );
+            assert_eq!(
+                client.session().stream(velink_vdsp::relay::DISPLAY_SURFACE),
+                Some(velink_vdsp::StreamState::Active)
+            );
+
+            // The VNC greeting arrives wrapped in a video frame.
+            backend.write_all(b"RFB 003.008\n").await.unwrap();
+            let Some(Ok(Message::Binary(bytes))) = source.next().await else {
+                panic!("expected a video frame");
+            };
+            let frame = velink_vdsp::VideoFrame::decode(&bytes).unwrap();
+            assert_eq!(frame.surface, velink_vdsp::relay::DISPLAY_SURFACE);
+            assert_eq!(client.on_video(&frame).unwrap(), b"RFB 003.008\n");
+
+            // The viewer's RFB bytes ride binary frames; semantic input is
+            // translated into RFB by the agent.
+            sink.send(Message::Binary(
+                client.on_viewer_bytes(b"RFB 003.008\n").into(),
+            ))
+            .await
+            .unwrap();
+            let input = client.session().input(velink_vdsp::InputBody::PointerDown {
+                x: 10.0,
+                y: 20.0,
+                button: 1,
+            });
+            sink.send(Message::Text(input.to_json().unwrap().into()))
+                .await
+                .unwrap();
+
+            let mut seen = Vec::new();
+            let mut chunk = [0u8; 64];
+            while seen.len() < 18 {
+                let count = backend.read(&mut chunk).await.unwrap();
+                assert!(
+                    count > 0,
+                    "the VNC server saw only {} of 18 bytes",
+                    seen.len()
+                );
+                seen.extend_from_slice(&chunk[..count]);
+            }
+            assert_eq!(&seen[..12], b"RFB 003.008\n");
+            assert_eq!(
+                &seen[12..],
+                &velink_vdsp::rfb::pointer_event(velink_vdsp::rfb::BUTTON_LEFT, 10, 20)
+            );
+
+            sink.close().await.unwrap();
+            acceptor.await.unwrap();
+            // The single-session slot is free again for the next client.
+            assert!(!active.load(Ordering::Acquire));
         })
         .await
         .unwrap();

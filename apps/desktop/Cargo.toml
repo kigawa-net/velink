@@ -13,6 +13,7 @@ tempfile = "=3.27.0"
 velink-core.workspace = true
 velink-env.workspace = true
 velink-runtime.workspace = true
+velink-vdsp.workspace = true
 tokio.workspace = true
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }

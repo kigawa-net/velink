@@ -24,6 +24,8 @@
 pub mod epoch;
 pub mod frame;
 pub mod negotiate;
+pub mod relay;
+pub mod rfb;
 pub mod session;
 pub mod state;
 
@@ -31,7 +33,9 @@ pub use epoch::{ControlStamp, EpochError, Epochs, InputStamp, VideoStamp};
 pub use frame::{
     Codec, ControlBody, ControlMessage, FeedbackBody, FeedbackMessage, FrameError, InputBody,
     InputMessage, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, VIDEO_HEADER_LEN, VideoFlags, VideoFrame,
+    modifiers,
 };
 pub use negotiate::{AgentCaps, Agreement, ClientHello, NegotiationError, negotiate};
+pub use relay::{AgentAction, AgentRelay, ClientAction, ClientRelay, RelayError};
 pub use session::{Applied, Session, SessionError};
 pub use state::{ConnectionEvent, ConnectionState, StateError, StreamEvent, StreamState};

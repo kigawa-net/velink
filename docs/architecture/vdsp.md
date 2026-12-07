@@ -73,6 +73,16 @@ Epoch は「進む」ものだけがあり、後退はエラー（`EpochError::G
 `runtime_generation` は再起動時に **strictly 新しい値**で更新され、更新した瞬間に
 旧世代の Window / Stream / Input が全部無効になる。
 
+### epoch の権威
+
+| epoch | 権威 | 伝え方 |
+| --- | --- | --- |
+| `runtime_generation` / `connection_epoch` / `display_epoch` / `stream_epoch` | agent | control の stamp。client は `Welcome` で stamp をadoptし、以後は agent の値と照合する |
+| `focus_epoch` | client | Input の stamp。agent は新しい値を採用し、古い値を破棄する |
+
+同じキーを両端が別々に発番すると全フレームが破棄されるため、**この表どおりにしか
+進めない**。`Hello` 自体は stamp を検証しない（検証する相手がまだ存在しない）。
+
 - `connection_epoch` — 接続ごとに +1。`Session::begin_connect` が自動で進める。
 - `display_epoch` — Surface の作成／resize／closed が宣告する。新しい値を採用すると
   それまでの stream は全部破棄される。
@@ -136,7 +146,7 @@ generation を進める。Transport の回復と runtime の作り直しを混�
 | Phase | 内容 | 依存 | 状態 |
 | --- | --- | --- | --- |
 | 0 | スキーマ・epoch・状態機械・ネゴシエーション（本ドキュメントと `velink-vdsp`） | なし | ✅ |
-| 1 | エージェント側 `/vdsp`（`Codec::Rfb` で既存 VNC を中継）+ client adapter、ローカル E2E | なし | ⬜ |
+| 1 | エージェント側 `/vdsp`（`Codec::Rfb` で既存 VNC を中継）+ client adapter、ローカル E2E | なし | ✅ |
 | 2 | exkes の GUI Session API・Connection Grant・QUIC Gateway（VD-07） | exkes#21 #34 #35 #36 | ⬜ |
 | 3 | h264 エンコード（VD-08/VD-16）、adaptive bitrate（VD-10）、frame drop（VD-11）、複数 Surface（VD-09） | Phase 1〜2 | ⬜ |
 
@@ -155,7 +165,21 @@ exkes の GUI Session に乗る。
 現時点の exkes API は未認証（exkes#35/#36 未完了）なので、Phase 0〜1 では
 `Hello` に認証情報を載せない。
 
-## 8. 既存経路との関係
+## 8. Phase 1 で決めた中継の形
+
+- **agent → client**: VNC サーバから読んだバイト列を 1 フレームの Video に包む。
+  最初のフレームだけ `keyframe|discontinuity` を立てる。RFB のハンドシェイクも
+  ここで通る（VDSP は RFB の上にある層であって、置き換えない）。
+- **client → agent**: viewer の RFB 入力バイト列を **binary フレームとしてそのまま中継**する。
+  semantic な `Input` フレームは agent 側で既に解釈でき、`velink-vdsp::rfb` が
+  keysym 変換まで持つ。クライアントを semantic に載せ替えるのはクライアント側の
+  変更だけで済む（`InputBody` に中継用の変種は作らない）。
+- **入力の解放**: `Focus{focused:false}` で agent は押下中のキーとボタンを全部解放する。
+  フォーカス喪失でキーが押しっぱなしになるのを防ぐ。
+- **権威の分離**: §3 の表どおり。`Welcome` の stamp が connection epoch と
+  runtime generation を伝える。
+
+## 9. 既存経路との関係
 
 - ローカルのコンテナ GUI は既に `velink-remote` の RFB over WebSocket で動いている
   （`docs/remote-desktop.md`）。Phase 1 はこれを VDSP の下に置くだけで、

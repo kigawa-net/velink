@@ -373,6 +373,47 @@ impl Session {
         self.height = 0;
         Ok(())
     }
+
+    /// Adopt the connection epoch announced by a fresh `Welcome`.
+    ///
+    /// The agent owns the connection: without this a client would reject
+    /// every control frame the agent sends, because it would be comparing
+    /// against an epoch it made up itself.
+    pub fn adopt_connection_epoch(&mut self, connection_epoch: u64) {
+        self.epochs.connection_epoch = connection_epoch;
+    }
+
+    /// Adopt the runtime generation announced by a fresh `Welcome`.
+    ///
+    /// A handshake is the authority for what the runtime is now, so an older
+    /// generation is not an error here — the runtime was replaced while we
+    /// were away. Frames from the previous connection are already stale
+    /// because the connection epoch advanced.
+    pub fn adopt_generation(&mut self, generation: u64) -> bool {
+        if generation == self.epochs.runtime_generation {
+            return false;
+        }
+        self.epochs.runtime_generation = generation;
+        self.streams.clear();
+        self.codec = None;
+        true
+    }
+
+    /// Adopt a focus epoch announced by the client that owns input focus.
+    ///
+    /// Focus is the one epoch the client is authoritative for. A newer value
+    /// is a handover the agent has not heard of yet; an older one is a frame
+    /// from before the handover and must not be delivered.
+    pub fn adopt_focus(&mut self, focus_epoch: u64) -> Result<(), EpochError> {
+        if focus_epoch < self.epochs.focus_epoch {
+            return Err(EpochError::Focus {
+                expected: self.epochs.focus_epoch,
+                got: focus_epoch,
+            });
+        }
+        self.epochs.focus_epoch = focus_epoch;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

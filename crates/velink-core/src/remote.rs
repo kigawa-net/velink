@@ -50,9 +50,12 @@ impl RemoteSession {
             });
         }
         let scheme_ok = endpoint.starts_with("ws://") || endpoint.starts_with("wss://");
-        if !scheme_ok || !endpoint.ends_with("/vnc") {
+        // `/vnc` speaks raw RFB, `/vdsp` speaks the display protocol and
+        // carries RFB inside it; both end in the same viewer.
+        let path_ok = endpoint.ends_with("/vnc") || endpoint.ends_with("/vdsp");
+        if !scheme_ok || !path_ok {
             return Err(
-                "remote endpoint must be ws://host:port/vnc, wss://host/vnc or vnc://host[:port]"
+                "remote endpoint must be ws://host:port/vnc (or /vdsp), wss://host/vnc or vnc://host[:port]"
                     .into(),
             );
         }

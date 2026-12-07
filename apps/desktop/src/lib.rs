@@ -6,6 +6,7 @@ mod login_gui;
 mod platform;
 mod remote_client;
 mod theme;
+mod vdsp_client;
 
 use velink_core::{BrowserKind, BrowserLaunch, launch_local_browser};
 

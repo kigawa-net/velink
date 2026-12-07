@@ -63,7 +63,7 @@ pub struct Credentials {
     pub token_path: Option<std::path::PathBuf>,
 }
 
-fn rejected_message(status: u16) -> String {
+pub(crate) fn rejected_message(status: u16) -> String {
     format!(
         "server rejected the access token (HTTP {status}): the token is invalid or expired. \
          The saved login was discarded; run velink again to log in."
@@ -775,9 +775,18 @@ async fn protocol(
     requests: mpsc::Sender<Vec<u8>>,
 ) -> Result<()> {
     let (mut stream, transport) = tokio::io::duplex(256 * 1024);
-    let bridge = bridge(&url, credentials, transport);
     let viewer = serve(state, input, requests, &mut stream, None);
-    tokio::select! { result = bridge => result, result = viewer => result }
+    // The viewer is transport-agnostic: `/vnc` pipes raw RFB bytes and
+    // `/vdsp` negotiates the display protocol around them.
+    if crate::vdsp_client::is_vdsp(&url) {
+        tokio::select! {
+            result = crate::vdsp_client::bridge(&url, credentials, transport) => result,
+            result = viewer => result,
+        }
+    } else {
+        let bridge = bridge(&url, credentials, transport);
+        tokio::select! { result = bridge => result, result = viewer => result }
+    }
 }
 
 /// Serve a direct TCP VNC server (`vnc://host[:port]`) with an optional VNC

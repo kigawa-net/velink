@@ -233,7 +233,8 @@ pub enum ControlBody {
         max_height: u16,
         features: Vec<String>,
     },
-    /// Agent → client: the agreed codec and geometry.
+    /// Agent → client: the agreed codec and geometry. The runtime
+    /// generation is in the frame's stamp, as it is on every control frame.
     Welcome {
         version: u16,
         codec: Codec,
@@ -329,6 +330,14 @@ impl ControlMessage {
             _ => None,
         }
     }
+}
+
+/// Modifier bits carried by [`InputBody`]'s `modifiers` field.
+pub mod modifiers {
+    pub const SHIFT: u8 = 1 << 0;
+    pub const CONTROL: u8 = 1 << 1;
+    pub const ALT: u8 = 1 << 2;
+    pub const META: u8 = 1 << 3;
 }
 
 /// Input channel body: pointer, keyboard and focus.
