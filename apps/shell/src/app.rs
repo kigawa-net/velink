@@ -235,6 +235,10 @@ pub struct Shell {
     session: Option<BrowserSession>,
     textures: HashMap<u64, TextureEntry>,
     closed_tabs: HashSet<TabId>,
+    /// Tabs whose application is currently frozen (SS-04). The mark is
+    /// runtime-only: it never reaches stored titles, history or the session
+    /// file, and it moves with the tab across workspaces.
+    suspended_tabs: HashSet<TabId>,
     terminals: HashMap<TabId, TerminalState>,
     last_resize: HashMap<TabId, (u32, u32)>,
     window_tabs: HashMap<u64, TabId>,
@@ -332,6 +336,7 @@ impl Shell {
             session: None,
             textures: HashMap::new(),
             closed_tabs: closed,
+            suspended_tabs: HashSet::new(),
             terminals: HashMap::new(),
             last_resize: HashMap::new(),
             window_tabs: HashMap::new(),
@@ -731,6 +736,10 @@ impl Shell {
                 }
             }
         }
+        // Window tabs lost their processes with the session, so a stale
+        // frozen mark must go. Terminal PTYs are owned here and keep theirs.
+        self.suspended_tabs
+            .retain(|tab| self.terminals.contains_key(tab));
     }
 
     fn draw_settings(&mut self, ctx: &egui::Context) {
@@ -1118,6 +1127,7 @@ impl Shell {
             }
         }
         self.closed_tabs.remove(&tab_id);
+        self.suspended_tabs.remove(&tab_id);
         self.last_resize.remove(&tab_id);
         self.pending_launches.insert(tab_id, self.now + 30.0);
         self.activate_tab(tab_id);
@@ -1318,6 +1328,7 @@ impl Shell {
         }
         self.closed_tabs.remove(&tab_id);
         self.pending_launches.insert(tab_id, self.now + 30.0);
+        self.suspended_tabs.remove(&tab_id);
         self.activate_tab(tab_id);
         self.audit.log("host_relaunch", program);
         self.toast(format!("Starting {name}..."));
@@ -1479,6 +1490,7 @@ impl Shell {
             }
         }
         self.closed_tabs.remove(&tab_id);
+        self.suspended_tabs.remove(&tab_id);
         self.pending_launches.insert(tab_id, self.now + 30.0);
         self.activate_tab(tab_id);
         self.audit.log(
@@ -1584,6 +1596,7 @@ impl Shell {
         }
         self.last_resize.remove(&id);
         self.closed_tabs.remove(&id);
+        self.suspended_tabs.remove(&id);
         self.pending_launches.remove(&id);
         // Dropping the receiver makes the still-running connect thread's send
         // fail silently; the session is discarded with the tab.
@@ -1647,6 +1660,7 @@ impl Shell {
             *window_id = None;
             *surface_id = None;
             self.closed_tabs.insert(tab.id);
+            self.suspended_tabs.remove(&tab.id);
         }
         let id = tab.id;
         let inserted = self
@@ -1872,6 +1886,7 @@ impl Shell {
                     }
                     self.last_resize.remove(&tab);
                     self.closed_tabs.remove(&tab);
+                    self.suspended_tabs.remove(&tab);
                     self.pending_launches.remove(&tab);
                     self.window_tabs.retain(|_, bound| *bound != tab);
                 }
@@ -2175,6 +2190,11 @@ impl Shell {
     /// A window tab goes through the compositor, which knows the runtime
     /// handle; a local terminal owns its PTY in this process, so its tree is
     /// signalled directly.
+    /// Title as shown in the tab bar, palette and window chrome.
+    fn shown_title(&self, tab: &Tab) -> String {
+        display_title(&tab.title, self.suspended_tabs.contains(&tab.id))
+    }
+
     fn set_suspended(&mut self, suspend: bool) {
         let verb = if suspend { "Suspend" } else { "Resume" };
         let Some(tab) = self.focused else {
@@ -2196,6 +2216,7 @@ impl Shell {
             };
             match result {
                 Ok(()) => {
+                    Self::mark_suspended(&mut self.suspended_tabs, tab, suspend);
                     self.audit
                         .log("terminal_suspend", &format!("{tab:?} suspend={suspend}"));
                     self.toast(if suspend {
@@ -2223,6 +2244,7 @@ impl Shell {
         };
         match result {
             Ok(()) => {
+                Self::mark_suspended(&mut self.suspended_tabs, tab, suspend);
                 self.audit
                     .log("app_suspend", &format!("{window} suspend={suspend}"));
                 self.toast(if suspend {
@@ -2232,6 +2254,16 @@ impl Shell {
                 });
             }
             Err(error) => self.toast(format!("{verb} failed: {error}")),
+        }
+    }
+
+    /// Record or clear the frozen mark. Only successful suspend/resume calls
+    /// reach here, so the mark always reflects the real process state.
+    fn mark_suspended(suspended: &mut HashSet<TabId>, tab: TabId, suspend: bool) {
+        if suspend {
+            suspended.insert(tab);
+        } else {
+            suspended.remove(&tab);
         }
     }
 
@@ -3465,7 +3497,7 @@ impl Shell {
                 Some(PaneView {
                     tab_id: pane.tab_id,
                     rect: pane.rect,
-                    title: tab.title.clone(),
+                    title: self.shown_title(tab),
                     content,
                 })
             })
@@ -3888,7 +3920,7 @@ impl Shell {
             .active_browser()
             .tabs_in_order()
             .iter()
-            .map(|tab| (tab.id, tab.title.clone(), Some(tab.id) == self.focused))
+            .map(|tab| (tab.id, self.shown_title(tab), Some(tab.id) == self.focused))
             .collect();
         let mut pending: Option<Action> = None;
         let dragging = self.dragging_tab;
@@ -4200,7 +4232,7 @@ impl Shell {
             .active_browser()
             .tabs_in_order()
             .iter()
-            .map(|tab| (tab.title.clone(), Some(tab.id) == self.focused))
+            .map(|tab| (self.shown_title(tab), Some(tab.id) == self.focused))
             .collect();
         egui::Area::new(Id::new("velink-switcher"))
             .anchor(Align2::CENTER_TOP, [0.0, 64.0])
@@ -4255,12 +4287,12 @@ impl Shell {
             self.active_browser()
                 .tabs_in_order()
                 .iter()
-                .map(|tab| (tab.id, tab.title.clone(), Some(tab.id) == self.focused)),
+                .map(|tab| (tab.id, self.shown_title(tab), Some(tab.id) == self.focused)),
         ));
         let focused = self.focused.and_then(|id| {
             self.active_browser()
                 .tab(id)
-                .map(|tab| (id, tab.title.clone()))
+                .map(|tab| (id, self.shown_title(tab)))
         });
         items.extend(commands::move_tab_items(focused, workspaces.into_iter()));
         items.extend(commands::history_items(
@@ -4304,7 +4336,7 @@ impl Shell {
     fn update_window_title(&mut self, ctx: &egui::Context) {
         let title = self
             .focused_tab()
-            .map(|tab| format!("{} - Velink", tab.title))
+            .map(|tab| format!("{} - Velink", self.shown_title(tab)))
             .unwrap_or_else(|| "Velink".to_owned());
         if title != self.last_window_title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
@@ -4451,6 +4483,17 @@ fn external_window_id(tab: &Tab) -> Option<u64> {
             ..
         } => Some(id.0),
         _ => None,
+    }
+}
+
+/// Title as shown in the UI for a tab. A suspended tab keeps a mark so a
+/// frozen application is visible as frozen. Stored titles, history entries
+/// and the session file always keep the unmarked text.
+fn display_title(title: &str, suspended: bool) -> String {
+    if suspended {
+        format!("[paused] {title}")
+    } else {
+        title.to_owned()
     }
 }
 
@@ -5760,6 +5803,13 @@ fn draw_palette(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suspended_tabs_keep_a_visible_mark_off_the_stored_title() {
+        assert_eq!(display_title("Docs", false), "Docs");
+        assert_eq!(display_title("Docs", true), "[paused] Docs");
+        assert_eq!(display_title("", true), "[paused] ");
+    }
 
     fn window(id: u64, parent: Option<u64>) -> velink_ipc::WindowInfo {
         velink_ipc::WindowInfo {
