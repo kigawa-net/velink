@@ -505,6 +505,41 @@ fn browser_spawn_args(
     (args, envs)
 }
 
+/// Remove throwaway browser profiles whose owner is already gone (EB-04).
+/// A crashed or SIGKILLed compositor never runs cleanup, so its profiles
+/// would otherwise pile up in the temp directory. Only directories whose pid
+/// no longer exists under `/proc` are removed; a live pid (including pid
+/// reuse) is always kept, and failures are ignored.
+pub fn sweep_stale_profiles() {
+    sweep_stale_profiles_in(&std::env::temp_dir());
+}
+
+fn sweep_stale_profiles_in(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = text.strip_prefix("velink-browser-") else {
+            continue;
+        };
+        let Some(pid) = rest
+            .split('-')
+            .next()
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if std::fs::metadata(format!("/proc/{pid}")).is_ok() {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+}
+
 /// State shared by the Wayland event loop, the IPC server and launchers.
 pub struct Shared {
     table: Mutex<WindowTable>,
@@ -1636,6 +1671,37 @@ mod tests {
             shared.launches.lock().expect("launches").is_empty(),
             "no launch survives shutdown"
         );
+    }
+
+    #[test]
+    fn startup_sweep_removes_only_dead_profiles() {
+        let directory = tempfile::tempdir().unwrap();
+        // A pid that cannot exist.
+        let dead = directory.path().join("velink-browser-4294967295-7");
+        std::fs::create_dir_all(&dead).unwrap();
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let live = directory
+            .path()
+            .join(format!("velink-browser-{}-9", sleeper.id()));
+        std::fs::create_dir_all(&live).unwrap();
+        let other = directory.path().join("unrelated");
+        std::fs::create_dir_all(&other).unwrap();
+
+        sweep_stale_profiles_in(directory.path());
+
+        assert!(!dead.exists(), "the dead profile should be gone");
+        assert!(live.exists(), "the live profile must be kept");
+        assert!(other.exists(), "unrelated directories are untouched");
+
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+        let _ = std::fs::remove_dir_all(&live);
     }
 
     #[test]

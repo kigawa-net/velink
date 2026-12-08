@@ -28,6 +28,9 @@ fn main() -> io::Result<()> {
     }
 
     let shared = Arc::new(Shared::new());
+    // A previous compositor may have died without running cleanup (crash or
+    // SIGKILL), leaving its throwaway browser profiles behind.
+    wayland_compositor::windows::sweep_stale_profiles();
     let wayland = wayland_compositor::server::spawn(Arc::clone(&shared), display_name.as_deref())?;
 
     // Bind the IPC socket only after the display is ready, so a successful
