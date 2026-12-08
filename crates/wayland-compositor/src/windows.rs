@@ -470,10 +470,14 @@ pub struct Shared {
 }
 
 /// A launch request that produced a running application.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Started {
     provider: Provider,
     process: RuntimeProcess,
+    /// Browser profile directory created for this launch (`--profile` /
+    /// `--user-data-dir`). Removed when the process exits or the compositor
+    /// shuts down, so every tab does not leak a directory in `/tmp`.
+    profile: Option<std::path::PathBuf>,
 }
 
 /// Which runtime owns a launched application.
@@ -499,6 +503,14 @@ impl Drop for Shared {
         }
         if let Ok(mut containers) = self.containers.lock() {
             containers.stop_all();
+        }
+        if let Ok(launches) = self.launches.lock() {
+            Self::remove_profiles(
+                launches
+                    .values()
+                    .filter_map(|started| started.profile.clone())
+                    .collect(),
+            );
         }
     }
 }
@@ -583,11 +595,11 @@ impl Shared {
         // host display cannot absorb the launch and leave us without a window.
         let profile =
             std::env::temp_dir().join(format!("velink-browser-{}-{launch}", std::process::id()));
-        let profile = profile.to_string_lossy().into_owned();
-        let chromium_profile = format!("--user-data-dir={profile}");
+        let profile_arg = profile.to_string_lossy().into_owned();
+        let chromium_profile = format!("--user-data-dir={profile_arg}");
         let (mut args, envs): (Vec<&str>, Vec<(&str, &str)>) = match kind {
             BrowserKind::Firefox => (
-                vec!["--no-remote", "--profile", profile.as_str()],
+                vec!["--no-remote", "--profile", profile_arg.as_str()],
                 vec![
                     ("WAYLAND_DISPLAY", display.as_str()),
                     ("MOZ_ENABLE_WAYLAND", "1"),
@@ -628,7 +640,7 @@ impl Shared {
         let created = self.runtime.lock().expect("runtime provider").create(&spec);
         match created {
             Ok(process) => {
-                self.remember(launch, Provider::Native, process);
+                self.remember(launch, Provider::Native, process, Some(profile));
                 self.reap();
                 Ok(())
             }
@@ -643,12 +655,31 @@ impl Shared {
     }
 
     /// Remember which runtime process a launch produced, so the window it
-    /// binds to can be suspended later.
-    fn remember(&self, launch: u64, provider: Provider, process: RuntimeProcess) {
-        self.launches
-            .lock()
-            .expect("launches")
-            .insert(launch, Started { provider, process });
+    /// binds to can be suspended later. Browser launches also record their
+    /// throwaway profile directory for cleanup on exit.
+    fn remember(
+        &self,
+        launch: u64,
+        provider: Provider,
+        process: RuntimeProcess,
+        profile: Option<std::path::PathBuf>,
+    ) {
+        self.launches.lock().expect("launches").insert(
+            launch,
+            Started {
+                provider,
+                process,
+                profile,
+            },
+        );
+    }
+
+    /// Delete profile directories. Best effort: the browser owns its files
+    /// and a leftover is just disk waste, never a correctness issue.
+    fn remove_profiles(profiles: Vec<std::path::PathBuf>) {
+        for profile in profiles {
+            let _ = std::fs::remove_dir_all(&profile);
+        }
     }
 
     fn reap(&self) {
@@ -659,9 +690,11 @@ impl Shared {
         }
         // Drop handles whose process exited so a stale launch can never
         // signal an unrelated pid. The pending launch goes with them: a
-        // window must not bind to an application that already died.
+        // window must not bind to an application that already died. Their
+        // throwaway browser profiles go too, or every tab leaks a directory.
         let mut launches = self.launches.lock().expect("launches");
         let mut dead = Vec::new();
+        let mut profiles = Vec::new();
         launches.retain(|launch, started| {
             let exited = match started.provider {
                 Provider::Native => native.iter().any(|exit| exit.process == started.process),
@@ -671,15 +704,18 @@ impl Shared {
             };
             if exited {
                 dead.push(*launch);
+                profiles.extend(started.profile.clone());
             }
             !exited
         });
+        drop(launches);
         if !dead.is_empty() {
             let mut table = self.table.lock().expect("window table");
             for launch in dead {
                 table.cancel_launch(launch);
             }
         }
+        Self::remove_profiles(profiles);
     }
 
     pub fn list_windows(&self) -> Vec<WindowInfo> {
@@ -706,6 +742,17 @@ impl Shared {
         }
         if let Ok(mut containers) = self.containers.lock() {
             containers.stop_all();
+        }
+        // Stopped browsers never start again: their throwaway profiles are
+        // disk waste from here on.
+        if let Ok(mut launches) = self.launches.lock() {
+            Self::remove_profiles(
+                launches
+                    .values()
+                    .filter_map(|started| started.profile.clone())
+                    .collect(),
+            );
+            launches.clear();
         }
     }
 
@@ -742,7 +789,7 @@ impl Shared {
             .create(&spec);
         match created {
             Ok(process) => {
-                self.remember(launch, Provider::Container, process);
+                self.remember(launch, Provider::Container, process, None);
                 self.reap();
                 Ok(launch)
             }
@@ -795,7 +842,7 @@ impl Shared {
         let created = self.runtime.lock().expect("runtime provider").create(&spec);
         match created {
             Ok(process) => {
-                self.remember(launch, Provider::Native, process);
+                self.remember(launch, Provider::Native, process, None);
                 self.reap();
                 Ok(launch)
             }
@@ -854,7 +901,7 @@ impl Shared {
                     let created = self.runtime.lock().expect("runtime provider").create(&spec);
                     match created {
                         Ok(process) => {
-                            self.remember(launch, Provider::Native, process);
+                            self.remember(launch, Provider::Native, process, None);
                             self.reap();
                             Ok(launch)
                         }
@@ -920,7 +967,7 @@ impl Shared {
                     .create(&spec);
                 match created {
                     Ok(process) => {
-                        self.remember(launch, Provider::Container, process);
+                        self.remember(launch, Provider::Container, process, None);
                         self.reap();
                         Ok(launch)
                     }
@@ -1116,7 +1163,7 @@ impl Shared {
             .lock()
             .expect("launches")
             .get(&launch)
-            .copied()
+            .cloned()
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
@@ -1470,7 +1517,7 @@ mod tests {
         let window = shared.open_window();
 
         shared.suspend_window(window).unwrap();
-        let started = shared.launches.lock().expect("launches")[&launch];
+        let started = shared.launches.lock().expect("launches")[&launch].clone();
         wait_for_state(started.process.id, 'T');
 
         shared.resume_window(window).unwrap();
@@ -1488,6 +1535,75 @@ mod tests {
         assert!(error.to_string().contains("no application process"));
         let error = shared.resume_window(window).unwrap_err();
         assert!(error.to_string().contains("no application process"));
+    }
+
+    #[test]
+    fn reaping_an_exited_launch_removes_its_browser_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("velink-browser-test");
+        std::fs::create_dir_all(&profile).unwrap();
+
+        let shared = Shared::new();
+        shared.set_wayland_display("wayland-99");
+        // `true` exits immediately; attach a fake profile to its entry, the
+        // way `spawn_browser` attaches the real one.
+        let launch = shared.launch_host("quitter", "true", &[], &[]).unwrap();
+        shared
+            .launches
+            .lock()
+            .expect("launches")
+            .get_mut(&launch)
+            .expect("launch entry")
+            .profile = Some(profile.clone());
+
+        for _ in 0..200 {
+            shared.reap();
+            if !shared
+                .launches
+                .lock()
+                .expect("launches")
+                .contains_key(&launch)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !shared
+                .launches
+                .lock()
+                .expect("launches")
+                .contains_key(&launch),
+            "the exited launch should be reaped"
+        );
+        assert!(!profile.exists(), "the browser profile should be gone");
+    }
+
+    #[test]
+    fn shutdown_removes_leftover_browser_profiles() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("velink-browser-test");
+        std::fs::create_dir_all(&profile).unwrap();
+
+        let shared = Shared::new();
+        shared.set_wayland_display("wayland-99");
+        let launch = shared
+            .launch_host("sleeper", "sleep", &["30".to_owned()], &[])
+            .unwrap();
+        shared
+            .launches
+            .lock()
+            .expect("launches")
+            .get_mut(&launch)
+            .expect("launch entry")
+            .profile = Some(profile.clone());
+
+        shared.shutdown();
+        assert!(!profile.exists(), "the browser profile should be gone");
+        assert!(
+            shared.launches.lock().expect("launches").is_empty(),
+            "no launch survives shutdown"
+        );
     }
 
     #[test]
