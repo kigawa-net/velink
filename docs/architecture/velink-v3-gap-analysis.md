@@ -169,7 +169,7 @@ v3 の「各プロジェクトは独立、Velink で統合」という方針自�
 
 | 種類 | 構想 | 現状 |
 | --- | --- | --- |
-| Web アプリ | Browser Runtime | ✅ 外部ブラウザをタブ表示。起動ごとの使い捨てプロファイルはプロセス終了・compositor 終了時に削除する（EB-04） |
+| Web アプリ | Browser Runtime | ✅ 外部ブラウザをタブ表示。起動ごとの使い捨てプロファイルはプロセス終了・compositor 終了時に削除する（EB-04）。kill されたクライアントのウィンドウは一覧から消え、タブは閉扱い＋再起動可能になる（EB-12、`tests/client_crash.rs`） |
 | Linux GUI アプリ | OCI コンテナ | 🟡 ホスト直接起動（Wayland / XWayland）とコンテナ起動の配線・実機確認済み。隔離はコンテナ側 |
 | Linux CLI アプリ | OCI コンテナ | ✅ CLI のみの `local-container` アプリは、GUI と同じマウント・env・ネットワーク制限で `run -it` の Terminal タブになる（実機は Docker で確認） |
 | GPU アプリ | GPU 対応コンテナ | ⬜ |
