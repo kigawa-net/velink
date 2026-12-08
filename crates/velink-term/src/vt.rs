@@ -82,6 +82,8 @@ pub enum Op {
     DeleteChars(u16),
     /// Erase (blank) characters at the cursor column (ECH `CSI n X`).
     EraseChars(u16),
+    /// Repeat the preceding graphic character (REP `CSI n b`).
+    Repeat(u16),
     /// Scroll the scroll region up (SU `CSI n S`).
     ScrollUp(u16),
     /// Scroll the scroll region down (SD `CSI n T`).
@@ -504,6 +506,7 @@ impl Parser {
                     b'@' => Some(Op::InsertChars(csi_count(params, *seen))),
                     b'P' => Some(Op::DeleteChars(csi_count(params, *seen))),
                     b'X' => Some(Op::EraseChars(csi_count(params, *seen))),
+                    b'b' => Some(Op::Repeat(csi_count(params, *seen))),
                     b'S' => Some(Op::ScrollUp(csi_count(params, *seen))),
                     b'T' => Some(Op::ScrollDown(csi_count(params, *seen))),
                     b's' => Some(Op::SaveCursor),
@@ -1108,6 +1111,8 @@ mod tests {
         assert_eq!(parse(b"\x1b[4X"), vec![Op::EraseChars(4)]);
         assert_eq!(parse(b"\x1b[S"), vec![Op::ScrollUp(1)]);
         assert_eq!(parse(b"\x1b[2T"), vec![Op::ScrollDown(2)]);
+        assert_eq!(parse(b"\x1b[5b"), vec![Op::Repeat(5)]);
+        assert_eq!(parse(b"\x1b[b"), vec![Op::Repeat(1)]);
     }
 
     #[test]

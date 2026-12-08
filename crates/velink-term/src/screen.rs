@@ -105,6 +105,9 @@ pub struct Screen {
     /// Insert/replace mode (IRM 4). While set, printed characters push
     /// the rest of the line right instead of overwriting it.
     insert_mode: bool,
+    /// Last printed graphic character, for REP (`CSI b`). `None` until
+    /// the first print and after a full reset.
+    last_char: Option<char>,
     /// Tab stops by column (HTS / TBC). Defaults to every 8 columns.
     tab_stops: Vec<bool>,
     /// Mouse reporting mode (DECSET 1000/1002/1003).
@@ -151,6 +154,7 @@ impl Screen {
             autowrap: true,
             app_cursor_keys: false,
             insert_mode: false,
+            last_char: None,
             tab_stops: default_tab_stops(cols),
             mouse_mode: MouseMode::Off,
             mouse_sgr: false,
@@ -394,6 +398,15 @@ impl Screen {
             Op::InsertChars(count) => self.insert_chars(*count),
             Op::DeleteChars(count) => self.delete_chars(*count),
             Op::EraseChars(count) => self.erase_chars(*count),
+            Op::Repeat(count) => {
+                // Repeat the last printed character; a no-op when
+                // nothing was printed yet.
+                if let Some(ch) = self.last_char {
+                    for _ in 0..(*count).max(1) {
+                        self.put(ch);
+                    }
+                }
+            }
             Op::ScrollUp(count) => self.scroll_region_up(*count),
             Op::ScrollDown(count) => self.scroll_region_down(*count),
             Op::SaveCursor => self.saved_cursor = self.cursor,
@@ -608,6 +621,7 @@ impl Screen {
             };
         }
         self.cursor.col += width;
+        self.last_char = Some(ch);
     }
 
     fn newline(&mut self) {
@@ -722,6 +736,7 @@ impl Screen {
         self.autowrap = true;
         self.app_cursor_keys = false;
         self.insert_mode = false;
+        self.last_char = None;
         self.mouse_mode = MouseMode::Off;
         self.mouse_sgr = false;
         self.focus_report = false;
@@ -1379,6 +1394,22 @@ mod tests {
         assert_eq!(screen.line_text(4), Some("C".to_owned()));
         screen.apply(&Op::ScrollUp(1));
         assert_eq!(screen.scrollback_len(), 1);
+    }
+
+    #[test]
+    fn repeat_reprints_the_last_character() {
+        let mut screen = Screen::new(10, 2);
+        // Nothing printed yet: a no-op, never an error.
+        screen.apply(&Op::Repeat(3));
+        assert_eq!(screen.line_text(0), Some(String::new()));
+        // Repeats the last graphic char with the current attributes.
+        screen.apply_all(&Parser::new().feed(b"ab\x1b[3b"));
+        assert_eq!(screen.line_text(0), Some("abbbb".to_owned()));
+        assert_eq!(screen.cursor(), Cursor { row: 0, col: 5 });
+        // A fresh reset forgets the character.
+        screen.apply(&Op::Reset);
+        screen.apply(&Op::Repeat(2));
+        assert_eq!(screen.line_text(0), Some(String::new()));
     }
 
     #[test]
