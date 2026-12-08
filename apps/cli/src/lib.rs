@@ -11,7 +11,7 @@ use velink_env::{
 };
 use velink_runtime::container::cli_available;
 use velink_runtime::{
-    ContainerRuntime, LaunchSpec, LocalNativeRuntime, MountSpec, NetworkPolicy, RuntimeProvider,
+    ContainerRuntime, LaunchSpec, LocalNativeRuntime, MountSpec, RuntimeProvider,
 };
 
 #[derive(Debug, Parser)]
@@ -1684,21 +1684,7 @@ fn with_wayland(spec: LaunchSpec) -> LaunchSpec {
 /// Build the container launch described by an application manifest.
 fn container_spec(environment: &Environment, application: &str) -> Result<LaunchSpec, CliError> {
     let resolved = environment.resolve(application)?;
-    let image = resolved.image.clone().ok_or_else(|| {
-        CliError::Message(format!(
-            "{application}: image is not pinned; set spec.image.digest and run velink lock"
-        ))
-    })?;
-    let mut spec = LaunchSpec::oci(application, image, resolved.command.clone())
-        .with_read_only_root(resolved.read_only_root)
-        .with_network(match resolved.network.as_str() {
-            "restricted" => NetworkPolicy::None,
-            "bridge" => NetworkPolicy::Bridge,
-            _ => NetworkPolicy::Host,
-        });
-    for mount in &resolved.mounts {
-        spec = spec.with_mount(MountSpec::new(&mount.host, &mount.container));
-    }
+    let mut spec = LaunchSpec::from_resolved(&resolved)?;
     for (key, value) in environment.resolve_env(application)? {
         spec = spec.with_env(key, value);
     }

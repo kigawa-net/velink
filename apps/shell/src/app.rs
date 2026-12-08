@@ -35,7 +35,7 @@ use crate::settings::{self, Settings, Theme};
 use crate::shortcuts;
 use crate::theme;
 use crate::typing;
-use velink_runtime::{ContainerRuntime, LaunchSpec, MountSpec, NetworkPolicy};
+use velink_runtime::{ContainerRuntime, LaunchSpec};
 
 struct Toast {
     text: String,
@@ -5186,32 +5186,19 @@ fn environment_terminal_command(
             runtime.binary_name()
         ));
     }
-    terminal_argv(runtime, application, &resolved, &env).map(Some)
+    terminal_argv(runtime, &resolved, &env).map(Some)
 }
 
 /// `docker/podman run -it` command for a CLI application, sharing the same
 /// mounts, env, network policy and root filesystem rules as GUI containers.
 fn terminal_argv(
     runtime: &ContainerRuntime,
-    application: &str,
     resolved: &velink_env::ResolvedApp,
     env: &[(String, String)],
 ) -> Result<Vec<String>, String> {
-    let image = resolved
-        .image
-        .clone()
-        .ok_or_else(|| format!("{application}: image is not pinned"))?;
-    let mut spec = LaunchSpec::oci(application, image, resolved.command.clone())
-        .with_read_only_root(resolved.read_only_root)
-        .with_network(match resolved.network.as_str() {
-            "restricted" => NetworkPolicy::None,
-            "bridge" => NetworkPolicy::Bridge,
-            _ => NetworkPolicy::Host,
-        })
+    let mut spec = LaunchSpec::from_resolved(resolved)
+        .map_err(|error| error.to_string())?
         .with_env("TERM", "xterm-256color");
-    for mount in &resolved.mounts {
-        spec = spec.with_mount(MountSpec::new(mount.host.clone(), mount.container.clone()));
-    }
     for (key, value) in env {
         spec = spec.with_env(key, value);
     }
@@ -5971,11 +5958,14 @@ mod tests {
             }],
             read_only_root: true,
             network: "restricted".to_owned(),
+            clipboard: "ask".to_owned(),
+            microphone: "deny".to_owned(),
+            camera: "deny".to_owned(),
+            host_filesystem: "deny".to_owned(),
         };
         let runtime = ContainerRuntime::new(velink_runtime::ContainerConfig::new("podman"));
         let argv = terminal_argv(
             &runtime,
-            "shell",
             &resolved,
             &[("LANG".to_owned(), "C.UTF-8".to_owned())],
         )

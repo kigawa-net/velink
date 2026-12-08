@@ -7,8 +7,7 @@ use std::sync::{Arc, Mutex};
 use velink_core::BrowserKind;
 use velink_ipc::{Browser, Frame, FrameHeader, PixelFormat, WindowInfo};
 use velink_runtime::{
-    ContainerRuntime, LaunchSpec, LocalNativeRuntime, MountSpec, NetworkPolicy, RuntimeProcess,
-    RuntimeProvider,
+    ContainerRuntime, LaunchSpec, LocalNativeRuntime, MountSpec, RuntimeProcess, RuntimeProvider,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1000,23 +999,13 @@ impl Shared {
                 }
             }
             RuntimePlacement::LocalContainer => {
-                let Some(image) = resolved.image.clone() else {
-                    cancel();
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("{application}: image is not pinned"),
-                    ));
+                let mut spec = match LaunchSpec::from_resolved(&resolved) {
+                    Ok(spec) => spec,
+                    Err(error) => {
+                        cancel();
+                        return Err(io::Error::other(error.to_string()));
+                    }
                 };
-                let mut spec = LaunchSpec::oci(application, image, resolved.command.clone())
-                    .with_read_only_root(resolved.read_only_root)
-                    .with_network(match resolved.network.as_str() {
-                        "restricted" => NetworkPolicy::None,
-                        "bridge" => NetworkPolicy::Bridge,
-                        _ => NetworkPolicy::Host,
-                    });
-                for mount in &resolved.mounts {
-                    spec = spec.with_mount(MountSpec::new(&mount.host, &mount.container));
-                }
                 for (key, value) in &env {
                     spec = spec.with_env(key, value);
                 }

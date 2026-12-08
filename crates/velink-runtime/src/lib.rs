@@ -231,6 +231,46 @@ impl LaunchSpec {
         self.publish.push((host, container));
         self
     }
+
+    /// Build an OCI launch from a resolved application manifest (NA-16).
+    ///
+    /// The manifest is the single source of container permissions: network
+    /// policy, read-only root and mounts come from the declaration, and
+    /// device access (microphone/camera/host filesystem) must be `deny`.
+    /// Anything else is rejected instead of silently ignored, so a manifest
+    /// asking for devices fails closed with a clear error. Level 2
+    /// verification agrees: non-deny devices fail the reproducibility gate.
+    pub fn from_resolved(resolved: &velink_env::ResolvedApp) -> Result<Self, RuntimeError> {
+        for (field, value) in [
+            ("microphone", resolved.microphone.as_str()),
+            ("camera", resolved.camera.as_str()),
+            ("host filesystem", resolved.host_filesystem.as_str()),
+        ] {
+            if value != "deny" {
+                return Err(RuntimeError::InvalidRequest(format!(
+                    "{}: {field} access is not denied ({value}); refusing to launch",
+                    resolved.name
+                )));
+            }
+        }
+        let image = resolved.image.clone().ok_or_else(|| {
+            RuntimeError::InvalidRequest(format!(
+                "{}: image is not pinned; set spec.image.digest and run velink lock",
+                resolved.name
+            ))
+        })?;
+        let mut spec = LaunchSpec::oci(&resolved.name, image, resolved.command.clone())
+            .with_read_only_root(resolved.read_only_root)
+            .with_network(match resolved.network.as_str() {
+                "restricted" => NetworkPolicy::None,
+                "bridge" => NetworkPolicy::Bridge,
+                _ => NetworkPolicy::Host,
+            });
+        for mount in &resolved.mounts {
+            spec = spec.with_mount(MountSpec::new(&mount.host, &mount.container));
+        }
+        Ok(spec)
+    }
 }
 
 /// Opaque handle to a started application process.
@@ -607,6 +647,91 @@ mod tests {
         assert!(!capabilities.persistent_storage);
         assert!(!capabilities.snapshot);
         assert!(!capabilities.detach);
+    }
+
+    fn resolved_app(
+        network: &str,
+        microphone: &str,
+        camera: &str,
+        host_filesystem: &str,
+    ) -> velink_env::ResolvedApp {
+        velink_env::ResolvedApp {
+            name: "editor".to_owned(),
+            runtime: velink_env::RuntimePlacement::LocalContainer,
+            image: Some(
+                "example.com/editor@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                    .to_owned(),
+            ),
+            command: vec!["/bin/editor".to_owned()],
+            browser: None,
+            url: String::new(),
+            gui: None,
+            remote: None,
+            display: velink_env::DisplaySpec::default(),
+            mounts: vec![velink_env::MountPlan {
+                host: std::path::PathBuf::from("/tmp/work"),
+                container: "/workspace".to_owned(),
+            }],
+            read_only_root: true,
+            network: network.to_owned(),
+            clipboard: "ask".to_owned(),
+            microphone: microphone.to_owned(),
+            camera: camera.to_owned(),
+            host_filesystem: host_filesystem.to_owned(),
+        }
+    }
+
+    #[test]
+    fn from_resolved_carries_the_manifest_container_policy() {
+        let spec =
+            LaunchSpec::from_resolved(&resolved_app("restricted", "deny", "deny", "deny")).unwrap();
+        assert_eq!(spec.application, "editor");
+        assert_eq!(spec.network, NetworkPolicy::None);
+        assert!(spec.read_only_root);
+        assert!(spec.mounts.iter().any(|mount| {
+            mount.host == std::path::Path::new("/tmp/work")
+                && mount.container == std::path::Path::new("/workspace")
+        }));
+        assert!(matches!(spec.target, LaunchTarget::Oci { .. }));
+    }
+
+    #[test]
+    fn from_resolved_maps_bridge_networks() {
+        let spec =
+            LaunchSpec::from_resolved(&resolved_app("bridge", "deny", "deny", "deny")).unwrap();
+        assert_eq!(spec.network, NetworkPolicy::Bridge);
+    }
+
+    #[test]
+    fn from_resolved_rejects_device_access_instead_of_ignoring_it() {
+        for (microphone, camera, host_filesystem) in [
+            ("allow", "deny", "deny"),
+            ("deny", "allow", "deny"),
+            ("deny", "deny", "allow"),
+        ] {
+            let error = LaunchSpec::from_resolved(&resolved_app(
+                "restricted",
+                microphone,
+                camera,
+                host_filesystem,
+            ))
+            .unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("editor") && message.contains("is not denied"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_resolved_rejects_unpinned_images() {
+        let mut resolved = resolved_app("restricted", "deny", "deny", "deny");
+        resolved.image = None;
+        assert!(matches!(
+            LaunchSpec::from_resolved(&resolved),
+            Err(RuntimeError::InvalidRequest(_))
+        ));
     }
 
     #[test]

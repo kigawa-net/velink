@@ -133,6 +133,13 @@ pub struct ResolvedApp {
     pub mounts: Vec<MountPlan>,
     pub read_only_root: bool,
     pub network: String,
+    /// Clipboard policy from `spec.permissions.clipboard`.
+    pub clipboard: String,
+    /// Device access from `spec.permissions`. Launching requires `deny`;
+    /// anything else is rejected by `LaunchSpec::from_resolved` (NA-16).
+    pub microphone: String,
+    pub camera: String,
+    pub host_filesystem: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -921,6 +928,10 @@ impl Environment {
             mounts,
             read_only_root: spec.runtime.read_only_root_filesystem,
             network: spec.permissions.network.clone(),
+            clipboard: spec.permissions.clipboard.clone(),
+            microphone: spec.permissions.microphone.clone(),
+            camera: spec.permissions.camera.clone(),
+            host_filesystem: spec.permissions.host_filesystem.clone(),
         })
     }
 
