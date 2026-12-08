@@ -624,6 +624,15 @@ impl SelectionHandler for State {
         _seat: Seat<Self>,
     ) {
         if ty == SelectionTarget::Clipboard && source.is_some() {
+            // NA-16: a `deny` app must not push clipboard text to the host.
+            // Attribution is the focused window (the usual copy source).
+            let allowed = self
+                .focused_window
+                .map(|window| self.shared.clipboard_allowed(window))
+                .unwrap_or(true);
+            if !allowed {
+                return;
+            }
             // The seat data is updated after this callback; read it from the
             // compositor loop instead of blocking here.
             self.clipboard_dirty = true;
@@ -647,7 +656,17 @@ impl SelectionHandler for State {
         ) {
             return;
         }
-        let text = user_data.lock().expect("clipboard mutex").clone();
+        // NA-16: a `deny` paste target receives empty text, never the host
+        // clipboard.
+        let allowed = self
+            .focused_window
+            .map(|window| self.shared.clipboard_allowed(window))
+            .unwrap_or(true);
+        let text = if allowed {
+            user_data.lock().expect("clipboard mutex").clone()
+        } else {
+            String::new()
+        };
         let mut file = std::fs::File::from(fd);
         let _ = file.write_all(text.as_bytes());
     }
@@ -912,7 +931,16 @@ impl XwmHandler for State {
         ) {
             return;
         }
-        let text = self.clipboard.lock().expect("clipboard mutex").clone();
+        // NA-16: same deny rule as Wayland paste targets.
+        let allowed = self
+            .focused_window
+            .map(|window| self.shared.clipboard_allowed(window))
+            .unwrap_or(true);
+        let text = if allowed {
+            self.clipboard.lock().expect("clipboard mutex").clone()
+        } else {
+            String::new()
+        };
         let mut file = std::fs::File::from(fd);
         let _ = file.write_all(text.as_bytes());
     }
@@ -920,6 +948,14 @@ impl XwmHandler for State {
     /// An X11 client owns the clipboard now: read it and hand it to the host.
     fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
         if selection != SelectionTarget::Clipboard {
+            return;
+        }
+        // NA-16: a `deny` app must not push clipboard text to the host.
+        let allowed = self
+            .focused_window
+            .map(|window| self.shared.clipboard_allowed(window))
+            .unwrap_or(true);
+        if !allowed {
             return;
         }
         let mime = mime_types

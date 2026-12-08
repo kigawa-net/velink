@@ -298,7 +298,7 @@ compositor 側の `Shared` Drop も最終手段として停止する。
 | MicroVM | ⬜ | 無し |
 | ホスト FS 制限 | ⬜ | ブラウザは通常のホームディレクトリにアクセス可能 |
 | ネットワークポリシー | 🟡 | `LaunchSpec::from_resolved` が Manifest の `network` を CLI・compositor・shell ターミナルの3経路で同一に適用（restricted→none / bridge / host）。宣言と実行の対応は一本化済み |
-| デバイス許可 | 🟡 | マイク・カメラ・ホスト FS は `deny` 以外を起動時に拒否（黙って無視しない）。コンテナ自体がデバイスを渡さないため既定 deny が実効。ホスト実行（ブラウザ・host GUI）の隔離は未対応 |
+| デバイス許可 | 🟡 | マイク・カメラ・ホスト FS は `deny` 以外を起動時に拒否（黙って無視しない）。コンテナ自体がデバイスを渡さないため既定 deny が実効。クリップボードは `deny` のウィンドウをフォーカス基準で双方向遮断（Wayland/X11 共通）。`ask` はプロンプト UI まで従来通りブリッジ。ホスト実行（ブラウザ・host GUI）の隔離は未対応 |
 | 認証 | 🟡 | `wss://` の Remote のみ OIDC。ローカルは無し |
 | 認可 | 🟡 | Remote の `X-Forwarded-User` 許可リストのみ |
 | Secret Store | 🟡 | ワークスペースの `.velink/secrets.json`（0600）に保存し、`valueFrom.secret` で名前参照（SE-08 / EC-12）。`velink secret set/list/rm`。OS 資格情報ストアや OpenBao は未対応 |
