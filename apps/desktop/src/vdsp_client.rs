@@ -679,4 +679,40 @@ mod tests {
             modifiers::SHIFT | modifiers::ALT | modifiers::META
         );
     }
+
+    #[test]
+    fn everything_the_viewer_sends_is_understood_by_the_agent() {
+        // The viewer mapping and the agent keysym table are in different
+        // crates; this roundtrip keeps them from drifting apart.
+        use velink_vdsp::rfb;
+        let cases = [
+            (Key::A, false, 0),
+            (Key::A, true, modifiers::SHIFT),
+            (Key::Z, false, 0),
+            (Key::Key1, false, 0),
+            (Key::Key1, true, modifiers::SHIFT),
+            (Key::Key0, true, modifiers::SHIFT),
+            (Key::Minus, false, 0),
+            (Key::Minus, true, modifiers::SHIFT),
+            (Key::Slash, true, modifiers::SHIFT),
+            (Key::Space, false, 0),
+            (Key::Enter, false, 0),
+            (Key::Escape, false, 0),
+            (Key::Left, false, 0),
+            (Key::F1, false, 0),
+            (Key::F12, false, 0),
+        ];
+        for (key, shift, mods) in cases {
+            let (name, code, text) = key_to_semantic(key, shift)
+                .unwrap_or_else(|| panic!("{key:?} (shift={shift}) must map"));
+            assert!(
+                rfb::keysym(&name, &code, mods, text.as_deref()).is_some(),
+                "{key:?} (shift={shift}) produced ({name}, {code}, {text:?}) the agent rejects"
+            );
+        }
+        // A control chord carries no text; the physical code still resolves.
+        let (name, code, text) = key_to_semantic(Key::A, false).unwrap();
+        assert_eq!(text, Some("a".to_owned()));
+        assert!(rfb::keysym(&name, &code, modifiers::CONTROL, None).is_some());
+    }
 }
