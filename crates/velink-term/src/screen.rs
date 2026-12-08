@@ -333,6 +333,8 @@ impl Screen {
         match op {
             Op::Text(ch) => self.put(*ch),
             Op::Newline => self.newline(),
+            Op::Index => self.linefeed(false),
+            Op::ReverseIndex => self.reverse_index(),
             Op::CarriageReturn => self.cursor.col = 0,
             Op::Backspace => self.cursor.col = self.cursor.col.saturating_sub(1),
             Op::Tab => self.tab_forward(1),
@@ -609,6 +611,13 @@ impl Screen {
     }
 
     fn newline(&mut self) {
+        self.linefeed(true);
+    }
+
+    /// Move down, scrolling at the region bottom. With `reset_col` the
+    /// cursor also returns to column 0 (newline); without it the column
+    /// is kept (index).
+    fn linefeed(&mut self, reset_col: bool) {
         if self.cursor.row == self.scroll_bottom {
             // At the bottom of the scroll region: scroll it. A
             // sub-region moves only its own lines.
@@ -622,7 +631,19 @@ impl Screen {
         } else {
             self.cursor.row += 1;
         }
-        self.cursor.col = 0;
+        if reset_col {
+            self.cursor.col = 0;
+        }
+    }
+
+    /// Reverse index: move up, scrolling the region down when already
+    /// at its top. Column is unchanged.
+    fn reverse_index(&mut self) {
+        if self.cursor.row == self.scroll_top {
+            self.scroll_region_down(1);
+        } else {
+            self.cursor.row = self.cursor.row.saturating_sub(1);
+        }
     }
 
     /// Set the DECSTBM scroll region from 1-based line numbers (`0`
@@ -1420,6 +1441,42 @@ mod tests {
         screen.apply_all(&Parser::new().feed(b"\x1b[r"));
         screen.apply_all(&Parser::new().feed(b"\n"));
         assert_eq!(screen.scrollback_len(), 0);
+    }
+
+    #[test]
+    fn index_keeps_column_and_scrolls_at_region_bottom() {
+        let mut screen = Screen::new(10, 3);
+        // IND moves down but keeps the column, unlike a newline.
+        screen.apply_all(&Parser::new().feed(b"\x1b[5Ghello\x1bD"));
+        assert_eq!(screen.cursor(), Cursor { row: 1, col: 9 });
+        // At the bottom it scrolls like a newline.
+        screen.apply_all(&Parser::new().feed(b"\x1b[3;3H\x1bD"));
+        assert_eq!(screen.cursor(), Cursor { row: 2, col: 2 });
+        assert_eq!(screen.scrollback_len(), 1);
+    }
+
+    #[test]
+    fn reverse_index_moves_up_or_scrolls_region_down() {
+        let mut screen = Screen::new(4, 5);
+        for row in 0..5 {
+            screen.apply(&Op::CursorPosition {
+                row: row as u16,
+                col: 0,
+            });
+            screen.apply(&Op::Text(char::from_digit(row as u32, 10).unwrap()));
+        }
+        // Region = lines 2-4 (1-based). RI at its top scrolls the
+        // region down; the column is unchanged.
+        screen.apply_all(&Parser::new().feed(b"\x1b[2;4r\x1b[2;3H\x1bM"));
+        assert_eq!(screen.cursor(), Cursor { row: 1, col: 2 });
+        assert_eq!(screen.line_text(0), Some("0".to_owned()));
+        assert_eq!(screen.line_text(1), Some(String::new()));
+        assert_eq!(screen.line_text(2), Some("1".to_owned()));
+        assert_eq!(screen.line_text(4), Some("4".to_owned()));
+        assert_eq!(screen.scrollback_len(), 0);
+        // Away from the top it just moves up.
+        screen.apply_all(&Parser::new().feed(b"\x1b[3;3H\x1bM"));
+        assert_eq!(screen.cursor(), Cursor { row: 1, col: 2 });
     }
 
     #[test]

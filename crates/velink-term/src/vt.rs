@@ -25,6 +25,12 @@ pub enum Op {
     Text(char),
     /// Line feed: cursor down, scrolling if needed.
     Newline,
+    /// Index (`ESC D`): move down like [`Op::Newline`] but keep the
+    /// column. Scrolls at the region bottom.
+    Index,
+    /// Reverse index (`ESC M`): move up, scrolling the region down
+    /// when already at its top. Column is unchanged.
+    ReverseIndex,
     /// Carriage return: cursor to column 0.
     CarriageReturn,
     Backspace,
@@ -207,6 +213,10 @@ impl Parser {
                     self.flush_utf8(ops);
                     self.shift_out = false;
                 }
+                // C1 controls with ESC equivalents: IND, NEL, RI.
+                0x84 => ops.push(Op::Index),
+                0x85 => ops.push(Op::Newline),
+                0x8d => ops.push(Op::ReverseIndex),
                 0x00..=0x1f => {}
                 0x7f => {}
                 _ => self.feed_utf8(byte, ops),
@@ -232,8 +242,19 @@ impl Parser {
                     };
                 }
                 b'M' => {
-                    // Reverse index: treat as cursor up.
-                    ops.push(Op::CursorUp(1));
+                    // Reverse index: up, or scroll the region down
+                    // at its top. Column is unchanged.
+                    ops.push(Op::ReverseIndex);
+                    self.state = State::Ground;
+                }
+                b'D' => {
+                    // Index: down like a newline but keep the column.
+                    ops.push(Op::Index);
+                    self.state = State::Ground;
+                }
+                b'E' => {
+                    // NEL: next line, same as a newline.
+                    ops.push(Op::Newline);
                     self.state = State::Ground;
                 }
                 b'H' => {
@@ -1064,6 +1085,17 @@ mod tests {
         assert_eq!(parse(b"\x1b[u"), vec![Op::RestoreCursor]);
         // Same bytes, spelled out explicitly.
         assert_eq!(parse(&[0x1b, b'[', b'u']), vec![Op::RestoreCursor]);
+    }
+
+    #[test]
+    fn index_and_reverse_index_parse() {
+        // IND, RI and NEL, plus their single-byte C1 forms.
+        assert_eq!(parse(b"\x1bD"), vec![Op::Index]);
+        assert_eq!(parse(b"\x1bM"), vec![Op::ReverseIndex]);
+        assert_eq!(parse(b"\x1bE"), vec![Op::Newline]);
+        assert_eq!(parse(&[0x84]), vec![Op::Index]);
+        assert_eq!(parse(&[0x85]), vec![Op::Newline]);
+        assert_eq!(parse(&[0x8d]), vec![Op::ReverseIndex]);
     }
 
     #[test]
