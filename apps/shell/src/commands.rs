@@ -18,6 +18,7 @@ pub enum Action {
     },
     OpenBrowser(BrowserKind),
     OpenPrivateBrowser(BrowserKind),
+    OpenKioskBrowser(BrowserKind),
     PromptHostApp,
     OpenHostApp {
         program: String,
@@ -180,6 +181,16 @@ pub fn static_items() -> Vec<PaletteItem> {
             "Open Private in Chromium",
             "incognito",
             Action::OpenPrivateBrowser(BrowserKind::Chromium),
+        ),
+        PaletteItem::new(
+            "Open Kiosk in Firefox",
+            "chromeless fullscreen",
+            Action::OpenKioskBrowser(BrowserKind::Firefox),
+        ),
+        PaletteItem::new(
+            "Open Kiosk in Chromium",
+            "chromeless fullscreen",
+            Action::OpenKioskBrowser(BrowserKind::Chromium),
         ),
         PaletteItem::new(
             "Open Host App",
@@ -517,6 +528,22 @@ mod tests {
         assert_eq!(resume.label, "Resume Focused App");
         // Detach keeps running, suspend freezes: they are different actions.
         assert_ne!(suspend.action, resume.action);
+    }
+
+    #[test]
+    fn kiosk_entries_are_offered_for_both_browsers() {
+        let items = static_items();
+        for (browser, label) in [
+            (BrowserKind::Firefox, "Open Kiosk in Firefox"),
+            (BrowserKind::Chromium, "Open Kiosk in Chromium"),
+        ] {
+            let found = items
+                .iter()
+                .find(|item| item.action == Action::OpenKioskBrowser(browser))
+                .unwrap_or_else(|| panic!("a kiosk entry for {label}"));
+            assert_eq!(found.label, label);
+            assert_eq!(found.detail, "chromeless fullscreen");
+        }
     }
 
     #[test]

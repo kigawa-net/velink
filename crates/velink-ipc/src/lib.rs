@@ -167,6 +167,9 @@ pub enum Request {
         /// Open a private/incognito window.
         #[serde(default)]
         private: bool,
+        /// Open a chromeless fullscreen (kiosk) window (EB-11).
+        #[serde(default)]
+        kiosk: bool,
     },
     /// Start an OCI application from a pinned image. The image must carry a
     /// `repository@sha256:<hex>` digest; the compositor rejects anything else.
@@ -418,19 +421,31 @@ impl Client {
     }
 
     pub fn launch(&mut self, browser: Browser, url: &str) -> io::Result<u64> {
-        self.launch_with(browser, url, false)
+        self.launch_with(browser, url, false, false)
     }
 
     /// Start a private/incognito window on the virtual display.
     pub fn launch_private(&mut self, browser: Browser, url: &str) -> io::Result<u64> {
-        self.launch_with(browser, url, true)
+        self.launch_with(browser, url, true, false)
     }
 
-    fn launch_with(&mut self, browser: Browser, url: &str, private: bool) -> io::Result<u64> {
+    /// Start a chromeless fullscreen (kiosk) window on the virtual display.
+    pub fn launch_kiosk(&mut self, browser: Browser, url: &str) -> io::Result<u64> {
+        self.launch_with(browser, url, false, true)
+    }
+
+    fn launch_with(
+        &mut self,
+        browser: Browser,
+        url: &str,
+        private: bool,
+        kiosk: bool,
+    ) -> io::Result<u64> {
         match self.request(&Request::Launch {
             browser,
             url: url.to_owned(),
             private,
+            kiosk,
         })? {
             Response::Launched { launch } => Ok(launch),
             Response::Error { message } => Err(io::Error::other(message)),
@@ -675,6 +690,7 @@ mod tests {
             browser: Browser::Firefox,
             url: "https://example.com".into(),
             private: false,
+            kiosk: false,
         };
         let mut bytes = Vec::new();
         write_message(&mut bytes, &request, &[]).unwrap();
@@ -700,11 +716,39 @@ mod tests {
     }
 
     #[test]
+    fn kiosk_launches_round_trip() {
+        let request = Request::Launch {
+            browser: Browser::Firefox,
+            url: "https://example.com".into(),
+            private: false,
+            kiosk: true,
+        };
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, &request, &[]).unwrap();
+        let (decoded, payload): (Request, Vec<u8>) = read_message(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(decoded, request);
+        assert!(payload.is_empty());
+        // Senders that predate the kiosk flag still decode: it defaults off.
+        let legacy = r#"{"type":"launch","browser":"firefox","url":"https://example.com"}"#;
+        let decoded: Request = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            decoded,
+            Request::Launch {
+                browser: Browser::Firefox,
+                url: "https://example.com".into(),
+                private: false,
+                kiosk: false,
+            }
+        );
+    }
+
+    #[test]
     fn private_launches_round_trip() {
         let request = Request::Launch {
             browser: Browser::Chromium,
             url: "about:blank".into(),
             private: true,
+            kiosk: false,
         };
         let mut bytes = Vec::new();
         write_message(&mut bytes, &request, &[]).unwrap();

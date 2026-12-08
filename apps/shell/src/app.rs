@@ -1125,7 +1125,7 @@ impl Shell {
         self.chrome_hold_until = self.now + 1.2;
     }
 
-    fn open_browser(&mut self, kind: BrowserKind, private: bool) {
+    fn open_browser(&mut self, kind: BrowserKind, private: bool, kiosk: bool) {
         if self.session.is_none() {
             match BrowserSession::start(&self.settings) {
                 Ok(session) => self.session = Some(session),
@@ -1151,7 +1151,9 @@ impl Shell {
             .as_mut()
             .expect("session was created above")
             .client();
-        let launched = if private {
+        let launched = if kiosk {
+            client.launch_kiosk(browser, &url)
+        } else if private {
             client.launch_private(browser, &url)
         } else {
             client.launch(browser, &url)
@@ -1164,16 +1166,21 @@ impl Shell {
                 return;
             }
         };
-        let title = if private {
+        let title = if kiosk {
+            format!("{} Kiosk: starting", browser_name(kind))
+        } else if private {
             format!("{} Private: starting", browser_name(kind))
         } else {
             format!("{}: starting", browser_name(kind))
         };
         // Private tabs keep `about:blank` as their rendered address so the
         // requested URL is not written to the session file. History is not
-        // recorded either.
+        // recorded either. Kiosk tabs are presentation surfaces: the URL is
+        // kept for relaunch, but history stays out as well.
         let tab = self.add_external_tab(launch, None, url.clone(), title, Some(kind), None, None);
-        if private {
+        if kiosk {
+            self.audit.log("browser_launch_kiosk", browser_name(kind));
+        } else if private {
             self.audit.log("browser_launch_private", browser_name(kind));
         } else {
             self.audit
@@ -1182,7 +1189,9 @@ impl Shell {
         }
         self.pending_launches.insert(tab, self.now + 30.0);
         self.activate_tab(tab);
-        if private {
+        if kiosk {
+            self.toast(format!("Starting kiosk {}...", browser_name(kind)));
+        } else if private {
             self.toast(format!("Starting private {}...", browser_name(kind)));
         } else {
             self.toast(format!("Starting {}...", browser_name(kind)));
@@ -2003,8 +2012,9 @@ impl Shell {
                 self.open_terminal(None);
                 self.chrome_hold_until = self.now + 1.2;
             }
-            Action::OpenBrowser(kind) => self.open_browser(kind, false),
-            Action::OpenPrivateBrowser(kind) => self.open_browser(kind, true),
+            Action::OpenBrowser(kind) => self.open_browser(kind, false, false),
+            Action::OpenPrivateBrowser(kind) => self.open_browser(kind, true, false),
+            Action::OpenKioskBrowser(kind) => self.open_browser(kind, false, true),
             Action::PromptHostApp => {
                 self.palette = Some(Palette::host_app());
                 self.chrome_open = true;
@@ -2017,7 +2027,7 @@ impl Shell {
                     .active()
                     .and_then(|workspace| workspace.preferred_browser)
                     .unwrap_or(BrowserKind::Chromium);
-                self.open_browser(kind, false);
+                self.open_browser(kind, false, false);
             }
             Action::SetWorkspaceBrowser(kind) => {
                 if let Some(workspace) = self.workspaces.active_mut() {

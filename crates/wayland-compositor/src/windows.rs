@@ -453,6 +453,58 @@ fn wayland_socket(display: &str) -> Option<std::path::PathBuf> {
     socket.exists().then_some(socket)
 }
 
+/// Command line and environment for a browser on the virtual display.
+/// Extracted so the kiosk/private flag wiring is unit-testable without
+/// spawning a real browser.
+fn browser_spawn_args(
+    kind: BrowserKind,
+    profile: &str,
+    display: &str,
+    private: bool,
+    kiosk: bool,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let chromium_profile = format!("--user-data-dir={profile}");
+    let (mut args, envs): (Vec<String>, Vec<(String, String)>) = match kind {
+        BrowserKind::Firefox => (
+            vec![
+                "--no-remote".to_owned(),
+                "--profile".to_owned(),
+                profile.to_owned(),
+            ],
+            vec![
+                ("WAYLAND_DISPLAY".to_owned(), display.to_owned()),
+                ("MOZ_ENABLE_WAYLAND".to_owned(), "1".to_owned()),
+                ("GDK_BACKEND".to_owned(), "wayland".to_owned()),
+            ],
+        ),
+        BrowserKind::Chromium => (
+            vec![
+                "--ozone-platform=wayland".to_owned(),
+                "--enable-features=UseOzonePlatform".to_owned(),
+                "--disable-gpu".to_owned(),
+                "--no-first-run".to_owned(),
+                "--no-default-browser-check".to_owned(),
+                chromium_profile,
+            ],
+            vec![("WAYLAND_DISPLAY".to_owned(), display.to_owned())],
+        ),
+    };
+    if private {
+        args.push(
+            match kind {
+                BrowserKind::Firefox => "--private-window",
+                BrowserKind::Chromium => "--incognito",
+            }
+            .to_owned(),
+        );
+    }
+    if kiosk {
+        // Both engines spell chromeless fullscreen `--kiosk`.
+        args.push("--kiosk".to_owned());
+    }
+    (args, envs)
+}
+
 /// State shared by the Wayland event loop, the IPC server and launchers.
 pub struct Shared {
     table: Mutex<WindowTable>,
@@ -548,12 +600,18 @@ impl Shared {
     }
 
     /// Start a browser on the virtual display. Returns the launch request ID.
-    pub fn launch(&self, browser: Browser, url: &str, private: bool) -> io::Result<u64> {
+    pub fn launch(
+        &self,
+        browser: Browser,
+        url: &str,
+        private: bool,
+        kiosk: bool,
+    ) -> io::Result<u64> {
         let launch = {
             let mut table = self.table.lock().expect("window table");
             table.request_launch()
         };
-        self.spawn_browser(launch, browser, url, private, &[])?;
+        self.spawn_browser(launch, browser, url, private, kiosk, &[])?;
         Ok(launch)
     }
 
@@ -566,6 +624,7 @@ impl Shared {
         browser: Browser,
         url: &str,
         private: bool,
+        kiosk: bool,
         extra_env: &[(String, String)],
     ) -> io::Result<()> {
         let url = url.trim();
@@ -596,34 +655,7 @@ impl Shared {
         let profile =
             std::env::temp_dir().join(format!("velink-browser-{}-{launch}", std::process::id()));
         let profile_arg = profile.to_string_lossy().into_owned();
-        let chromium_profile = format!("--user-data-dir={profile_arg}");
-        let (mut args, envs): (Vec<&str>, Vec<(&str, &str)>) = match kind {
-            BrowserKind::Firefox => (
-                vec!["--no-remote", "--profile", profile_arg.as_str()],
-                vec![
-                    ("WAYLAND_DISPLAY", display.as_str()),
-                    ("MOZ_ENABLE_WAYLAND", "1"),
-                    ("GDK_BACKEND", "wayland"),
-                ],
-            ),
-            BrowserKind::Chromium => (
-                vec![
-                    "--ozone-platform=wayland",
-                    "--enable-features=UseOzonePlatform",
-                    "--disable-gpu",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    chromium_profile.as_str(),
-                ],
-                vec![("WAYLAND_DISPLAY", display.as_str())],
-            ),
-        };
-        if private {
-            args.push(match kind {
-                BrowserKind::Firefox => "--private-window",
-                BrowserKind::Chromium => "--incognito",
-            });
-        }
+        let (args, envs) = browser_spawn_args(kind, &profile_arg, &display, private, kiosk);
         let mut spec = LaunchSpec::browser(kind, url);
         for (key, value) in envs {
             spec = spec.with_env(key, value);
@@ -634,8 +666,8 @@ impl Shared {
             }
             spec = spec.with_env(key, value);
         }
-        for arg in &args {
-            spec = spec.with_arg(*arg);
+        for arg in args {
+            spec = spec.with_arg(arg);
         }
         let created = self.runtime.lock().expect("runtime provider").create(&spec);
         match created {
@@ -922,7 +954,7 @@ impl Shared {
                             ));
                         }
                     };
-                    self.spawn_browser(launch, browser, &resolved.url, false, &env)?;
+                    self.spawn_browser(launch, browser, &resolved.url, false, false, &env)?;
                     Ok(launch)
                 } else {
                     cancel();
@@ -1604,6 +1636,45 @@ mod tests {
             shared.launches.lock().expect("launches").is_empty(),
             "no launch survives shutdown"
         );
+    }
+
+    #[test]
+    fn browser_args_carry_private_and_kiosk_flags() {
+        let (args, envs) =
+            browser_spawn_args(BrowserKind::Firefox, "/tmp/p", "wayland-9", false, false);
+        assert!(args.contains(&"--no-remote".to_owned()));
+        assert!(args.contains(&"--profile".to_owned()));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "--kiosk" || arg == "--private-window")
+        );
+        assert!(
+            envs.iter()
+                .any(|(key, value)| key == "WAYLAND_DISPLAY" && value == "wayland-9")
+        );
+
+        let (args, _) = browser_spawn_args(BrowserKind::Firefox, "/tmp/p", "wayland-9", true, true);
+        assert!(args.contains(&"--private-window".to_owned()));
+        assert!(args.contains(&"--kiosk".to_owned()));
+
+        let (args, envs) =
+            browser_spawn_args(BrowserKind::Chromium, "/tmp/p", "wayland-9", false, true);
+        assert!(!args.contains(&"--incognito".to_owned()));
+        assert!(args.contains(&"--kiosk".to_owned()));
+        assert!(
+            args.iter()
+                .any(|arg| arg.starts_with("--user-data-dir=/tmp/p"))
+        );
+        assert!(
+            envs.iter()
+                .any(|(key, value)| key == "WAYLAND_DISPLAY" && value == "wayland-9")
+        );
+
+        let (args, _) =
+            browser_spawn_args(BrowserKind::Chromium, "/tmp/p", "wayland-9", true, false);
+        assert!(args.contains(&"--incognito".to_owned()));
+        assert!(!args.iter().any(|arg| arg == "--kiosk"));
     }
 
     #[test]

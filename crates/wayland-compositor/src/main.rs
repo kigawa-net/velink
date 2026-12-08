@@ -157,7 +157,8 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> 
                 browser,
                 url,
                 private,
-            } => match shared.launch(browser, &url, private) {
+                kiosk,
+            } => match shared.launch(browser, &url, private, kiosk) {
                 Ok(launch) => Response::Launched { launch },
                 Err(error) => Response::Error {
                     message: error.to_string(),

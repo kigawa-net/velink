@@ -69,6 +69,10 @@ Workspace ごとに既定ブラウザを設定できます。Command Palette の
 Command Palette の **Open Private in Firefox / Chromium** でプライベートウィンドウを
 開きます。タブの URL は `about:blank` として扱い、閲覧履歴には記録しません。
 
+Command Palette の **Open Kiosk in Firefox / Chromium** でクロームレス全画面
+（`--kiosk`）のウィンドウを開きます（EB-11）。フォーカス中の URL を表示し、
+履歴には記録しません。閉じた後は通常タブとして開き直せます。
+
 Command Palette の **Open Host App** から、ホストの Wayland GUI アプリを
 プログラム名と引数で起動できます（例: `weston-terminal --font-size=12`）。
 引用符とバックスラッシュに対応します。コンテナ隔離はないため信頼済みアプリ専用です。
