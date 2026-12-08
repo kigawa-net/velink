@@ -170,12 +170,15 @@ exkes の GUI Session に乗る。
 - **agent → client**: VNC サーバから読んだバイト列を 1 フレームの Video に包む。
   最初のフレームだけ `keyframe|discontinuity` を立てる。RFB のハンドシェイクも
   ここで通る（VDSP は RFB の上にある層であって、置き換えない）。
-- **client → agent**: viewer の RFB 入力バイト列を **binary フレームとしてそのまま中継**する。
-  semantic な `Input` フレームは agent 側で既に解釈でき、`velink-vdsp::rfb` が
-  keysym 変換まで持つ。クライアントを semantic に載せ替えるのはクライアント側の
-  変更だけで済む（`InputBody` に中継用の変種は作らない）。
+- **client → agent**: viewer は semantic な `Input` フレームを送る
+  （`vdsp_client::display_semantic` が minifb のキー／ポインタを `InputBody` に
+  変え、`bridge_semantic` が live の epoch で stamp して text 送信）。
+  RFB ハンドシェイクの応答だけは従来どおり binary で通す（viewer の RFB
+  デコーダは変えない）。agent 側の解釈は `velink-vdsp::relay` が既に持つ。
+  binary 中継（`bridge`＋`on_viewer_bytes`）は旧 agent との互換のために残す。
 - **入力の解放**: `Focus{focused:false}` で agent は押下中のキーとボタンを全部解放する。
-  フォーカス喪失でキーが押しっぱなしになるのを防ぐ。
+  フォーカス喪失でキーが押しっぱなしになるのを防ぐ。client はフォーカス変化で
+  必ず `Focus` を送り、`focus_epoch` を進める（`ClientRelay::focus`）。
 - **権威の分離**: §3 の表どおり。`Welcome` の stamp が connection epoch と
   runtime generation を伝える。
 

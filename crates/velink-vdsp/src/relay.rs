@@ -393,7 +393,24 @@ impl ClientRelay {
         Ok(frame.payload.clone())
     }
 
+    /// Stamp an input body with this connection's epochs.
+    pub fn input(&mut self, body: InputBody) -> InputMessage {
+        self.session.input(body)
+    }
+
+    /// Stamp a focus handover, advancing the focus epoch first.
+    ///
+    /// Focus is the one epoch the client owns: the agent adopts whatever we
+    /// send, so every handover must move the epoch forward.
+    pub fn focus(&mut self, focused: bool) -> InputMessage {
+        self.session.advance_focus();
+        self.session.input(InputBody::Focus { focused })
+    }
+
     /// RFB bytes the viewer wrote: relayed to the agent untouched.
+    ///
+    /// Kept for the phase-1 binary path; semantic clients use
+    /// [`ClientRelay::input`] instead.
     pub fn on_viewer_bytes(&self, bytes: &[u8]) -> Vec<u8> {
         bytes.to_vec()
     }
@@ -638,6 +655,22 @@ mod tests {
         let (agent, _client) = connected_pair();
         let rfb = crate::rfb::pointer_event(crate::rfb::BUTTON_RIGHT, 5, 6);
         assert_eq!(agent.on_client_binary(&rfb), rfb.to_vec());
+    }
+
+    #[test]
+    fn the_client_stamps_input_and_advances_focus_itself() {
+        let (_agent, mut client) = connected_pair();
+        let before = client.session().epochs.focus_epoch;
+        let message = client.input(InputBody::PointerMove { x: 1.0, y: 2.0 });
+        // Plain input does not move the focus epoch.
+        assert_eq!(message.stamp.focus_epoch, before);
+        assert_eq!(client.session().epochs.focus_epoch, before);
+
+        let lost = client.focus(false);
+        assert_eq!(lost.stamp.focus_epoch, before + 1);
+        assert_eq!(client.session().epochs.focus_epoch, before + 1);
+        let gained = client.focus(true);
+        assert_eq!(gained.stamp.focus_epoch, before + 2);
     }
 
     #[test]
