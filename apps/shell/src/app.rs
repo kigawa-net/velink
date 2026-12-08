@@ -3657,6 +3657,15 @@ impl Shell {
                     let reply = text_area_size_reply(state.screen.rows(), state.screen.cols());
                     let _ = state.write(reply.as_bytes());
                 }
+                // DECRQM: report each queried mode state so tmux and
+                // full-screen applications stop probing.
+                for op in &ops {
+                    if let velink_term::Op::RequestModeReport { private, mode } = op {
+                        let state_value = state.screen.mode_report_state(*private, *mode);
+                        let reply = mode_state_reply(*private, *mode, state_value);
+                        let _ = state.write(reply.as_bytes());
+                    }
+                }
                 if let Some(title) = state.screen.title() {
                     titles.push((id, title.to_owned()));
                 }
@@ -4523,6 +4532,17 @@ fn cursor_rect(at: egui::Pos2, char_width: f32, row_height: f32, shape: TermCurs
             Rect::from_min_size(pos2(at.x, at.y + row_height - 2.0), vec2(char_width, 2.0))
         }
         TermCursorShape::Bar => Rect::from_min_size(at, vec2(2.0, row_height)),
+    }
+}
+
+/// Reply to a mode query (DECRPM): `CSI ? Pm ; state $ y` for DEC
+/// private modes, `CSI Pm ; state $ y` for ANSI ones. `state` is 1 set,
+/// 2 reset, 0 not recognized.
+fn mode_state_reply(private: bool, mode: u16, state: u8) -> String {
+    if private {
+        format!("\x1b[?{mode};{state}$y")
+    } else {
+        format!("\x1b[{mode};{state}$y")
     }
 }
 
@@ -6304,6 +6324,14 @@ mod tests {
     fn device_attributes_replies_identify_the_terminal() {
         assert_eq!(device_attributes_reply(false), "\x1b[?6c");
         assert_eq!(device_attributes_reply(true), "\x1b[>0;10;1c");
+    }
+
+    #[test]
+    fn mode_state_replies_carry_state_and_scope() {
+        assert_eq!(mode_state_reply(true, 25, 1), "\x1b[?25;1$y");
+        assert_eq!(mode_state_reply(true, 2004, 2), "\x1b[?2004;2$y");
+        assert_eq!(mode_state_reply(true, 47, 0), "\x1b[?47;0$y");
+        assert_eq!(mode_state_reply(false, 4, 1), "\x1b[4;1$y");
     }
 
     #[test]

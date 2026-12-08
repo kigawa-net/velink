@@ -220,6 +220,33 @@ impl Screen {
         self.insert_mode
     }
 
+    /// DECRPM state for a mode: 1 set, 2 reset, 0 not recognized here.
+    /// Only the modes this screen tracks report 1 or 2.
+    pub fn mode_report_state(&self, private: bool, mode: u16) -> u8 {
+        let set = |on: bool| if on { 1 } else { 2 };
+        if private {
+            match mode {
+                1 => set(self.app_cursor_keys),
+                6 => set(self.origin_mode),
+                7 => set(self.autowrap),
+                25 => set(self.cursor_visible),
+                1000 => set(self.mouse_mode == MouseMode::Press),
+                1002 => set(self.mouse_mode == MouseMode::Drag),
+                1003 => set(self.mouse_mode == MouseMode::Motion),
+                1004 => set(self.focus_report),
+                1006 => set(self.mouse_sgr),
+                1047 | 1049 => set(self.use_alt),
+                2004 => set(self.bracketed_paste),
+                _ => 0,
+            }
+        } else {
+            match mode {
+                4 => set(self.insert_mode),
+                _ => 0,
+            }
+        }
+    }
+
     /// Lines currently scrolled up from the live view. 0 follows output.
     pub fn scroll_offset(&self) -> usize {
         self.scroll_offset
@@ -377,9 +404,10 @@ impl Screen {
             // Clipboard writes leave no screen state; the shell acts on
             // them straight from the op stream.
             Op::SetClipboard(_) => {}
-            // Device attribute queries are answered by the shell.
+            // Queries are answered by the shell straight from the op
+            // stream; they leave no screen state.
             Op::RequestDeviceAttributes { .. } => {}
-            Op::RequestStatusReport | Op::RequestTextAreaSize => {}
+            Op::RequestStatusReport | Op::RequestTextAreaSize | Op::RequestModeReport { .. } => {}
             Op::SetCursorVisible(visible) => self.cursor_visible = *visible,
             Op::SetCursorStyle(style) => {
                 self.cursor_shape = match style {
@@ -1435,6 +1463,32 @@ mod tests {
         screen.apply_all(&Parser::new().feed(b"\x1b[?1004h"));
         screen.apply(&Op::Reset);
         assert!(!screen.focus_report());
+    }
+
+    #[test]
+    fn mode_report_states_follow_the_tracked_modes() {
+        let mut screen = Screen::new(10, 2);
+        // Defaults: cursor and wrap set, everything else reset.
+        assert_eq!(screen.mode_report_state(true, 25), 1);
+        assert_eq!(screen.mode_report_state(true, 7), 1);
+        assert_eq!(screen.mode_report_state(true, 2004), 2);
+        assert_eq!(screen.mode_report_state(true, 1000), 2);
+        assert_eq!(screen.mode_report_state(false, 4), 2);
+        // Untracked modes are not recognized.
+        assert_eq!(screen.mode_report_state(true, 47), 0);
+        assert_eq!(screen.mode_report_state(false, 20), 0);
+        // Enabling modes flips them to set.
+        screen.apply_all(&Parser::new().feed(b"\x1b[?1000h\x1b[?2004h\x1b[4h"));
+        assert_eq!(screen.mode_report_state(true, 1000), 1);
+        assert_eq!(screen.mode_report_state(true, 1002), 2);
+        assert_eq!(screen.mode_report_state(true, 2004), 1);
+        assert_eq!(screen.mode_report_state(false, 4), 1);
+        // Alternate screen and origin mode report too.
+        screen.apply_all(&Parser::new().feed(b"\x1b[?1049h\x1b[?6h"));
+        assert_eq!(screen.mode_report_state(true, 1049), 1);
+        assert_eq!(screen.mode_report_state(true, 6), 1);
+        screen.apply_all(&Parser::new().feed(b"\x1b[?1049l"));
+        assert_eq!(screen.mode_report_state(true, 1049), 2);
     }
 
     #[test]

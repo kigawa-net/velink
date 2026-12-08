@@ -109,6 +109,13 @@ pub enum Op {
     /// Text area size in characters (`CSI 18 t`). The shell answers with
     /// `CSI 8 ; rows ; cols t`.
     RequestTextAreaSize,
+    /// Ask for a mode state (DECRQM `CSI ? Pm $ p`, or `CSI Pm $ p` for
+    /// ANSI modes). The shell answers with DECRPM
+    /// (`CSI ? Pm ; state $ y`).
+    RequestModeReport {
+        private: bool,
+        mode: u16,
+    },
     /// DEC private mode set (`CSI ? ... h`). Only 1047/1048/1049
     /// (alternate screen) and 25 (cursor) are acted on; the rest are ignored.
     DecSet(Vec<u16>),
@@ -128,6 +135,8 @@ enum State {
         /// First private-marker byte (`?`, `>`, ...), if any. Only `?`
         /// (DEC private modes) is acted on.
         private: Option<u8>,
+        /// Whether a `$` intermediate byte was seen (DECRQM/DECRPM).
+        dollar: bool,
     },
     /// Operating system command (`ESC ] ... BEL` or `ESC ] ... ESC \`).
     /// Accumulates raw bytes; invalid UTF-8 becomes U+FFFD on termination.
@@ -209,6 +218,7 @@ impl Parser {
                         current: 0,
                         seen: false,
                         private: None,
+                        dollar: false,
                     };
                 }
                 b']' => {
@@ -414,13 +424,14 @@ impl Parser {
     }
 
     fn feed_csi(&mut self, byte: u8, ops: &mut Vec<Op>) {
-        let (params, current, seen, private) = match &mut self.state {
+        let (params, current, seen, private, dollar) = match &mut self.state {
             State::Csi {
                 params,
                 current,
                 seen,
                 private,
-            } => (params, current, seen, private),
+                dollar,
+            } => (params, current, seen, private, dollar),
             _ => unreachable!(),
         };
         match byte {
@@ -435,7 +446,10 @@ impl Parser {
                 *current = 0;
                 *seen = false;
             }
-            b'?' | b'>' | b'!' | b'$' | b'\'' | b'"' | b' ' => {
+            b'$' => {
+                *dollar = true;
+            }
+            b'?' | b'>' | b'!' | b'\'' | b'"' | b' ' => {
                 // Private prefixes and intermediates: remember the first
                 // marker (`?` selects DEC private modes) and keep going.
                 if private.is_none() {
@@ -497,6 +511,25 @@ impl Parser {
                         && (params.first().is_none_or(|value| *value == 0)) =>
                     {
                         Some(Op::RequestDeviceAttributes { secondary: false })
+                    }
+                    // DECRQM: report one mode state; several at once
+                    // are left unanswered.
+                    b'p' if *dollar => {
+                        let mut modes = std::mem::take(params);
+                        if !*seen {
+                            modes.clear();
+                        }
+                        match (private, modes.as_slice()) {
+                            (Some(b'?'), [mode]) => Some(Op::RequestModeReport {
+                                private: true,
+                                mode: *mode,
+                            }),
+                            (None, [mode]) => Some(Op::RequestModeReport {
+                                private: false,
+                                mode: *mode,
+                            }),
+                            _ => None,
+                        }
                     }
                     b'r' => Some(Op::SetScrollRegion {
                         // A bare `CSI r` arrives as `[0]`; both zero
@@ -995,6 +1028,31 @@ mod tests {
         assert!(parse(b"\x1b[16t").is_empty());
         assert!(parse(b"\x1b[8;24;80t").is_empty());
         assert!(parse(b"\x1b[18;1t").is_empty());
+    }
+
+    #[test]
+    fn mode_report_queries_parse() {
+        // DECRQM for DEC private and ANSI modes.
+        assert_eq!(
+            parse(b"\x1b[?25$p"),
+            vec![Op::RequestModeReport {
+                private: true,
+                mode: 25
+            }]
+        );
+        assert_eq!(
+            parse(b"\x1b[4$p"),
+            vec![Op::RequestModeReport {
+                private: false,
+                mode: 4
+            }]
+        );
+        // Several modes at once, a missing mode, and a `$` without a
+        // private marker on a private final byte stay unanswered.
+        assert!(parse(b"\x1b[?25;7$p").is_empty());
+        assert!(parse(b"\x1b[?$p").is_empty());
+        assert!(parse(b"\x1b[$p").is_empty());
+        assert!(parse(b"\x1b[?25p").is_empty());
     }
 
     #[test]
