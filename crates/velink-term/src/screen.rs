@@ -88,8 +88,10 @@ pub struct Screen {
     scrollback_limit: usize,
     /// Lines scrolled up from the live view. 0 means following the bottom.
     scroll_offset: usize,
-    /// Last window title from OSC 0/2. None until the application sets one.
+    /// Last window title from OSC 0/1/2. None until the application sets one.
     title: Option<String>,
+    /// Saved titles from `CSI 22 t`. `CSI 23 t` restores the newest.
+    title_stack: Vec<String>,
     /// Bracketed paste mode (DEC 2004). When the application enables it,
     /// pasted text is wrapped in `ESC [ 200 ~` ... `ESC [ 201 ~`.
     bracketed_paste: bool,
@@ -148,6 +150,7 @@ impl Screen {
             scrollback_limit: 1000,
             scroll_offset: 0,
             title: None,
+            title_stack: Vec::new(),
             bracketed_paste: false,
             cursor_visible: true,
             cursor_shape: CursorShape::Block,
@@ -416,6 +419,16 @@ impl Screen {
             Op::SetInsertMode(insert) => self.insert_mode = *insert,
             Op::SetAttributes(attrs) => self.attrs = *attrs,
             Op::SetTitle(title) => self.title = Some(title.clone()),
+            // Push the current title (empty when unset) and restore the
+            // newest one; a pop past empty leaves the title alone.
+            Op::PushTitle => self
+                .title_stack
+                .push(self.title.clone().unwrap_or_default()),
+            Op::PopTitle => {
+                if let Some(title) = self.title_stack.pop() {
+                    self.title = Some(title);
+                }
+            }
             // Clipboard writes leave no screen state; the shell acts on
             // them straight from the op stream.
             Op::SetClipboard(_) => {}
@@ -730,6 +743,7 @@ impl Screen {
         self.scroll_bottom = rows - 1;
         self.tab_stops = default_tab_stops(cols);
         self.title = None;
+        self.title_stack.clear();
         self.bracketed_paste = false;
         self.cursor_visible = true;
         self.cursor_shape = CursorShape::Block;
@@ -1297,6 +1311,36 @@ mod tests {
         assert_eq!(screen.title(), Some("top - 80x24"));
         // Grid content is unaffected by the title sequence.
         assert_eq!(screen.visible_text(0), Some(String::new()));
+        // The icon label renames the tab too.
+        let screen = run("\x1b]1;icon name\x07", 10, 2);
+        assert_eq!(screen.title(), Some("icon name"));
+    }
+
+    #[test]
+    fn title_stack_pushes_and_pops() {
+        let mut screen = Screen::new(10, 2);
+        // Popping an empty stack leaves the title alone.
+        screen.apply(&Op::PopTitle);
+        assert_eq!(screen.title(), None);
+        // Push, rename twice, then unwind back to the start.
+        screen.apply_all(&Parser::new().feed(b"\x1b]2;one\x07"));
+        screen.apply(&Op::PushTitle);
+        screen.apply_all(&Parser::new().feed(b"\x1b]2;two\x07"));
+        screen.apply(&Op::PushTitle);
+        screen.apply_all(&Parser::new().feed(b"\x1b]2;three\x07"));
+        assert_eq!(screen.title(), Some("three"));
+        screen.apply(&Op::PopTitle);
+        assert_eq!(screen.title(), Some("two"));
+        screen.apply(&Op::PopTitle);
+        assert_eq!(screen.title(), Some("one"));
+        // Empty again: pops are no-ops.
+        screen.apply(&Op::PopTitle);
+        assert_eq!(screen.title(), Some("one"));
+        // A full reset drops the stack with everything else.
+        screen.apply(&Op::PushTitle);
+        screen.apply(&Op::Reset);
+        screen.apply(&Op::PopTitle);
+        assert_eq!(screen.title(), None);
     }
 
     #[test]

@@ -117,6 +117,10 @@ pub enum Op {
     /// Text area size in characters (`CSI 18 t`). The shell answers with
     /// `CSI 8 ; rows ; cols t`.
     RequestTextAreaSize,
+    /// Push the window title (`CSI 22 t`).
+    PushTitle,
+    /// Pop the window title (`CSI 23 t`).
+    PopTitle,
     /// Ask for a mode state (DECRQM `CSI ? Pm $ p`, or `CSI Pm $ p` for
     /// ANSI modes). The shell answers with DECRPM
     /// (`CSI ? Pm ; state $ y`).
@@ -372,15 +376,15 @@ impl Parser {
         }
     }
 
-    /// Turn a terminated OSC payload into an op. 0 (icon and title) and
-    /// 2 (title) rename the tab; 52 writes the clipboard. Everything
-    /// else is ignored.
+    /// Turn a terminated OSC payload into an op. 0 (icon and title),
+    /// 1 (icon) and 2 (title) rename the tab; 52 writes the clipboard.
+    /// Everything else is ignored.
     fn emit_osc(buf: Vec<u8>, ops: &mut Vec<Op>) {
         let Some(semi) = buf.iter().position(|byte| *byte == b';') else {
             return;
         };
         let code = &buf[..semi];
-        if code == b"0" || code == b"2" {
+        if code == b"0" || code == b"1" || code == b"2" {
             ops.push(Op::SetTitle(
                 String::from_utf8_lossy(&buf[semi + 1..]).into_owned(),
             ));
@@ -526,6 +530,21 @@ impl Parser {
                     // Window manipulation: only the bare text area size
                     // in characters (`CSI 18 t`) is answered.
                     b't' if params.len() == 1 && params[0] == 18 => Some(Op::RequestTextAreaSize),
+                    // Title stack: `CSI 22 t` pushes, `CSI 23 t` pops.
+                    // A second parameter of 0 (icon and title) is the
+                    // only other form acted on.
+                    b't' if params.first() == Some(&22)
+                        && params.get(1).is_none_or(|value| *value == 0)
+                        && params.len() <= 2 =>
+                    {
+                        Some(Op::PushTitle)
+                    }
+                    b't' if params.first() == Some(&23)
+                        && params.get(1).is_none_or(|value| *value == 0)
+                        && params.len() <= 2 =>
+                    {
+                        Some(Op::PopTitle)
+                    }
                     // DA1 (`CSI c` / `CSI 0 c`) and DA2 (`CSI > c`): the
                     // shell replies with what this terminal is.
                     b'c' if *private == Some(b'>') => {
@@ -1052,6 +1071,18 @@ mod tests {
         assert!(parse(b"\x1b[16t").is_empty());
         assert!(parse(b"\x1b[8;24;80t").is_empty());
         assert!(parse(b"\x1b[18;1t").is_empty());
+    }
+
+    #[test]
+    fn title_stack_push_and_pop_parse() {
+        assert_eq!(parse(b"\x1b[22t"), vec![Op::PushTitle]);
+        assert_eq!(parse(b"\x1b[23t"), vec![Op::PopTitle]);
+        assert_eq!(parse(b"\x1b[22;0t"), vec![Op::PushTitle]);
+        assert_eq!(parse(b"\x1b[23;0t"), vec![Op::PopTitle]);
+        // Icon-only stacks and other forms stay unanswered.
+        assert!(parse(b"\x1b[22;1t").is_empty());
+        assert!(parse(b"\x1b[23;2t").is_empty());
+        assert!(parse(b"\x1b[22;0;1t").is_empty());
     }
 
     #[test]
