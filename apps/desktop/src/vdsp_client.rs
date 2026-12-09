@@ -27,7 +27,9 @@ use tokio_tungstenite::tungstenite::{
     http::{HeaderValue, header::AUTHORIZATION},
 };
 use velink_core::remote::{RemoteSession, VncConnectionState};
-use velink_vdsp::{ClientRelay, ControlMessage, FeedbackBody, InputBody, VideoFrame, modifiers};
+use velink_vdsp::{
+    ClientRelay, ControlMessage, FeedbackBody, InputBody, StreamStats, VideoFrame, modifiers,
+};
 
 use crate::remote_client::{Credentials, rejected_message};
 
@@ -203,8 +205,25 @@ pub async fn bridge(
 
     let mut buffer = vec![0u8; 64 * 1024];
     let mut awaiting_welcome = true;
+    let mut stats = StreamStats::new();
+    let mut stats_surface = 0u32;
+    let mut stats_tick = tokio::time::interval(std::time::Duration::from_secs(2));
     loop {
         let count = tokio::select! {
+            _ = stats_tick.tick() => {
+                if let Some(snapshot) =
+                    stats.snapshot_and_reset(std::time::Instant::now())
+                {
+                    let report = client.feedback(FeedbackBody::Stats {
+                        surface: stats_surface,
+                        fps: snapshot.fps,
+                        bitrate_bps: snapshot.bitrate_bps,
+                        dropped: snapshot.dropped,
+                    });
+                    sink.send(Message::Text(report.to_json()?.into())).await?;
+                }
+                continue;
+            }
             count = read.read(&mut buffer) => count?,
             message = source.next() => {
                 match message {
@@ -212,6 +231,17 @@ pub async fn bridge(
                         let frame = VideoFrame::decode(&bytes)?;
                         let payload = client.on_video(&frame)?;
                         write.write_all(&payload).await?;
+                        if frame.surface != stats_surface {
+                            // A rebuilt display restarts the stream: old
+                            // rates describe a surface that no longer exists.
+                            stats_surface = frame.surface;
+                            stats = StreamStats::new();
+                        }
+                        stats.observe(
+                            frame.frame_id,
+                            frame.payload.len(),
+                            std::time::Instant::now(),
+                        );
                         // Tell the agent the frame landed; a future adaptive
                         // bitrate reads these instead of flying blind.
                         let ack = client.feedback(FeedbackBody::FrameAcked {
@@ -286,8 +316,24 @@ pub async fn bridge_semantic(
 
     let mut buffer = vec![0u8; 64 * 1024];
     let mut awaiting_welcome = true;
+    let mut stats = StreamStats::new();
+    let mut stats_surface = 0u32;
+    let mut stats_tick = tokio::time::interval(std::time::Duration::from_secs(2));
     loop {
         tokio::select! {
+            _ = stats_tick.tick() => {
+                if let Some(snapshot) =
+                    stats.snapshot_and_reset(std::time::Instant::now())
+                {
+                    let report = client.feedback(FeedbackBody::Stats {
+                        surface: stats_surface,
+                        fps: snapshot.fps,
+                        bitrate_bps: snapshot.bitrate_bps,
+                        dropped: snapshot.dropped,
+                    });
+                    sink.send(Message::Text(report.to_json()?.into())).await?;
+                }
+            }
             result = read.read(&mut buffer) => {
                 let count: usize = result?;
                 if count == 0 {
@@ -312,6 +358,17 @@ pub async fn bridge_semantic(
                         let frame = VideoFrame::decode(&bytes)?;
                         let payload = client.on_video(&frame)?;
                         write.write_all(&payload).await?;
+                        if frame.surface != stats_surface {
+                            // A rebuilt display restarts the stream: old
+                            // rates describe a surface that no longer exists.
+                            stats_surface = frame.surface;
+                            stats = StreamStats::new();
+                        }
+                        stats.observe(
+                            frame.frame_id,
+                            frame.payload.len(),
+                            std::time::Instant::now(),
+                        );
                         // Tell the agent the frame landed; a future adaptive
                         // bitrate reads these instead of flying blind.
                         let ack = client.feedback(FeedbackBody::FrameAcked {
