@@ -154,6 +154,23 @@ Phase 1 で「リモートアプリの GUI をタブで開く」が **exkes を�
 Phase 2 で transport と認証だけを差し替え、epoch と state machine はそのままで
 exkes の GUI Session に乗る。
 
+### Phase 1 の使い方
+
+サーバーは `/vnc` の隣に `/vdsp` を出す（同じ single-session スロットと
+allowlist、デプロイ手順は `docs/remote-desktop.md` と同じ）:
+
+```sh
+velink-desktop remote ws://127.0.0.1:8080/vdsp
+```
+
+viewer の見た目と RFB デコーダは `/vnc` と同じ。違うのは入力の経路だけ:
+
+- キー／ポインタ／スクロールは semantic な `Input` として送られる。
+  US 配列以外・IME・クリップボード同期は `/vnc` と同じく未対応。
+- ウィンドウのフォーカスを失うと agent 側の押下状態が全部解放される。
+  戻したときは続きから操作できる（再接続ではない）。
+- video 受領ごとに `FrameAcked` が返る。体感は変わらない。
+
 ## 7. 認証（Phase 2 の契約）
 
 - 接続は exkes が発行する**短命・単回使用の Connection Grant** を最初の control
