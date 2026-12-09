@@ -122,6 +122,10 @@ pub struct Screen {
     /// Origin mode (DECOM ?6): cursor addressing is relative to the top
     /// of the scroll region and cannot leave it.
     origin_mode: bool,
+    /// Synchronized output (DEC 2026). The shell draws every frame
+    /// atomically, so this is tracked (and reported) but needs no
+    /// extra rendering work.
+    sync_updates: bool,
     /// Palette overrides from `OSC 4` (`None` means the built-in color).
     palette: [Option<[u8; 3]>; 256],
     /// Default foreground override from `OSC 10`.
@@ -169,6 +173,7 @@ impl Screen {
             mouse_sgr: false,
             focus_report: false,
             origin_mode: false,
+            sync_updates: false,
             palette: [None; 256],
             default_fg: None,
             default_bg: None,
@@ -231,6 +236,11 @@ impl Screen {
         self.focus_report
     }
 
+    /// Whether synchronized output is active (DEC 2026).
+    pub fn sync_updates(&self) -> bool {
+        self.sync_updates
+    }
+
     /// Mouse reporting mode the application asked for.
     pub fn mouse_mode(&self) -> MouseMode {
         self.mouse_mode
@@ -268,6 +278,7 @@ impl Screen {
                 1006 => set(self.mouse_sgr),
                 1047 | 1049 => set(self.use_alt),
                 2004 => set(self.bracketed_paste),
+                2026 => set(self.sync_updates),
                 _ => 0,
             }
         } else {
@@ -499,6 +510,7 @@ impl Screen {
                 // Bracketed paste: the shell wraps pasted text so
                 // applications can tell it apart from typed input.
                 2004 => self.bracketed_paste = true,
+                2026 => self.sync_updates = true,
                 25 => self.cursor_visible = true,
                 7 => self.autowrap = true,
                 1 => self.app_cursor_keys = true,
@@ -529,6 +541,7 @@ impl Screen {
                 1049 => self.exit_alt(true),
                 1048 => self.cursor = self.saved_cursor,
                 2004 => self.bracketed_paste = false,
+                2026 => self.sync_updates = false,
                 25 => self.cursor_visible = false,
                 7 => self.autowrap = false,
                 1 => self.app_cursor_keys = false,
@@ -788,6 +801,7 @@ impl Screen {
         self.mouse_sgr = false;
         self.focus_report = false;
         self.origin_mode = false;
+        self.sync_updates = false;
         self.palette = [None; 256];
         self.default_fg = None;
         self.default_bg = None;
@@ -1652,6 +1666,24 @@ mod tests {
         screen.apply_all(&Parser::new().feed(b"\x1b[?1004h"));
         screen.apply(&Op::Reset);
         assert!(!screen.focus_report());
+    }
+
+    #[test]
+    fn sync_output_mode_is_tracked_and_reported() {
+        let mut screen = Screen::new(10, 2);
+        assert!(!screen.sync_updates());
+        assert_eq!(screen.mode_report_state(true, 2026), 2);
+        screen.apply_all(&Parser::new().feed(b"\x1b[?2026h"));
+        assert!(screen.sync_updates());
+        assert_eq!(screen.mode_report_state(true, 2026), 1);
+        screen.apply_all(&Parser::new().feed(b"\x1b[?2026l"));
+        assert!(!screen.sync_updates());
+        assert_eq!(screen.mode_report_state(true, 2026), 2);
+        // A full reset drops the flag too.
+        screen.apply_all(&Parser::new().feed(b"\x1b[?2026h"));
+        screen.apply(&Op::Reset);
+        assert!(!screen.sync_updates());
+        assert_eq!(screen.mode_report_state(true, 2026), 2);
     }
 
     #[test]

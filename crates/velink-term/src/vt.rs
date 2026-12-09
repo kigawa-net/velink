@@ -186,6 +186,11 @@ enum State {
     },
     /// Saw `ESC #`: the next byte completes a DEC function (`ESC # 8`).
     Sharp,
+    /// Inside DCS/APC/SOS/PM: bytes are consumed until `ST`.
+    Ignore,
+    /// Saw `ESC` inside an ignored sequence: either the `ST` terminator
+    /// follows or the sequence is aborted and the byte is reinterpreted.
+    IgnoreEnd,
 }
 
 /// Incremental byte parser. Keeps incomplete sequences across `feed` calls.
@@ -259,6 +264,13 @@ impl Parser {
                 b']' => {
                     self.state = State::Osc { buf: Vec::new() };
                 }
+                b'P' | b'X' | b'^' | b'_' => {
+                    // DCS, SOS, PM and APC: consumed and ignored, so a
+                    // graphics or query payload never leaks as text.
+                    // Only the ST terminator matters, not the content.
+                    self.flush_utf8(ops);
+                    self.state = State::Ignore;
+                }
                 b'(' | b')' => {
                     // Charset designation: the next byte names the set.
                     self.flush_utf8(ops);
@@ -318,6 +330,8 @@ impl Parser {
             State::Csi { .. } => self.feed_csi(byte, ops),
             State::Osc { .. } => self.feed_osc(byte, ops),
             State::OscEnd { .. } => self.feed_osc_end(byte, ops),
+            State::Ignore => self.feed_ignore(byte),
+            State::IgnoreEnd => self.feed_ignore_end(byte, ops),
             State::Sharp => {
                 // Only `ESC # 8` (DECALN) is acted on.
                 if byte == b'8' {
@@ -388,6 +402,24 @@ impl Parser {
         if byte == b'\\' {
             self.state = State::Ground;
             Self::emit_osc(buf, ops);
+        } else {
+            // Not `ST`: abandon the sequence and reinterpret the byte.
+            self.state = State::Ground;
+            self.feed_byte(byte, ops);
+        }
+    }
+
+    fn feed_ignore(&mut self, byte: u8) {
+        if byte == 0x1b {
+            self.state = State::IgnoreEnd;
+        }
+        // Everything else is swallowed, never an op.
+    }
+
+    fn feed_ignore_end(&mut self, byte: u8, ops: &mut Vec<Op>) {
+        debug_assert!(matches!(self.state, State::IgnoreEnd));
+        if byte == b'\\' {
+            self.state = State::Ground;
         } else {
             // Not `ST`: abandon the sequence and reinterpret the byte.
             self.state = State::Ground;
@@ -1000,6 +1032,34 @@ mod tests {
                 rgb: [0xaa, 0xbb, 0xcc]
             }]
         );
+    }
+
+    #[test]
+    fn dcs_apc_sos_pm_are_consumed_and_ignored() {
+        // Payloads never leak as text, whatever the introducer is.
+        for intro in *b"PX^_" {
+            let mut seq = vec![0x1b, intro];
+            seq.extend_from_slice(b"1$r0;1$q\"p");
+            seq.extend_from_slice(b"\x1b\\");
+            seq.extend_from_slice(b"ok");
+            let ops = parse(&seq);
+            assert_eq!(
+                ops,
+                vec![Op::Text('o'), Op::Text('k')],
+                "introducer {intro:#x}"
+            );
+        }
+        // Split feeds keep swallowing until ST arrives.
+        let mut parser = Parser::new();
+        let mut ops = parser.feed(b"\x1bPpayload");
+        assert!(ops.is_empty());
+        ops.extend(parser.feed(b" more\x1b\\hi"));
+        assert_eq!(ops, vec![Op::Text('h'), Op::Text('i')]);
+        // A non-ST byte after ESC aborts and is reinterpreted from
+        // Ground (the ESC is dropped, same as OSC).
+        let mut parser = Parser::new();
+        let ops = parser.feed(b"\x1bPabc\x1bX");
+        assert_eq!(ops, vec![Op::Text('X')]);
     }
 
     #[test]
