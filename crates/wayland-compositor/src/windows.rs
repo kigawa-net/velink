@@ -553,12 +553,19 @@ pub struct Shared {
     /// suspended and resumed (SS-04 / SS-05). Entries are dropped when the
     /// process is reaped.
     launches: Mutex<BTreeMap<u64, Started>>,
-    /// Launch request → manifest `permissions.clipboard` (NA-16). Windows
-    /// resolve their launch and deny bridging when the policy is `deny`;
-    /// anything else (`allow`/`ask`) keeps the current bridge until the
-    /// ask-prompt UI exists. Unknown launches allow to preserve legacy
-    /// browser launches.
-    clipboard_policy: Mutex<BTreeMap<u64, String>>,
+    /// Launch request → clipboard rule for NA-16 auditing and enforcement.
+    /// Windows resolve their launch: `deny` blocks bridging, `ask` bridges
+    /// with a stderr audit line, `allow` bridges silently. Unknown launches
+    /// allow to preserve legacy browser launches.
+    clipboard_rules: Mutex<BTreeMap<u64, ClipboardRule>>,
+}
+
+/// Clipboard rule recorded per launch: the application name for audit
+/// lines plus its manifest `permissions.clipboard` policy.
+#[derive(Clone)]
+struct ClipboardRule {
+    app: String,
+    policy: String,
 }
 
 /// A launch request that produced a running application.
@@ -619,7 +626,7 @@ impl Shared {
             runtime: Mutex::new(Box::new(LocalNativeRuntime::new())),
             containers: Mutex::new(ContainerRuntime::from_env()),
             launches: Mutex::new(BTreeMap::new()),
-            clipboard_policy: Mutex::new(BTreeMap::new()),
+            clipboard_rules: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -652,7 +659,7 @@ impl Shared {
             let mut table = self.table.lock().expect("window table");
             table.request_launch()
         };
-        self.set_clipboard_policy(launch, "allow");
+        self.set_clipboard_policy(launch, "browser", "allow");
         if let Err(error) = self.spawn_browser(launch, browser, url, private, kiosk, &[]) {
             self.remove_clipboard_policy(launch);
             return Err(error);
@@ -788,7 +795,7 @@ impl Shared {
         drop(launches);
         if !dead.is_empty() {
             let mut table = self.table.lock().expect("window table");
-            let mut policies = self.clipboard_policy.lock().expect("clipboard policy");
+            let mut policies = self.clipboard_rules.lock().expect("clipboard rules");
             for launch in dead {
                 table.cancel_launch(launch);
                 policies.remove(&launch);
@@ -854,7 +861,7 @@ impl Shared {
             let mut table = self.table.lock().expect("window table");
             table.request_launch()
         };
-        self.set_clipboard_policy(launch, "allow");
+        self.set_clipboard_policy(launch, application, "allow");
         let mut spec = LaunchSpec::oci(application, image, command.to_vec())
             .with_env("WAYLAND_DISPLAY", display.clone())
             .with_env("XDG_RUNTIME_DIR", "/run/velink");
@@ -907,7 +914,7 @@ impl Shared {
             let mut table = self.table.lock().expect("window table");
             table.request_launch()
         };
-        self.set_clipboard_policy(launch, "allow");
+        self.set_clipboard_policy(launch, application, "allow");
         let mut spec = LaunchSpec::command(application, program, args.to_vec());
         for (key, value) in env {
             spec = spec.with_env(key, value);
@@ -961,7 +968,7 @@ impl Shared {
             let mut table = self.table.lock().expect("window table");
             table.request_launch()
         };
-        self.set_clipboard_policy(launch, &resolved.clipboard);
+        self.set_clipboard_policy(launch, application, &resolved.clipboard);
         let cancel = || {
             self.table
                 .lock()
@@ -1066,37 +1073,46 @@ impl Shared {
         self.table.lock().expect("window table").open_window()
     }
 
-    /// Record the manifest clipboard policy for a launch (NA-16).
-    pub fn set_clipboard_policy(&self, launch: u64, policy: &str) {
-        self.clipboard_policy
+    /// Record the clipboard rule for a launch (NA-16): the application
+    /// name for audit lines plus its manifest policy.
+    pub fn set_clipboard_policy(&self, launch: u64, app: &str, policy: &str) {
+        self.clipboard_rules
             .lock()
-            .expect("clipboard policy")
-            .insert(launch, policy.to_owned());
+            .expect("clipboard rules")
+            .insert(
+                launch,
+                ClipboardRule {
+                    app: app.to_owned(),
+                    policy: policy.to_owned(),
+                },
+            );
     }
 
     fn remove_clipboard_policy(&self, launch: u64) {
-        self.clipboard_policy
+        self.clipboard_rules
             .lock()
-            .expect("clipboard policy")
+            .expect("clipboard rules")
             .remove(&launch);
     }
 
+    /// The clipboard rule behind a window, following popup parents.
+    /// Used for `ask` audit lines; `None` means bridge silently.
+    pub fn clipboard_rule_for_window(&self, window: u64) -> Option<(String, String)> {
+        let launch = self.table.lock().expect("window table").launch_of(window)?;
+        self.clipboard_rules
+            .lock()
+            .expect("clipboard rules")
+            .get(&launch)
+            .map(|rule| (rule.app.clone(), rule.policy.clone()))
+    }
+
     /// Whether the window may exchange clipboard text with the host.
-    /// `deny` blocks both directions; `allow`/`ask` bridge as before (`ask`
-    /// prompts later). Launches without a recorded policy allow, so legacy
-    /// ad-hoc browser tabs keep working.
+    /// `deny` blocks both directions; `allow` bridges silently and `ask`
+    /// bridges with a stderr audit line until the prompt UI exists.
     pub fn clipboard_allowed(&self, window: u64) -> bool {
-        let launch = self.table.lock().expect("window table").launch_of(window);
-        match launch {
-            None => true,
-            Some(launch) => self
-                .clipboard_policy
-                .lock()
-                .expect("clipboard policy")
-                .get(&launch)
-                .map(|policy| policy != "deny")
-                .unwrap_or(true),
-        }
+        self.clipboard_rule_for_window(window)
+            .map(|(_, policy)| policy != "deny")
+            .unwrap_or(true)
     }
 
     pub fn open_popup(&self, parent: u64, x: i32, y: i32) -> Option<u64> {
@@ -1463,21 +1479,31 @@ mod tests {
             let mut table = shared.table.lock().expect("window table");
             table.request_launch()
         };
-        shared.set_clipboard_policy(denied, "deny");
+        shared.set_clipboard_policy(denied, "quitter", "deny");
         let allowed = {
             let mut table = shared.table.lock().expect("window table");
             table.request_launch()
         };
-        shared.set_clipboard_policy(allowed, "allow");
+        shared.set_clipboard_policy(allowed, "editor", "allow");
         let denied_window = shared.open_window();
         let allowed_window = shared.open_window();
         assert!(!shared.clipboard_allowed(denied_window));
         assert!(shared.clipboard_allowed(allowed_window));
         // `ask` keeps bridging until the prompt UI exists; unknown windows
         // (no launch binding) also allow so legacy tabs keep working.
-        shared.set_clipboard_policy(allowed, "ask");
+        shared.set_clipboard_policy(allowed, "editor", "ask");
         assert!(shared.clipboard_allowed(allowed_window));
         assert!(shared.clipboard_allowed(u64::MAX));
+        // Audit lines attribute the window to its application and policy.
+        assert_eq!(
+            shared.clipboard_rule_for_window(denied_window),
+            Some(("quitter".to_owned(), "deny".to_owned()))
+        );
+        assert_eq!(
+            shared.clipboard_rule_for_window(allowed_window),
+            Some(("editor".to_owned(), "ask".to_owned()))
+        );
+        assert_eq!(shared.clipboard_rule_for_window(u64::MAX), None);
     }
 
     /// A fake container CLI that records its arguments instead of running a
