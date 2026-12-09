@@ -266,6 +266,9 @@ pub struct Shell {
     /// Clipboard text a terminal application handed over with OSC 52,
     /// applied to the host clipboard on the next frame.
     pending_clipboard: Option<String>,
+    /// `ask` export waiting for the user: (application, bytes). Mirrors
+    /// the compositor's pending slot while the approval dialog is up.
+    clipboard_approval: Option<(String, u64)>,
     next_cursor_check: f64,
     cursor_name: String,
     dragging_tab: Option<TabId>,
@@ -353,6 +356,7 @@ impl Shell {
             next_clipboard_check: 0.0,
             host_clipboard_generation: 0,
             pending_clipboard: None,
+            clipboard_approval: None,
             next_cursor_check: 0.0,
             cursor_name: "default".to_owned(),
             dragging_tab: None,
@@ -620,6 +624,11 @@ impl Shell {
             return;
         };
         let update = session.client().clipboard();
+        // NA-16 `ask` exports wait here until the user approves them in
+        // the dialog drawn by `draw_clipboard_approval`. The dialog mirrors
+        // the compositor slot: approving/denying (or expiry there) closes
+        // it on the next poll.
+        let pending = session.client().pending_export();
         self.session = Some(session);
         if let Ok((generation, text)) = update {
             if generation > self.host_clipboard_generation {
@@ -628,6 +637,9 @@ impl Shell {
                     ctx.copy_text(text);
                 }
             }
+        }
+        if let Ok(pending) = pending {
+            self.clipboard_approval = pending.map(|(app, bytes, _)| (app, bytes));
         }
     }
 
@@ -740,6 +752,78 @@ impl Shell {
         // frozen mark must go. Terminal PTYs are owned here and keep theirs.
         self.suspended_tabs
             .retain(|tab| self.terminals.contains_key(tab));
+    }
+
+    /// Approval dialog for an `ask` clipboard export (NA-16). While the
+    /// compositor holds text back, the dialog names the application and
+    /// byte count; Allow publishes it to the host clipboard, Deny drops
+    /// it. Expiry on the compositor side closes the dialog on next poll.
+    fn draw_clipboard_approval(&mut self, ctx: &egui::Context) {
+        let Some((app, bytes)) = self.clipboard_approval.clone() else {
+            return;
+        };
+        let mut decision: Option<bool> = None;
+        egui::Area::new(Id::new("velink-clipboard-approval"))
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .order(Order::Foreground)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(theme::panel())
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(58, 63, 82)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(16, 16))
+                    .show(ui, |ui| {
+                        ui.set_width(360.0);
+                        ui.label(
+                            RichText::new("Clipboard access request")
+                                .size(16.0)
+                                .strong()
+                                .color(theme::text()),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{app} wants to copy {bytes} bytes to the host clipboard."
+                            ))
+                            .size(12.0)
+                            .color(theme::text()),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Nothing leaves the app until you allow it.")
+                                .size(11.0)
+                                .color(theme::dim()),
+                        );
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Allow once").clicked() {
+                                decision = Some(true);
+                            }
+                            if ui.button("Deny").clicked() {
+                                decision = Some(false);
+                            }
+                        });
+                    });
+            });
+        let Some(approve) = decision else {
+            return;
+        };
+        let Some(mut session) = self.session.take() else {
+            return;
+        };
+        let resolved = session.client().resolve_export(approve);
+        self.session = Some(session);
+        if let Ok(true) = resolved {
+            self.audit.log(
+                if approve {
+                    "clipboard_ask_allow"
+                } else {
+                    "clipboard_ask_deny"
+                },
+                &format!("{app} ({bytes} bytes)"),
+            );
+            self.clipboard_approval = None;
+        }
     }
 
     fn draw_settings(&mut self, ctx: &egui::Context) {
@@ -4425,6 +4509,7 @@ impl eframe::App for Shell {
         self.draw_switcher(ctx);
         self.draw_palette(ctx);
         self.draw_settings(ctx);
+        self.draw_clipboard_approval(ctx);
         self.update_window_title(ctx);
         self.update_persistence();
 

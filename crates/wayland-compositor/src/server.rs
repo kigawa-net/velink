@@ -571,9 +571,10 @@ impl State {
     }
 
     fn read_client_clipboard(&mut self) {
-        // NA-16 audit: attribute the completed export to the focused
-        // window's application when its policy is `ask`.
-        let audit = self
+        // NA-16: exports from `ask` windows wait for shell approval
+        // instead of reaching the host; the app name travels with the
+        // staged text so the dialog and audit lines attribute it.
+        let ask_app = self
             .focused_window
             .and_then(|window| self.shared.clipboard_rule_for_window(window))
             .filter(|(_, policy)| policy == "ask")
@@ -602,13 +603,10 @@ impl State {
                 let _ = reader.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut text = String::new();
                 if reader.read_to_string(&mut text).is_ok() && !text.is_empty() {
-                    if let Some(app) = &audit {
-                        eprintln!(
-                            "velink-compositor: clipboard ask export app={app} bytes={} via=wayland",
-                            text.len()
-                        );
+                    match ask_app {
+                        Some(app) => shared.stage_export(&app, text, "wayland"),
+                        None => shared.set_host_clipboard(text),
                     }
-                    shared.set_host_clipboard(text);
                 }
             });
             return;
@@ -989,9 +987,8 @@ impl XwmHandler for State {
         if selection != SelectionTarget::Clipboard {
             return;
         }
-        // NA-16: a `deny` app must not push clipboard text to the host.
-        // `ask` apps bridge with an audit line (app captured now, bytes
-        // after the read completes).
+        // NA-16: `deny` X11 clients never reach the host; exports from
+        // `ask` clients wait for shell approval instead of bridging.
         let rule = self
             .focused_window
             .and_then(|window| self.shared.clipboard_rule_for_window(window));
@@ -1002,7 +999,7 @@ impl XwmHandler for State {
         if !allowed {
             return;
         }
-        let audit = rule
+        let ask_app = rule
             .filter(|(_, policy)| policy == "ask")
             .map(|(app, _)| app);
         let mime = mime_types
@@ -1034,13 +1031,11 @@ impl XwmHandler for State {
             let mut data = Vec::new();
             let _ = reader.read_to_end(&mut data);
             if !data.is_empty() {
-                if let Some(app) = &audit {
-                    eprintln!(
-                        "velink-compositor: clipboard ask export app={app} bytes={} via=x11",
-                        data.len()
-                    );
+                let text = String::from_utf8_lossy(&data).into_owned();
+                match ask_app {
+                    Some(app) => shared.stage_export(&app, text, "x11"),
+                    None => shared.set_host_clipboard(text),
                 }
-                shared.set_host_clipboard(String::from_utf8_lossy(&data).into_owned());
             }
         });
     }

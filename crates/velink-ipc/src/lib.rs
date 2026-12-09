@@ -286,6 +286,15 @@ pub enum Request {
     /// Read the most recent text copied by a client. The text is returned as
     /// the binary payload.
     GetClipboard,
+    /// Read the `ask` export waiting for shell approval, if any. Metadata
+    /// only (the text stays in the compositor until approved).
+    GetPendingExport,
+    /// Approve (`approve: true`, publishes to the host clipboard) or deny
+    /// (`false`, drops) the pending `ask` export. Answers whether anything
+    /// was pending.
+    ResolvePendingExport {
+        approve: bool,
+    },
     /// Current pointer cursor name (W3C cursor name).
     GetCursor,
     /// Stop every owned application and exit the compositor. The server
@@ -297,13 +306,34 @@ pub enum Request {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
-    Windows { windows: Vec<WindowInfo> },
-    Frame { frame: FrameHeader },
-    Launched { launch: u64 },
-    Clipboard { generation: u64 },
-    Cursor { name: String },
+    Windows {
+        windows: Vec<WindowInfo>,
+    },
+    Frame {
+        frame: FrameHeader,
+    },
+    Launched {
+        launch: u64,
+    },
+    Clipboard {
+        generation: u64,
+    },
+    PendingExport {
+        app: String,
+        bytes: u64,
+        age_secs: u64,
+    },
+    NoPendingExport,
+    ResolvedExport {
+        had_pending: bool,
+    },
+    Cursor {
+        name: String,
+    },
     Ok,
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 pub fn write_message<W: Write, T: Serialize>(
@@ -578,6 +608,31 @@ impl Client {
             Response::Clipboard { generation } => {
                 Ok((generation, String::from_utf8_lossy(&payload).into_owned()))
             }
+            Response::Error { message } => Err(io::Error::other(message)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// The `ask` export waiting for approval, if any: application, byte
+    /// count and age in seconds. The text itself is never exposed here.
+    pub fn pending_export(&mut self) -> io::Result<Option<(String, u64, u64)>> {
+        match self.request(&Request::GetPendingExport)? {
+            Response::PendingExport {
+                app,
+                bytes,
+                age_secs,
+            } => Ok(Some((app, bytes, age_secs))),
+            Response::NoPendingExport => Ok(None),
+            Response::Error { message } => Err(io::Error::other(message)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Approve (publishes to the host clipboard) or deny (drops) the
+    /// pending `ask` export. Returns whether anything was pending.
+    pub fn resolve_export(&mut self, approve: bool) -> io::Result<bool> {
+        match self.request(&Request::ResolvePendingExport { approve })? {
+            Response::ResolvedExport { had_pending } => Ok(had_pending),
             Response::Error { message } => Err(io::Error::other(message)),
             other => Err(unexpected(&other)),
         }
@@ -1090,6 +1145,53 @@ mod tests {
 
         let mut client = Client::connect(&path).unwrap();
         assert_eq!(client.clipboard().unwrap(), (7, "hello".to_owned()));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn pending_export_round_trips_without_its_text() {
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pending.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (request, _): (Request, Vec<u8>) = read_message(&mut stream).unwrap();
+            assert!(matches!(request, Request::GetPendingExport));
+            write_message(
+                &mut stream,
+                &Response::PendingExport {
+                    app: "editor".to_owned(),
+                    bytes: 12,
+                    age_secs: 3,
+                },
+                &[],
+            )
+            .unwrap();
+            let (request, _): (Request, Vec<u8>) = read_message(&mut stream).unwrap();
+            assert!(matches!(
+                request,
+                Request::ResolvePendingExport { approve: true }
+            ));
+            write_message(
+                &mut stream,
+                &Response::ResolvedExport { had_pending: true },
+                &[],
+            )
+            .unwrap();
+            let (request, _): (Request, Vec<u8>) = read_message(&mut stream).unwrap();
+            assert!(matches!(request, Request::GetPendingExport));
+            write_message(&mut stream, &Response::NoPendingExport, &[]).unwrap();
+        });
+
+        let mut client = Client::connect(&path).unwrap();
+        assert_eq!(
+            client.pending_export().unwrap(),
+            Some(("editor".to_owned(), 12, 3))
+        );
+        assert!(client.resolve_export(true).unwrap());
+        assert_eq!(client.pending_export().unwrap(), None);
         server.join().unwrap();
     }
 
