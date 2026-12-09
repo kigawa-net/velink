@@ -27,7 +27,7 @@ use tokio_tungstenite::tungstenite::{
     http::{HeaderValue, header::AUTHORIZATION},
 };
 use velink_core::remote::{RemoteSession, VncConnectionState};
-use velink_vdsp::{ClientRelay, ControlMessage, InputBody, VideoFrame, modifiers};
+use velink_vdsp::{ClientRelay, ControlMessage, FeedbackBody, InputBody, VideoFrame, modifiers};
 
 use crate::remote_client::{Credentials, rejected_message};
 
@@ -212,6 +212,13 @@ pub async fn bridge(
                         let frame = VideoFrame::decode(&bytes)?;
                         let payload = client.on_video(&frame)?;
                         write.write_all(&payload).await?;
+                        // Tell the agent the frame landed; a future adaptive
+                        // bitrate reads these instead of flying blind.
+                        let ack = client.feedback(FeedbackBody::FrameAcked {
+                            surface: frame.surface,
+                            frame_id: frame.frame_id,
+                        });
+                        sink.send(Message::Text(ack.to_json()?.into())).await?;
                     }
                     Some(Ok(Message::Text(text))) => {
                         let message = ControlMessage::from_json(text.as_str())?;
@@ -305,6 +312,13 @@ pub async fn bridge_semantic(
                         let frame = VideoFrame::decode(&bytes)?;
                         let payload = client.on_video(&frame)?;
                         write.write_all(&payload).await?;
+                        // Tell the agent the frame landed; a future adaptive
+                        // bitrate reads these instead of flying blind.
+                        let ack = client.feedback(FeedbackBody::FrameAcked {
+                            surface: frame.surface,
+                            frame_id: frame.frame_id,
+                        });
+                        sink.send(Message::Text(ack.to_json()?.into())).await?;
                     }
                     Some(Ok(Message::Text(text))) => {
                         let message = ControlMessage::from_json(text.as_str())?;

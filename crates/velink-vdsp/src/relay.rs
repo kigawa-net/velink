@@ -14,8 +14,8 @@ use std::collections::HashMap;
 
 use crate::epoch::EpochError;
 use crate::frame::{
-    Codec, ControlBody, ControlMessage, FeedbackMessage, InputBody, InputMessage, VideoFlags,
-    VideoFrame,
+    Codec, ControlBody, ControlMessage, FeedbackBody, FeedbackMessage, InputBody, InputMessage,
+    VideoFlags, VideoFrame,
 };
 use crate::negotiate::{AgentCaps, Agreement, ClientHello, NegotiationError, negotiate};
 use crate::session::{Applied, Session, SessionError};
@@ -407,6 +407,11 @@ impl ClientRelay {
         self.session.input(InputBody::Focus { focused })
     }
 
+    /// Stamp a feedback body with the live connection epochs.
+    pub fn feedback(&mut self, body: FeedbackBody) -> FeedbackMessage {
+        FeedbackMessage::new(self.session.control_stamp(), body)
+    }
+
     /// RFB bytes the viewer wrote: relayed to the agent untouched.
     ///
     /// Kept for the phase-1 binary path; semantic clients use
@@ -671,6 +676,31 @@ mod tests {
         assert_eq!(client.session().epochs.focus_epoch, before + 1);
         let gained = client.focus(true);
         assert_eq!(gained.stamp.focus_epoch, before + 2);
+    }
+
+    #[test]
+    fn feedback_carries_the_live_connection_epoch() {
+        let (mut agent, mut client) = connected_pair();
+        let ack = client.feedback(crate::frame::FeedbackBody::FrameAcked {
+            surface: crate::relay::DISPLAY_SURFACE,
+            frame_id: 7,
+        });
+        assert_eq!(
+            ack.stamp.connection_epoch,
+            client.session().epochs.connection_epoch
+        );
+        // The agent accepts feedback stamped with the live epoch…
+        assert!(matches!(
+            agent.on_client_text(&ack.to_json().unwrap()),
+            Ok(AgentAction::Ignore)
+        ));
+        // …and rejects feedback from a previous connection.
+        let mut stale = ack;
+        stale.stamp.connection_epoch -= 1;
+        assert!(matches!(
+            agent.on_client_text(&stale.to_json().unwrap()),
+            Err(RelayError::Epoch(EpochError::Connection { .. }))
+        ));
     }
 
     #[test]
