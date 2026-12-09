@@ -3666,6 +3666,42 @@ impl Shell {
                         let _ = state.write(reply.as_bytes());
                     }
                 }
+                // Dynamic colors: answer palette and default-color queries
+                // with the effective color, so probing never stalls.
+                for op in &ops {
+                    match op {
+                        velink_term::Op::QueryPalette { index } => {
+                            let rgb = state
+                                .screen
+                                .palette_override(*index)
+                                .unwrap_or_else(|| builtin_palette_rgb(*index));
+                            let _ = state.write(
+                                format!("\x1b]4;{};{}\x07", index, format_x11_color(rgb))
+                                    .as_bytes(),
+                            );
+                        }
+                        velink_term::Op::QueryDefaultColor { code } => {
+                            let rgb = match code {
+                                10 => state
+                                    .screen
+                                    .default_fg_override()
+                                    .unwrap_or([220, 220, 220]),
+                                _ => {
+                                    let page = theme::page_bg();
+                                    state.screen.default_bg_override().unwrap_or([
+                                        page.r(),
+                                        page.g(),
+                                        page.b(),
+                                    ])
+                                }
+                            };
+                            let _ = state.write(
+                                format!("\x1b]{};{}\x07", code, format_x11_color(rgb)).as_bytes(),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(title) = state.screen.title() {
                     titles.push((id, title.to_owned()));
                 }
@@ -3756,6 +3792,7 @@ impl Shell {
             let mut run_underline = false;
             let mut run_inverse = false;
             let mut run_strike = false;
+            let screen = &state.screen;
             let flush_run = |col: &mut usize,
                              run_start: &mut usize,
                              run: &mut String,
@@ -3776,14 +3813,22 @@ impl Shell {
                     origin.y + row as f32 * row_height,
                 );
                 let (fg, bg) = resolve_inverse(fg, bg, inverse);
-                if bg != TermColor::Default {
+                // A default background paints only when the application set
+                // one with `OSC 11`; otherwise the theme shows through.
+                let bg_paint = match bg {
+                    TermColor::Default => screen
+                        .default_bg_override()
+                        .map(|[r, g, b]| Color32::from_rgb(r, g, b)),
+                    other => Some(ansi_color(other, false, screen)),
+                };
+                if let Some(color) = bg_paint {
                     painter.rect_filled(
                         Rect::from_min_size(at, vec2(width as f32 * char_width, row_height)),
                         CornerRadius::ZERO,
-                        ansi_color(bg, false),
+                        color,
                     );
                 }
-                let text_color = apply_dim(ansi_color(fg, bold), dim);
+                let text_color = apply_dim(ansi_color(fg, bold, screen), dim);
                 painter.text(
                     at,
                     Align2::LEFT_TOP,
@@ -4576,7 +4621,9 @@ fn apply_dim(color: Color32, dim: bool) -> Color32 {
     }
 }
 
-fn ansi_color(color: TermColor, bold: bool) -> Color32 {
+/// Built-in palette entry without overrides: the classic 16, then the
+/// 6x6x6 cube and the grayscale ramp. Used for `OSC 4 ; ?` replies.
+fn builtin_palette_rgb(index: u8) -> [u8; 3] {
     const NORMAL: [[u8; 3]; 8] = [
         [128, 128, 128], // black as gray so it stays readable
         [205, 49, 49],
@@ -4597,9 +4644,70 @@ fn ansi_color(color: TermColor, bold: bool) -> Color32 {
         [41, 184, 219],
         [255, 255, 255],
     ];
+    if index < 8 {
+        NORMAL[index as usize]
+    } else if index < 16 {
+        BRIGHT[(index as usize) % 8]
+    } else if index < 232 {
+        let level = |component: u8| {
+            if component == 0 {
+                0
+            } else {
+                55 + 40 * component
+            }
+        };
+        let cube = index - 16;
+        [level(cube / 36), level((cube % 36) / 6), level(cube % 6)]
+    } else {
+        let gray = 8 + 10 * (index - 232);
+        [gray, gray, gray]
+    }
+}
+
+/// Format a color the way `OSC 4` / `OSC 10` replies do.
+fn format_x11_color([r, g, b]: [u8; 3]) -> String {
+    format!(
+        "rgb:{:04x}/{:04x}/{:04x}",
+        r as u16 * 257,
+        g as u16 * 257,
+        b as u16 * 257
+    )
+}
+
+fn ansi_color(color: TermColor, bold: bool, screen: &TermScreen) -> Color32 {
+    const NORMAL: [[u8; 3]; 8] = [
+        [128, 128, 128], // black as gray so it stays readable
+        [205, 49, 49],
+        [13, 188, 121],
+        [229, 229, 16],
+        [36, 114, 200],
+        [188, 63, 188],
+        [17, 168, 205],
+        [229, 229, 229],
+    ];
+    const BRIGHT: [[u8; 3]; 8] = [
+        [102, 102, 102],
+        [241, 76, 76],
+        [35, 220, 142],
+        [245, 245, 67],
+        [59, 142, 234],
+        [214, 112, 214],
+        [41, 184, 219],
+        [255, 255, 255],
+    ];
+    // An `OSC 4` override wins over the built-in entry, bold or not.
+    if let TermColor::Indexed(index) = color
+        && let Some([r, g, b]) = screen.palette_override(index)
+    {
+        return Color32::from_rgb(r, g, b);
+    }
     match color {
         TermColor::Default if bold => Color32::WHITE,
-        TermColor::Default => Color32::from_rgb(220, 220, 220),
+        TermColor::Default => {
+            // An `OSC 10` override replaces the default foreground.
+            let [r, g, b] = screen.default_fg_override().unwrap_or([220, 220, 220]);
+            Color32::from_rgb(r, g, b)
+        }
         TermColor::Indexed(index) if index < 16 => {
             let [r, g, b] = if bold || index >= 8 {
                 BRIGHT[(index as usize) % 8]
@@ -6358,51 +6466,109 @@ mod tests {
     #[test]
     fn ansi_palette_mapping_covers_all_ranges() {
         use velink_term::Color as TermColor;
+        let screen = TermScreen::new(80, 24);
         // Defaults and the classic 16 preserve the old behavior.
         assert_eq!(
-            ansi_color(TermColor::Default, false),
+            ansi_color(TermColor::Default, false, &screen),
             Color32::from_rgb(220, 220, 220)
         );
-        assert_eq!(ansi_color(TermColor::Default, true), Color32::WHITE);
         assert_eq!(
-            ansi_color(TermColor::Indexed(1), false),
+            ansi_color(TermColor::Default, true, &screen),
+            Color32::WHITE
+        );
+        assert_eq!(
+            ansi_color(TermColor::Indexed(1), false, &screen),
             Color32::from_rgb(205, 49, 49)
         );
         assert_eq!(
-            ansi_color(TermColor::Indexed(1), true),
+            ansi_color(TermColor::Indexed(1), true, &screen),
             Color32::from_rgb(241, 76, 76)
         );
         assert_eq!(
-            ansi_color(TermColor::Indexed(9), false),
+            ansi_color(TermColor::Indexed(9), false, &screen),
             Color32::from_rgb(241, 76, 76)
         );
         // 6x6x6 cube corners: 16 is black, 231 is white, 21 is pure blue.
         assert_eq!(
-            ansi_color(TermColor::Indexed(16), false),
+            ansi_color(TermColor::Indexed(16), false, &screen),
             Color32::from_rgb(0, 0, 0)
         );
         assert_eq!(
-            ansi_color(TermColor::Indexed(231), false),
+            ansi_color(TermColor::Indexed(231), false, &screen),
             Color32::from_rgb(255, 255, 255)
         );
         assert_eq!(
-            ansi_color(TermColor::Indexed(21), false),
+            ansi_color(TermColor::Indexed(21), false, &screen),
             Color32::from_rgb(0, 0, 255)
         );
         // Grayscale ramp ends: 232 is near-black, 255 is near-white.
         assert_eq!(
-            ansi_color(TermColor::Indexed(232), false),
+            ansi_color(TermColor::Indexed(232), false, &screen),
             Color32::from_rgb(8, 8, 8)
         );
         assert_eq!(
-            ansi_color(TermColor::Indexed(255), false),
+            ansi_color(TermColor::Indexed(255), false, &screen),
             Color32::from_rgb(238, 238, 238)
         );
         // Truecolor passes through untouched.
         assert_eq!(
-            ansi_color(TermColor::Rgb(10, 20, 30), false),
+            ansi_color(TermColor::Rgb(10, 20, 30), false, &screen),
             Color32::from_rgb(10, 20, 30)
         );
+    }
+
+    #[test]
+    fn dynamic_colors_override_the_builtin_palette() {
+        use velink_term::Color as TermColor;
+        let mut screen = TermScreen::new(80, 24);
+        screen.apply_all(
+            &velink_term::Parser::new().feed(b"\x1b]4;1;rgb:ff/00/00\x07\x1b]10;#00ff00\x07"),
+        );
+        // An OSC 4 override wins, bold or not.
+        assert_eq!(
+            ansi_color(TermColor::Indexed(1), false, &screen),
+            Color32::from_rgb(255, 0, 0)
+        );
+        assert_eq!(
+            ansi_color(TermColor::Indexed(1), true, &screen),
+            Color32::from_rgb(255, 0, 0)
+        );
+        // Untouched entries keep the built-in color.
+        assert_eq!(
+            ansi_color(TermColor::Indexed(2), false, &screen),
+            Color32::from_rgb(13, 188, 121)
+        );
+        // OSC 10 replaces the default foreground.
+        assert_eq!(
+            ansi_color(TermColor::Default, false, &screen),
+            Color32::from_rgb(0, 255, 0)
+        );
+        // Bold default still means white; OSC 10 does not change that.
+        assert_eq!(
+            ansi_color(TermColor::Default, true, &screen),
+            Color32::WHITE
+        );
+        // A full reset drops every override.
+        screen.apply(&velink_term::Op::Reset);
+        assert_eq!(
+            ansi_color(TermColor::Indexed(1), false, &screen),
+            Color32::from_rgb(205, 49, 49)
+        );
+        assert_eq!(
+            ansi_color(TermColor::Default, false, &screen),
+            Color32::from_rgb(220, 220, 220)
+        );
+    }
+
+    #[test]
+    fn x11_color_formatting_and_builtin_entries() {
+        assert_eq!(format_x11_color([255, 0, 0]), "rgb:ffff/0000/0000");
+        assert_eq!(format_x11_color([0, 0, 0]), "rgb:0000/0000/0000");
+        assert_eq!(builtin_palette_rgb(1), [205, 49, 49]);
+        assert_eq!(builtin_palette_rgb(9), [241, 76, 76]);
+        assert_eq!(builtin_palette_rgb(16), [0, 0, 0]);
+        assert_eq!(builtin_palette_rgb(231), [255, 255, 255]);
+        assert_eq!(builtin_palette_rgb(232), [8, 8, 8]);
     }
 
     #[test]

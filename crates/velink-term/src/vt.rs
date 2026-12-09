@@ -96,6 +96,25 @@ pub enum Op {
     /// the way tmux, vim and ssh copy without touching the selection.
     /// The payload is already base64-decoded and validated as UTF-8.
     SetClipboard(String),
+    /// Set a palette entry (`OSC 4 ; index ; spec ST`).
+    SetPalette {
+        index: u8,
+        rgb: [u8; 3],
+    },
+    /// Ask for a palette entry (`OSC 4 ; index ; ? ST`). The shell answers
+    /// with the effective color.
+    QueryPalette {
+        index: u8,
+    },
+    /// Set the default foreground (`OSC 10`) or background (`OSC 11`).
+    SetDefaultColor {
+        code: u8,
+        rgb: [u8; 3],
+    },
+    /// Ask for the default foreground or background (`OSC 10 ; ? ST`).
+    QueryDefaultColor {
+        code: u8,
+    },
     /// Say whether the terminal cursor is shown (DECTCEM ?25 h/l).
     SetCursorVisible(bool),
     /// Cursor shape from DECSCUSR (`CSI Ps SP q`): 0/1 block, 2 block,
@@ -394,6 +413,88 @@ impl Parser {
             if let Some(text) = clipboard_write(&buf[semi + 1..]) {
                 ops.push(Op::SetClipboard(text));
             }
+            return;
+        }
+        if code == b"4" {
+            Self::emit_palette(&buf[semi + 1..], ops);
+            return;
+        }
+        if code == b"10" || code == b"11" {
+            let number = if code == b"10" { 10 } else { 11 };
+            Self::emit_default_color(number, &buf[semi + 1..], ops);
+        }
+    }
+
+    /// Turn an `OSC 4` tail (`index ; spec` pairs) into palette ops.
+    /// `?` asks for the entry instead of setting it; malformed pairs
+    /// are skipped, never an error.
+    fn emit_palette(tail: &[u8], ops: &mut Vec<Op>) {
+        let mut fields = tail.split(|byte| *byte == b';');
+        while let (Some(index), Some(spec)) = (fields.next(), fields.next()) {
+            let Ok(index) = std::str::from_utf8(index).unwrap_or("").parse::<u8>() else {
+                continue;
+            };
+            if spec == b"?" {
+                ops.push(Op::QueryPalette { index });
+            } else if let Some(rgb) = Self::parse_color_spec(spec) {
+                ops.push(Op::SetPalette { index, rgb });
+            }
+        }
+    }
+    /// Turn an `OSC 10` / `OSC 11` tail (one color spec, or `?`) into an op.
+    fn emit_default_color(code: u8, tail: &[u8], ops: &mut Vec<Op>) {
+        // Only a bare spec or query counts; extra fields are ignored.
+        if tail.contains(&b';') {
+            return;
+        }
+        if tail == b"?" {
+            ops.push(Op::QueryDefaultColor { code });
+        } else if let Some(rgb) = Self::parse_color_spec(tail) {
+            ops.push(Op::SetDefaultColor { code, rgb });
+        }
+    }
+
+    /// Parse an X11 color spec: `rgb:r/g/b` (1-4 hex digits each) or
+    /// `#rgb`, `#rrggbb`, `#rrrgggbbb`, `#rrrrggggbbbb`. Named colors
+    /// are not supported and return `None`.
+    fn parse_color_spec(spec: &[u8]) -> Option<[u8; 3]> {
+        fn scale(digits: &[u8]) -> Option<u8> {
+            if digits.is_empty()
+                || digits.len() > 4
+                || !digits.iter().all(|b| b.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            let value = u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?;
+            // Stretch to 8 bits: 1 digit -> x*17, 2 digits as-is,
+            // 3-4 digits take the top byte.
+            Some(match digits.len() {
+                1 => (value * 17) as u8,
+                2 => value as u8,
+                _ => (value >> ((digits.len() - 2) * 4)) as u8,
+            })
+        }
+        if let Some(rest) = spec.strip_prefix(b"rgb:") {
+            let mut parts = rest.split(|byte| *byte == b'/');
+            let (Some(r), Some(g), Some(b)) = (parts.next(), parts.next(), parts.next()) else {
+                return None;
+            };
+            if parts.next().is_some() {
+                return None;
+            }
+            Some([scale(r)?, scale(g)?, scale(b)?])
+        } else if let Some(hex) = spec.strip_prefix(b"#") {
+            let n = hex.len() / 3;
+            if !(1..=4).contains(&n) || hex.len() != n * 3 {
+                return None;
+            }
+            Some([
+                scale(&hex[..n])?,
+                scale(&hex[n..2 * n])?,
+                scale(&hex[2 * n..])?,
+            ])
+        } else {
+            None
         }
     }
 
@@ -832,6 +933,73 @@ mod tests {
         assert_eq!(parse(b"\x1b[2J"), vec![Op::EraseDisplay(2)]);
         assert_eq!(parse(b"\x1b[K"), vec![Op::EraseLine(0)]);
         assert_eq!(parse(b"\x1b[1K"), vec![Op::EraseLine(1)]);
+    }
+
+    #[test]
+    fn osc_dynamic_colors_parse() {
+        // OSC 4 sets entries; several pairs work in one sequence.
+        assert_eq!(
+            parse(b"\x1b]4;1;rgb:ff/0/0\x07"),
+            vec![Op::SetPalette {
+                index: 1,
+                rgb: [255, 0, 0]
+            }]
+        );
+        assert_eq!(
+            parse(b"\x1b]4;2;#00ff00;3;rgb:0/0/ff\x1b\\"),
+            vec![
+                Op::SetPalette {
+                    index: 2,
+                    rgb: [0, 255, 0]
+                },
+                Op::SetPalette {
+                    index: 3,
+                    rgb: [0, 0, 255]
+                },
+            ]
+        );
+        // `?` asks instead of setting; bad pairs are skipped.
+        assert_eq!(
+            parse(b"\x1b]4;5;?\x07"),
+            vec![Op::QueryPalette { index: 5 }]
+        );
+        assert_eq!(
+            parse(b"\x1b]4;300;red;7;#fff\x07"),
+            vec![Op::SetPalette {
+                index: 7,
+                rgb: [255, 255, 255]
+            }]
+        );
+        assert!(parse(b"\x1b]4;1\x07").is_empty());
+        // OSC 10/11 set or query the default colors.
+        assert_eq!(
+            parse(b"\x1b]10;#123456\x07"),
+            vec![Op::SetDefaultColor {
+                code: 10,
+                rgb: [0x12, 0x34, 0x56]
+            }]
+        );
+        assert_eq!(
+            parse(b"\x1b]11;?\x07"),
+            vec![Op::QueryDefaultColor { code: 11 }]
+        );
+        assert!(parse(b"\x1b]10;red\x07").is_empty());
+        assert!(parse(b"\x1b]10;#fff;extra\x07").is_empty());
+        // Short and long hex forms scale to 8 bits.
+        assert_eq!(
+            parse(b"\x1b]4;0;#abc\x07"),
+            vec![Op::SetPalette {
+                index: 0,
+                rgb: [0xaa, 0xbb, 0xcc]
+            }]
+        );
+        assert_eq!(
+            parse(b"\x1b]4;0;#aaaabbbbcccc\x07"),
+            vec![Op::SetPalette {
+                index: 0,
+                rgb: [0xaa, 0xbb, 0xcc]
+            }]
+        );
     }
 
     #[test]

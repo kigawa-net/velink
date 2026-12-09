@@ -122,6 +122,12 @@ pub struct Screen {
     /// Origin mode (DECOM ?6): cursor addressing is relative to the top
     /// of the scroll region and cannot leave it.
     origin_mode: bool,
+    /// Palette overrides from `OSC 4` (`None` means the built-in color).
+    palette: [Option<[u8; 3]>; 256],
+    /// Default foreground override from `OSC 10`.
+    default_fg: Option<[u8; 3]>,
+    /// Default background override from `OSC 11`.
+    default_bg: Option<[u8; 3]>,
     /// Alternate screen grid (DEC 1047/1049). Swapped with `grid`
     /// while active so the main screen is preserved underneath.
     alt_grid: Vec<Vec<Cell>>,
@@ -163,6 +169,9 @@ impl Screen {
             mouse_sgr: false,
             focus_report: false,
             origin_mode: false,
+            palette: [None; 256],
+            default_fg: None,
+            default_bg: None,
             alt_grid: vec![vec![Cell::default(); cols]; rows],
             alt_cursor: Cursor { row: 0, col: 0 },
             use_alt: false,
@@ -200,6 +209,21 @@ impl Screen {
     /// Whether cursor addressing is relative to the scroll region.
     pub fn origin_mode(&self) -> bool {
         self.origin_mode
+    }
+
+    /// Palette override for an index (`OSC 4`), if the application set one.
+    pub fn palette_override(&self, index: u8) -> Option<[u8; 3]> {
+        self.palette[index as usize]
+    }
+
+    /// Default foreground override (`OSC 10`), if set.
+    pub fn default_fg_override(&self) -> Option<[u8; 3]> {
+        self.default_fg
+    }
+
+    /// Default background override (`OSC 11`), if set.
+    pub fn default_bg_override(&self) -> Option<[u8; 3]> {
+        self.default_bg
     }
 
     /// Whether the application asked for focus reports (DECSET 1004).
@@ -436,6 +460,15 @@ impl Screen {
             // stream; they leave no screen state.
             Op::RequestDeviceAttributes { .. } => {}
             Op::RequestStatusReport | Op::RequestTextAreaSize | Op::RequestModeReport { .. } => {}
+            Op::QueryPalette { .. } | Op::QueryDefaultColor { .. } => {}
+            Op::SetPalette { index, rgb } => {
+                self.palette[*index as usize] = Some(*rgb);
+            }
+            Op::SetDefaultColor { code, rgb } => match code {
+                10 => self.default_fg = Some(*rgb),
+                11 => self.default_bg = Some(*rgb),
+                _ => {}
+            },
             Op::SetCursorVisible(visible) => self.cursor_visible = *visible,
             Op::SetCursorStyle(style) => {
                 self.cursor_shape = match style {
@@ -755,6 +788,9 @@ impl Screen {
         self.mouse_sgr = false;
         self.focus_report = false;
         self.origin_mode = false;
+        self.palette = [None; 256];
+        self.default_fg = None;
+        self.default_bg = None;
     }
 
     /// Move right `count` tab stops, stopping at the last column.
@@ -1314,6 +1350,27 @@ mod tests {
         // The icon label renames the tab too.
         let screen = run("\x1b]1;icon name\x07", 10, 2);
         assert_eq!(screen.title(), Some("icon name"));
+    }
+
+    #[test]
+    fn dynamic_colors_land_on_the_screen() {
+        let mut screen = Screen::new(10, 2);
+        assert_eq!(screen.palette_override(1), None);
+        assert_eq!(screen.default_fg_override(), None);
+        assert_eq!(screen.default_bg_override(), None);
+        screen.apply_all(
+            &Parser::new().feed(b"\x1b]4;1;#ff0000\x07\x1b]10;rgb:0/80/0\x07\x1b]11;#000080\x07"),
+        );
+        assert_eq!(screen.palette_override(1), Some([255, 0, 0]));
+        assert_eq!(screen.default_fg_override(), Some([0, 0x80, 0]));
+        assert_eq!(screen.default_bg_override(), Some([0, 0, 0x80]));
+        // Queries leave state alone; a reset drops every override.
+        screen.apply_all(&Parser::new().feed(b"\x1b]4;1;?\x07\x1b]10;?\x07"));
+        assert_eq!(screen.palette_override(1), Some([255, 0, 0]));
+        screen.apply(&Op::Reset);
+        assert_eq!(screen.palette_override(1), None);
+        assert_eq!(screen.default_fg_override(), None);
+        assert_eq!(screen.default_bg_override(), None);
     }
 
     #[test]
