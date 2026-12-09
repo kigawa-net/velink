@@ -558,7 +558,26 @@ pub struct Shared {
     /// with a stderr audit line, `allow` bridges silently. Unknown launches
     /// allow to preserve legacy browser launches.
     clipboard_rules: Mutex<BTreeMap<u64, ClipboardRule>>,
+    /// Clipboard text an `ask` application copied, held back from the host
+    /// until the shell approves it. At most one transfer waits: a newer
+    /// copy replaces the older one. Entries expire after
+    /// `PENDING_EXPORT_TIMEOUT`.
+    pending_export: Mutex<Option<PendingExport>>,
 }
+
+/// Clipboard text waiting for shell approval (NA-16 `ask` on export).
+#[derive(Clone)]
+struct PendingExport {
+    app: String,
+    text: String,
+    at: std::time::Instant,
+    via: &'static str,
+}
+
+/// How long an `ask` export waits for shell approval before it is
+/// dropped. Approval is interactive, so the window is generous; expiry
+/// fails closed (the text never reaches the host).
+const PENDING_EXPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Clipboard rule recorded per launch: the application name for audit
 /// lines plus its manifest `permissions.clipboard` policy.
@@ -627,6 +646,7 @@ impl Shared {
             containers: Mutex::new(ContainerRuntime::from_env()),
             launches: Mutex::new(BTreeMap::new()),
             clipboard_rules: Mutex::new(BTreeMap::new()),
+            pending_export: Mutex::new(None),
         }
     }
 
@@ -1095,6 +1115,80 @@ impl Shared {
             .remove(&launch);
     }
 
+    /// Hold an `ask` export back from the host until the shell approves
+    /// it. Replaces any earlier pending transfer.
+    pub fn stage_export(&self, app: &str, text: String, via: &'static str) {
+        eprintln!(
+            "velink-compositor: clipboard ask export app={app} bytes={} via={via} awaiting approval",
+            text.len()
+        );
+        *self.pending_export.lock().expect("pending export") = Some(PendingExport {
+            app: app.to_owned(),
+            text,
+            at: std::time::Instant::now(),
+            via,
+        });
+    }
+
+    /// The pending `ask` export for the shell approval dialog: application,
+    /// byte count and age. Expired entries are dropped and read as absent.
+    pub fn pending_export_info(&self) -> Option<(String, u64, u64)> {
+        let mut pending = self.pending_export.lock().expect("pending export");
+        let export = pending.take()?;
+        if export.at.elapsed() >= PENDING_EXPORT_TIMEOUT {
+            eprintln!(
+                "velink-compositor: clipboard ask export app={} bytes={} via={} expired",
+                export.app,
+                export.text.len(),
+                export.via
+            );
+            return None;
+        }
+        let info = (
+            export.app.clone(),
+            export.text.len() as u64,
+            export.at.elapsed().as_secs(),
+        );
+        *pending = Some(export);
+        Some(info)
+    }
+
+    /// Resolve the pending `ask` export. Approving publishes the text to
+    /// the host clipboard; denying drops it. Returns whether anything was
+    /// pending (and unexpired).
+    pub fn resolve_export(&self, approve: bool) -> bool {
+        let mut pending = self.pending_export.lock().expect("pending export");
+        let Some(export) = pending.take() else {
+            return false;
+        };
+        if export.at.elapsed() >= PENDING_EXPORT_TIMEOUT {
+            eprintln!(
+                "velink-compositor: clipboard ask export app={} bytes={} via={} expired on resolve",
+                export.app,
+                export.text.len(),
+                export.via
+            );
+            return false;
+        }
+        if approve {
+            eprintln!(
+                "velink-compositor: clipboard ask export app={} bytes={} via={} approved",
+                export.app,
+                export.text.len(),
+                export.via
+            );
+            self.set_host_clipboard(export.text);
+        } else {
+            eprintln!(
+                "velink-compositor: clipboard ask export app={} bytes={} via={} denied",
+                export.app,
+                export.text.len(),
+                export.via
+            );
+        }
+        true
+    }
+
     /// The clipboard rule behind a window, following popup parents.
     /// Used for `ask` audit lines; `None` means bridge silently.
     pub fn clipboard_rule_for_window(&self, window: u64) -> Option<(String, String)> {
@@ -1506,7 +1600,35 @@ mod tests {
         assert_eq!(shared.clipboard_rule_for_window(u64::MAX), None);
     }
 
-    /// A fake container CLI that records its arguments instead of running a
+    #[test]
+    fn ask_exports_wait_for_approval_and_expire_closed() {
+        let shared = Shared::new();
+        assert_eq!(shared.pending_export_info(), None);
+        assert!(!shared.resolve_export(true));
+        shared.stage_export("editor", "secret".to_owned(), "wayland");
+        let (app, bytes, _) = shared.pending_export_info().unwrap();
+        assert_eq!(app, "editor");
+        assert_eq!(bytes, 6);
+        // Denying drops the text: nothing reaches the host clipboard.
+        assert!(shared.resolve_export(false));
+        assert_eq!(shared.pending_export_info(), None);
+        assert_eq!(shared.host_clipboard(), (0, String::new()));
+        // Approving publishes it.
+        shared.stage_export("editor", "hello".to_owned(), "x11");
+        assert!(shared.resolve_export(true));
+        assert_eq!(shared.pending_export_info(), None);
+        assert_eq!(shared.host_clipboard().1, "hello");
+        // Expired entries read as absent and resolve as nothing pending.
+        shared.stage_export("editor", "stale".to_owned(), "wayland");
+        {
+            let mut pending = shared.pending_export.lock().expect("pending export");
+            let export = pending.as_mut().unwrap();
+            export.at -= super::PENDING_EXPORT_TIMEOUT + std::time::Duration::from_secs(1);
+        }
+        assert_eq!(shared.pending_export_info(), None);
+        assert!(!shared.resolve_export(true));
+        assert_eq!(shared.host_clipboard().1, "hello");
+    }
     /// container. Lets the compositor path be tested without Podman.
     fn stub_container_bin(log: &std::path::Path) -> std::path::PathBuf {
         let dir = log.parent().unwrap().join("bin");

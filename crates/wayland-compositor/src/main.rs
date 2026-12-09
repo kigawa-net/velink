@@ -118,6 +118,26 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> 
             write_message(&mut stream, &response, &[])?;
             continue;
         }
+        if matches!(&request, Request::GetPendingExport) {
+            match shared.pending_export_info() {
+                Some((app, bytes, age_secs)) => write_message(
+                    &mut stream,
+                    &Response::PendingExport {
+                        app,
+                        bytes,
+                        age_secs,
+                    },
+                    &[],
+                )?,
+                None => write_message(&mut stream, &Response::NoPendingExport, &[])?,
+            };
+            continue;
+        }
+        if let Request::ResolvePendingExport { approve } = &request {
+            let had_pending = shared.resolve_export(*approve);
+            write_message(&mut stream, &Response::ResolvedExport { had_pending }, &[])?;
+            continue;
+        }
         if !payload.is_empty() {
             write_message(
                 &mut stream,
@@ -285,6 +305,8 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> 
             }
             Request::SetClipboard => Response::Ok,
             Request::GetClipboard => Response::Ok,
+            Request::GetPendingExport => Response::Ok,
+            Request::ResolvePendingExport { .. } => Response::Ok,
             Request::GetCursor => Response::Cursor {
                 name: shared.cursor(),
             },
