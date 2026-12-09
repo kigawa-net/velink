@@ -197,9 +197,10 @@ viewer の見た目と RFB デコーダは `/vnc` と同じ。違うのは入力
   フォーカス喪失でキーが押しっぱなしになるのを防ぐ。client はフォーカス変化で
   必ず `Focus` を送り、`focus_epoch` を進める（`ClientRelay::focus`）。
 - **feedback**: client は受領した video frame ごとに `FrameAcked{surface, frame_id}`
-  を返す（`ClientRelay::feedback`→ 両 bridge）。agent は epoch を検証して捨てる
+  を返す（`ClientRelay::feedback`→ 両 bridge）。さらに 2 秒ごとに `Stats{fps,
+  bitrate_bps, dropped}` を送る（`StreamStats` が frame_id の番兵で欠番を数える。
+  再接続級の跳びは再同期として数えない）。agent は epoch を検証して捨てる
   （現段階では統計を取らない）。将来の adaptive bitrate（Phase 3）はここを読む。
-  単位 frame ごとの ack は Phase 1 の量で問題ない。まとめて送るのは必要になってから。
 - **権威の分離**: §3 の表どおり。`Welcome` の stamp が connection epoch と
   runtime generation を伝える。
 
