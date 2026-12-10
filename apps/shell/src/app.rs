@@ -96,6 +96,14 @@ struct TerminalState {
     /// Last focus state sent to the application (`None` until it first
     /// changes while DECSET 1004 is on).
     focus_reported: Option<bool>,
+    /// Text selection anchor (drag start), in visible (row, col) cells.
+    /// Only while the application doesn't want the mouse; mouse-reporting
+    /// apps get every drag instead.
+    sel_anchor: Option<(usize, usize)>,
+    /// Current selection end, in visible (row, col) cells.
+    sel_end: Option<(usize, usize)>,
+    /// Whether a selection drag is in flight.
+    sel_dragging: bool,
 }
 
 impl TerminalState {
@@ -548,6 +556,9 @@ impl Shell {
                         preedit: String::new(),
                         finished: false,
                         focus_reported: None,
+                        sel_anchor: None,
+                        sel_end: None,
+                        sel_dragging: false,
                     };
                     let banner = state.read();
                     let ops = state.parser.feed(&banner);
@@ -584,6 +595,9 @@ impl Shell {
                 preedit: String::new(),
                 finished: false,
                 focus_reported: None,
+                sel_anchor: None,
+                sel_end: None,
+                sel_dragging: false,
             },
         );
         Ok(())
@@ -3103,6 +3117,18 @@ impl Shell {
                     if !pressed {
                         continue;
                     }
+                    if is_selection_copy(key, modifiers) {
+                        // Ctrl+Shift+C copies the selection. With none it
+                        // falls through, so plain Ctrl+C still interrupts.
+                        let text = self.terminals.get(&tab).and_then(|state| {
+                            let (anchor, end) = state.sel_anchor.zip(state.sel_end)?;
+                            Some(state.screen.selected_text(anchor, end))
+                        });
+                        if let Some(text) = text.filter(|text| !text.is_empty()) {
+                            ctx.copy_text(text);
+                            continue;
+                        }
+                    }
                     if matches!(key, Key::PageUp | Key::PageDown)
                         && modifiers.shift
                         && !modifiers.ctrl
@@ -3854,6 +3880,11 @@ impl Shell {
         if cols != state.screen.cols() || rows != state.screen.rows() {
             state.screen.resize(cols, rows);
             state.resize(cols as u16, rows as u16);
+            // Cell coordinates change, so a selection would point at
+            // the wrong text: drop it.
+            state.sel_anchor = None;
+            state.sel_end = None;
+            state.sel_dragging = false;
         }
 
         let origin = pos2(rect.left() + 4.0, rect.top() + 4.0);
@@ -3882,6 +3913,12 @@ impl Shell {
             let mut run_strike = false;
             let mut run_link: Option<u32> = None;
             let mut run_blink = false;
+            let mut run_sel = false;
+            // Selection in top-to-bottom order for the per-cell check.
+            let sel = state
+                .sel_anchor
+                .zip(state.sel_end)
+                .map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
             let screen = &state.screen;
             let flush_run = |col: &mut usize,
                              run_start: &mut usize,
@@ -3894,7 +3931,8 @@ impl Shell {
                              inverse: bool,
                              strike: bool,
                              link: Option<u32>,
-                             blink: bool| {
+                             blink: bool,
+                             selected: bool| {
                 if run.is_empty() {
                     return;
                 }
@@ -3912,6 +3950,13 @@ impl Shell {
                         .default_bg_override()
                         .map(|[r, g, b]| Color32::from_rgb(r, g, b)),
                     other => Some(ansi_color(other, false, screen)),
+                };
+                // Selected runs sit on the accent wash so the range is
+                // visible whatever colors the application set.
+                let bg_paint = if selected {
+                    Some(theme::accent().gamma_multiply(0.45))
+                } else {
+                    bg_paint
                 };
                 if let Some(color) = bg_paint {
                     painter.rect_filled(
@@ -3969,6 +4014,10 @@ impl Shell {
                     col += 1;
                     continue;
                 }
+                // Selection is a run boundary so the wash starts and
+                // ends exactly on the selected cells.
+                let selected =
+                    sel.is_some_and(|(start, end)| (row, col) >= start && (row, col) <= end);
                 if cell.fg != run_fg
                     || cell.bg != run_bg
                     || cell.bold != run_bold
@@ -3978,6 +4027,7 @@ impl Shell {
                     || cell.inverse != run_inverse
                     || cell.strikethrough != run_strike
                     || cell.link != run_link
+                    || selected != run_sel
                 {
                     flush_run(
                         &mut col,
@@ -3992,6 +4042,7 @@ impl Shell {
                         run_strike,
                         run_link,
                         run_blink,
+                        run_sel,
                     );
                     run_fg = cell.fg;
                     run_bg = cell.bg;
@@ -4002,6 +4053,7 @@ impl Shell {
                     run_inverse = cell.inverse;
                     run_strike = cell.strikethrough;
                     run_link = cell.link;
+                    run_sel = selected;
                 }
                 run.push(cell.ch);
                 saw_blink |= cell.blink;
@@ -4020,6 +4072,7 @@ impl Shell {
                 run_strike,
                 run_link,
                 run_blink,
+                run_sel,
             );
         }
 
@@ -4067,6 +4120,43 @@ impl Shell {
                     open_link(url);
                 }
             }
+        }
+
+        // Text selection: dragging the primary button selects visible
+        // cells, but only while the application doesn't want the mouse
+        // (mouse-reporting apps get every drag instead).
+        if state.screen.mouse_mode() == MouseMode::Off {
+            let (down, hover) = ui
+                .ctx()
+                .input(|input| (input.pointer.primary_down(), input.pointer.hover_pos()));
+            if down {
+                if let Some(pos) = hover {
+                    let col = ((pos.x - origin.x) / char_width).floor() as i32;
+                    let row = ((pos.y - origin.y) / row_height).floor() as i32;
+                    if col >= 0 && row >= 0 {
+                        // Clamp to the grid so dragging past the edge
+                        // extends to the last cell instead of vanishing.
+                        let cell = (
+                            (row as usize).min(state.screen.rows().saturating_sub(1)),
+                            (col as usize).min(state.screen.cols().saturating_sub(1)),
+                        );
+                        if !state.sel_dragging {
+                            state.sel_dragging = true;
+                            state.sel_anchor = Some(cell);
+                        }
+                        state.sel_end = Some(cell);
+                    }
+                }
+            } else if state.sel_dragging {
+                state.sel_dragging = false;
+                // A plain click clears the selection.
+                if state.sel_anchor == state.sel_end {
+                    state.sel_anchor = None;
+                    state.sel_end = None;
+                }
+            }
+        } else {
+            state.sel_dragging = false;
         }
 
         if focused && state.screen.is_live() && state.screen.cursor_visible() {
@@ -4823,6 +4913,12 @@ fn builtin_palette_rgb(index: u8) -> [u8; 3] {
         let gray = 8 + 10 * (index - 232);
         [gray, gray, gray]
     }
+}
+
+/// Whether a key press copies the terminal selection: Ctrl+Shift+C.
+/// Plain Ctrl+C (no Shift) is left alone so it still interrupts.
+fn is_selection_copy(key: Key, modifiers: Modifiers) -> bool {
+    matches!(key, Key::C) && modifiers.ctrl && modifiers.shift
 }
 
 /// Whether blinking text shows at `now` (egui seconds). A 1 Hz square
@@ -6754,6 +6850,21 @@ mod tests {
         assert_eq!(builtin_palette_rgb(16), [0, 0, 0]);
         assert_eq!(builtin_palette_rgb(231), [255, 255, 255]);
         assert_eq!(builtin_palette_rgb(232), [8, 8, 8]);
+    }
+
+    #[test]
+    fn selection_copy_key_is_ctrl_shift_c_only() {
+        assert!(is_selection_copy(
+            Key::C,
+            Modifiers::CTRL | Modifiers::SHIFT
+        ));
+        // Plain Ctrl+C still interrupts; anything else types.
+        assert!(!is_selection_copy(Key::C, Modifiers::CTRL));
+        assert!(!is_selection_copy(Key::C, Modifiers::NONE));
+        assert!(!is_selection_copy(
+            Key::V,
+            Modifiers::CTRL | Modifiers::SHIFT
+        ));
     }
 
     #[test]

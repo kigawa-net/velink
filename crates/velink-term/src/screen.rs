@@ -370,6 +370,41 @@ impl Screen {
         })
     }
 
+    /// Text inside a visible-cell rectangle, either corner first.
+    /// Wide-character spacers are skipped, each line is right-trimmed,
+    /// lines join with `\n`. Out-of-range corners clamp to the cells
+    /// that exist.
+    pub fn selected_text(&self, a: (usize, usize), b: (usize, usize)) -> String {
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        let mut out = String::new();
+        for row in start.0..=end.0 {
+            let Some(line) = self.visible_line(row) else {
+                break;
+            };
+            let last = line.len().saturating_sub(1);
+            let (from, to) = if row == start.0 && row == end.0 {
+                (start.1, end.1)
+            } else if row == start.0 {
+                (start.1, last)
+            } else if row == end.0 {
+                (0, end.1)
+            } else {
+                (0, last)
+            };
+            if row > start.0 {
+                out.push('\n');
+            }
+            let text: String = line
+                .iter()
+                .enumerate()
+                .filter(|(col, cell)| *col >= from && *col <= to && cell.ch != '\0')
+                .map(|(_, cell)| cell.ch)
+                .collect();
+            out.push_str(text.trim_end());
+        }
+        out
+    }
+
     pub fn cols(&self) -> usize {
         self.cols
     }
@@ -1739,6 +1774,21 @@ mod tests {
         screen.apply(&Op::Reset);
         screen.apply_all(&Parser::new().feed(b"X"));
         assert!(!screen.visible_line(0).expect("row")[0].blink);
+    }
+
+    #[test]
+    fn selected_text_covers_rectangles_either_corner_first() {
+        let mut screen = Screen::new(10, 3);
+        screen.apply_all(&Parser::new().feed(b"hello\r\nwide \xe3\x81\x82\r\nbye"));
+        assert_eq!(screen.selected_text((0, 0), (0, 4)), "hello");
+        // Trailing blanks trim, and reversed corners match.
+        assert_eq!(screen.selected_text((0, 4), (0, 0)), "hello");
+        assert_eq!(screen.selected_text((0, 1), (1, 6)), "ello\nwide あ");
+        // Single cell and empty tail.
+        assert_eq!(screen.selected_text((2, 0), (2, 0)), "b");
+        assert_eq!(screen.selected_text((2, 5), (2, 9)), "");
+        // Past-the-end corners clamp to what exists.
+        assert_eq!(screen.selected_text((0, 0), (9, 99)), "hello\nwide あ\nbye");
     }
 
     #[test]
