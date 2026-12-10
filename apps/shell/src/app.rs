@@ -19,7 +19,7 @@ use velink_core::{
 };
 use velink_term::{
     Color as TermColor, CursorShape as TermCursorShape, MouseMode, Parser as VtParser, PtySession,
-    PtySize, Screen as TermScreen, encode_mouse,
+    PtySize, Screen as TermScreen, SearchMatch as TermSearchMatch, encode_mouse,
 };
 
 use crate::audit::AuditLog;
@@ -104,6 +104,16 @@ struct TerminalState {
     sel_end: Option<(usize, usize)>,
     /// Whether a selection drag is in flight.
     sel_dragging: bool,
+    /// Quick-find state (Ctrl+Shift+F). `None` while closed.
+    find: Option<FindState>,
+}
+
+/// Quick-find state for a terminal tab: the query, its buffer-space
+/// hits in order, and which hit is current.
+struct FindState {
+    query: String,
+    matches: Vec<TermSearchMatch>,
+    current: usize,
 }
 
 impl TerminalState {
@@ -559,6 +569,7 @@ impl Shell {
                         sel_anchor: None,
                         sel_end: None,
                         sel_dragging: false,
+                        find: None,
                     };
                     let banner = state.read();
                     let ops = state.parser.feed(&banner);
@@ -598,6 +609,7 @@ impl Shell {
                 sel_anchor: None,
                 sel_end: None,
                 sel_dragging: false,
+                find: None,
             },
         );
         Ok(())
@@ -3083,6 +3095,22 @@ impl Shell {
                     }
                 }
                 Event::Text(text) => {
+                    // While quick-find is open, typing edits the query
+                    // instead of reaching the application.
+                    if self
+                        .terminals
+                        .get(&tab)
+                        .is_some_and(|state| state.find.is_some())
+                    {
+                        if let Some(state) = self.terminals.get_mut(&tab) {
+                            if let Some(find) = &mut state.find {
+                                find.query.push_str(&text);
+                            }
+                            refresh_find(&mut *state);
+                            reveal_find_match(&mut *state);
+                        }
+                        continue;
+                    }
                     // Skip text that already arrived as an IME commit, and
                     // text produced by Alt+key: the key event already sent
                     // the ESC-prefixed form.
@@ -3116,6 +3144,56 @@ impl Shell {
                 } => {
                     if !pressed {
                         continue;
+                    }
+                    if matches!(key, Key::F) && modifiers.ctrl && modifiers.shift {
+                        // Quick-find opens on Ctrl+Shift+F and takes over
+                        // typing until Escape closes it.
+                        if let Some(state) = self.terminals.get_mut(&tab) {
+                            state.find = Some(FindState {
+                                query: String::new(),
+                                matches: Vec::new(),
+                                current: 0,
+                            });
+                        }
+                        continue;
+                    }
+                    if self
+                        .terminals
+                        .get(&tab)
+                        .is_some_and(|state| state.find.is_some())
+                    {
+                        let mut handled = true;
+                        if let Some(state) = self.terminals.get_mut(&tab) {
+                            match key {
+                                Key::Escape => state.find = None,
+                                Key::Backspace => {
+                                    if let Some(find) = &mut state.find {
+                                        find.query.pop();
+                                    }
+                                    refresh_find(&mut *state);
+                                }
+                                Key::Enter => {
+                                    if let Some(find) = &state.find
+                                        && !find.matches.is_empty()
+                                    {
+                                        let len = find.matches.len();
+                                        let next = if modifiers.shift {
+                                            find.current.checked_sub(1).unwrap_or(len - 1)
+                                        } else {
+                                            (find.current + 1) % len
+                                        };
+                                        if let Some(find) = &mut state.find {
+                                            find.current = next;
+                                        }
+                                        reveal_find_match(&mut *state);
+                                    }
+                                }
+                                _ => handled = false,
+                            }
+                        }
+                        if handled {
+                            continue;
+                        }
                     }
                     if is_selection_copy(key, modifiers) {
                         // Ctrl+Shift+C copies the selection. With none it
@@ -3886,6 +3964,12 @@ impl Shell {
             state.sel_end = None;
             state.sel_dragging = false;
         }
+        // Quick-find hits recompute every frame while open so new
+        // output and scrollback trims stay accurate; the current
+        // index is kept, and jumps happen only on navigation.
+        if state.find.is_some() {
+            refresh_find(&mut *state);
+        }
 
         let origin = pos2(rect.left() + 4.0, rect.top() + 4.0);
         let painter = ui.painter().clone();
@@ -3915,11 +3999,17 @@ impl Shell {
             let mut run_link: Option<u32> = None;
             let mut run_blink = false;
             let mut run_sel = false;
+            let mut run_find: Option<bool> = None;
             // Selection in top-to-bottom order for the per-cell check.
             let sel = state
                 .sel_anchor
                 .zip(state.sel_end)
                 .map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
+            // Buffer line of the first visible row, for find hits.
+            let history = state
+                .screen
+                .scrollback_len()
+                .saturating_sub(state.screen.scroll_offset());
             let screen = &state.screen;
             let flush_run = |col: &mut usize,
                              run_start: &mut usize,
@@ -3933,7 +4023,8 @@ impl Shell {
                              strike: bool,
                              link: Option<u32>,
                              blink: bool,
-                             selected: bool| {
+                             selected: bool,
+                             find_hit: Option<bool>| {
                 if run.is_empty() {
                     return;
                 }
@@ -3953,11 +4044,27 @@ impl Shell {
                     other => Some(ansi_color(other, false, screen)),
                 };
                 // Selected runs sit on the accent wash so the range is
-                // visible whatever colors the application set.
-                let bg_paint = if selected {
-                    Some(theme::accent().gamma_multiply(0.45))
+                // visible whatever colors the application set. Find hits
+                // override the run colors instead: the current hit sits
+                // on solid accent with page text, the rest on a wash.
+                let (text_color, bg_paint) = if selected {
+                    (
+                        apply_dim(ansi_color(fg, bold, screen), dim),
+                        Some(theme::accent().gamma_multiply(0.45)),
+                    )
                 } else {
-                    bg_paint
+                    let text_color = if link.is_some() {
+                        // Linked runs get the accent color and an underline
+                        // even without SGR 4, the way browsers show links.
+                        theme::accent()
+                    } else {
+                        apply_dim(ansi_color(fg, bold, screen), dim)
+                    };
+                    match find_hit {
+                        Some(true) => (theme::page_bg(), Some(theme::accent())),
+                        Some(false) => (text_color, Some(theme::accent().gamma_multiply(0.3))),
+                        None => (text_color, bg_paint),
+                    }
                 };
                 if let Some(color) = bg_paint {
                     painter.rect_filled(
@@ -3966,13 +4073,6 @@ impl Shell {
                         color,
                     );
                 }
-                let text_color = if link.is_some() {
-                    // Linked runs get the accent color and an underline
-                    // even without SGR 4, the way browsers show links.
-                    theme::accent()
-                } else {
-                    apply_dim(ansi_color(fg, bold, screen), dim)
-                };
                 // Blinking text hides on the off phase; the background
                 // stays, the way terminals blank only the glyphs.
                 let show = !blink || blink_on;
@@ -4008,6 +4108,17 @@ impl Shell {
                 }
                 *run_start = *col;
             };
+            // Find hits on this row, for the highlight runs: each hit
+            // is (start column, length, whether current).
+            let buf_line = history + row;
+            let mut row_find: Vec<(usize, usize, bool)> = Vec::new();
+            if let Some(find) = &state.find {
+                for (index, hit) in find.matches.iter().enumerate() {
+                    if hit.line == buf_line {
+                        row_find.push((hit.col, hit.len, index == find.current));
+                    }
+                }
+            }
             for cell in line.iter() {
                 if cell.ch == '\0' {
                     // The spacer half of a wide character: consume the
@@ -4016,9 +4127,14 @@ impl Shell {
                     continue;
                 }
                 // Selection is a run boundary so the wash starts and
-                // ends exactly on the selected cells.
+                // ends exactly on the selected cells. Find hits split
+                // runs the same way for their highlight.
                 let selected =
                     sel.is_some_and(|(start, end)| (row, col) >= start && (row, col) <= end);
+                let find_hit = row_find
+                    .iter()
+                    .find(|(start, len, _)| col >= *start && col < start + len)
+                    .map(|(_, _, current)| *current);
                 if cell.fg != run_fg
                     || cell.bg != run_bg
                     || cell.bold != run_bold
@@ -4029,6 +4145,7 @@ impl Shell {
                     || cell.strikethrough != run_strike
                     || cell.link != run_link
                     || selected != run_sel
+                    || find_hit != run_find
                 {
                     flush_run(
                         &mut col,
@@ -4044,6 +4161,7 @@ impl Shell {
                         run_link,
                         run_blink,
                         run_sel,
+                        run_find,
                     );
                     run_fg = cell.fg;
                     run_bg = cell.bg;
@@ -4055,6 +4173,7 @@ impl Shell {
                     run_strike = cell.strikethrough;
                     run_link = cell.link;
                     run_sel = selected;
+                    run_find = find_hit;
                 }
                 run.push(cell.ch);
                 saw_blink |= cell.blink;
@@ -4074,6 +4193,38 @@ impl Shell {
                 run_link,
                 run_blink,
                 run_sel,
+                run_find,
+            );
+        }
+
+        // Quick-find bar: an overlay on the first row, so the grid
+        // underneath keeps its geometry while searching.
+        if let Some(find) = &state.find {
+            let label = find_bar_text(&find.query, find.current, find.matches.len());
+            let text_width: f32 = ui.ctx().fonts(|fonts| {
+                label
+                    .chars()
+                    .map(|ch| fonts.glyph_width(&font_id, ch))
+                    .sum()
+            });
+            let bar = Rect::from_min_size(
+                origin,
+                vec2((text_width + 16.0).min(rect.width()), row_height + 6.0),
+            );
+            ui.painter()
+                .rect_filled(bar, CornerRadius::ZERO, theme::panel());
+            ui.painter().rect_stroke(
+                bar,
+                CornerRadius::ZERO,
+                Stroke::new(1.0_f32, theme::accent()),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                pos2(origin.x + 8.0, origin.y + 3.0),
+                Align2::LEFT_TOP,
+                label,
+                font_id.clone(),
+                ansi_color(TermColor::Default, false, &state.screen),
             );
         }
 
@@ -4929,6 +5080,42 @@ fn builtin_palette_rgb(index: u8) -> [u8; 3] {
 /// Plain Ctrl+C (no Shift) is left alone so it still interrupts.
 fn is_selection_copy(key: Key, modifiers: Modifiers) -> bool {
     matches!(key, Key::C) && modifiers.ctrl && modifiers.shift
+}
+
+/// Recompute a tab's quick-find hits for its current query, keeping
+/// the current index inside the new list.
+fn refresh_find(state: &mut TerminalState) {
+    let Some(find) = &mut state.find else {
+        return;
+    };
+    find.matches = state.screen.search(&find.query);
+    find.current = find.current.min(find.matches.len().saturating_sub(1));
+}
+
+/// Scroll the view so the current quick-find hit lands mid-screen.
+fn reveal_find_match(state: &mut TerminalState) {
+    let (line, rows) = match &state.find {
+        Some(find) => match find.matches.get(find.current) {
+            Some(hit) => (hit.line, state.screen.rows()),
+            None => return,
+        },
+        None => return,
+    };
+    let offset = state.screen.scroll_offset_for_line(line, rows / 2);
+    state.screen.set_scroll_offset(offset);
+}
+
+/// One-line status for the quick-find bar.
+fn find_bar_text(query: &str, current: usize, total: usize) -> String {
+    if total == 0 {
+        format!("Find: {query}  (no matches — Esc to close)")
+    } else {
+        format!(
+            "Find: {query}  {}/{}  (Enter next, Esc close)",
+            current + 1,
+            total
+        )
+    }
 }
 
 /// Whether blinking text shows at `now` (egui seconds). A 1 Hz square
@@ -6860,6 +7047,22 @@ mod tests {
         assert_eq!(builtin_palette_rgb(16), [0, 0, 0]);
         assert_eq!(builtin_palette_rgb(231), [255, 255, 255]);
         assert_eq!(builtin_palette_rgb(232), [8, 8, 8]);
+    }
+
+    #[test]
+    fn find_bar_counts_hits_one_based() {
+        assert_eq!(
+            find_bar_text("main", 0, 3),
+            "Find: main  1/3  (Enter next, Esc close)"
+        );
+        assert_eq!(
+            find_bar_text("main", 2, 3),
+            "Find: main  3/3  (Enter next, Esc close)"
+        );
+        assert_eq!(
+            find_bar_text("zzz", 0, 0),
+            "Find: zzz  (no matches — Esc to close)"
+        );
     }
 
     #[test]

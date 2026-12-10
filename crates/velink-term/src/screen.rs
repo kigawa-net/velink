@@ -35,13 +35,23 @@ pub enum MouseMode {
     Motion,
 }
 
-/// Cursor rendering shape (DECSCUSR). Blink is accepted but ignored.
+/// Cursor rendering shape (DECSCUSR). The blink bit is tracked
+/// separately on the screen; see [`Screen::cursor_blink`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CursorShape {
     #[default]
     Block,
     Underline,
     Bar,
+}
+
+/// One literal search hit: buffer line (`0..` over scrollback, then the
+/// live grid), starting cell column, and length in cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub line: usize,
+    pub col: usize,
+    pub len: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -448,6 +458,83 @@ impl Screen {
 
     pub fn scrollback_len(&self) -> usize {
         self.scrollback.len()
+    }
+
+    /// Set the scroll offset directly, clamped to available history.
+    pub fn set_scroll_offset(&mut self, offset: usize) {
+        self.scroll_offset = offset.min(self.scrollback.len());
+    }
+
+    /// A line of the whole buffer: scrollback first, then the live grid.
+    /// `None` past the end.
+    pub fn buffer_line(&self, line: usize) -> Option<&[Cell]> {
+        if line < self.scrollback.len() {
+            Some(&self.scrollback[line])
+        } else {
+            self.grid
+                .get(line - self.scrollback.len())
+                .map(Vec::as_slice)
+        }
+    }
+
+    /// Buffer line count: scrollback plus the live grid.
+    pub fn buffer_line_count(&self) -> usize {
+        self.scrollback.len() + self.rows
+    }
+
+    /// Scroll offset that puts buffer `line` on `view_row`, for jumping
+    /// search results into view. Clamped to available history: lines
+    /// that cannot reach the row land as close as possible.
+    pub fn scroll_offset_for_line(&self, line: usize, view_row: usize) -> usize {
+        self.scrollback
+            .len()
+            .saturating_sub(line.saturating_sub(view_row))
+    }
+
+    /// Literal, case-insensitive search over the whole buffer. Columns
+    /// are cell columns (wide glyphs cover two); overlapping matches
+    /// all count. An empty query matches nothing.
+    pub fn search(&self, query: &str) -> Vec<SearchMatch> {
+        let needle: Vec<char> = query.to_lowercase().chars().collect();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for line in 0..self.buffer_line_count() {
+            let Some(cells) = self.buffer_line(line) else {
+                continue;
+            };
+            // Cell column per character, skipping wide spacers.
+            let mut chars: Vec<(usize, char)> = Vec::new();
+            for (col, cell) in cells.iter().enumerate() {
+                if cell.ch != '\0' {
+                    chars.push((col, cell.ch));
+                }
+            }
+            let haystack: Vec<char> = chars
+                .iter()
+                .map(|(_, ch)| ch.to_lowercase().next().unwrap_or(*ch))
+                .collect();
+            if haystack.len() < needle.len() {
+                continue;
+            }
+            for i in 0..=(haystack.len() - needle.len()) {
+                if haystack[i..].starts_with(&needle) {
+                    let (start_col, _) = chars[i];
+                    // Lowercase can change character counts in theory;
+                    // skip rather than misplace when it does.
+                    let Some((end_col, _)) = chars.get(i + needle.len() - 1) else {
+                        continue;
+                    };
+                    out.push(SearchMatch {
+                        line,
+                        col: start_col,
+                        len: end_col - start_col + 1,
+                    });
+                }
+            }
+        }
+        out
     }
 
     pub fn apply(&mut self, op: &Op) {
@@ -1796,6 +1883,64 @@ mod tests {
         screen.apply(&Op::Reset);
         assert!(!screen.sync_updates());
         assert_eq!(screen.mode_report_state(true, 2026), 2);
+    }
+
+    #[test]
+    fn search_finds_literal_hits_case_insensitively() {
+        let mut screen = Screen::new(20, 4);
+        screen.apply_all(&Parser::new().feed(b"Hello hello\r\nwide \xe3\x81\x82 here\r\nbye"));
+        // Both cases hit; columns are cell columns.
+        let hits = screen.search("hello");
+        assert_eq!(
+            hits,
+            vec![
+                SearchMatch {
+                    line: 0,
+                    col: 0,
+                    len: 5
+                },
+                SearchMatch {
+                    line: 0,
+                    col: 6,
+                    len: 5
+                },
+            ]
+        );
+        // Wide glyphs: the hit covers both cells of あ.
+        let hits = screen.search("あ h");
+        assert_eq!(
+            hits,
+            vec![SearchMatch {
+                line: 1,
+                col: 5,
+                len: 4
+            }]
+        );
+        // Empty query matches nothing; missing text too.
+        assert!(screen.search("").is_empty());
+        assert!(screen.search("zzz").is_empty());
+        // Overlapping matches all count.
+        screen.apply_all(&Parser::new().feed(b"\x1b[3;1Haaa"));
+        let hits = screen.search("aa");
+        assert!(hits.iter().any(|hit| hit.line == 2 && hit.col == 0));
+        assert!(hits.iter().any(|hit| hit.line == 2 && hit.col == 1));
+    }
+
+    #[test]
+    fn scroll_offset_for_line_lands_mid_screen() {
+        let mut screen = Screen::new(10, 4);
+        for _ in 0..10 {
+            screen.apply_all(&Parser::new().feed(b"line\r\n"));
+        }
+        assert!(screen.scrollback_len() > 0);
+        // Buffer line 2 shown on view row 2 (rows/2) of a 4-row view.
+        let offset = screen.scroll_offset_for_line(2, 2);
+        let mut placed = screen.clone();
+        placed.set_scroll_offset(offset);
+        assert_eq!(placed.visible_line(2), placed.buffer_line(2));
+        // Past-the-end clamps to available history.
+        placed.set_scroll_offset(usize::MAX);
+        assert_eq!(placed.scroll_offset(), placed.scrollback_len());
     }
 
     #[test]
