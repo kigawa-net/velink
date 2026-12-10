@@ -4023,6 +4023,7 @@ impl Shell {
             let mut run_underline = false;
             let mut run_inverse = false;
             let mut run_strike = false;
+            let mut run_ul = TermColor::Default;
             let mut run_link: Option<u32> = None;
             let mut run_blink = false;
             let mut run_sel = false;
@@ -4048,6 +4049,7 @@ impl Shell {
                              underline: bool,
                              inverse: bool,
                              strike: bool,
+                             ul: TermColor,
                              link: Option<u32>,
                              blink: bool,
                              selected: bool,
@@ -4121,7 +4123,7 @@ impl Shell {
                             pos2(at.x, at.y + row_height - 2.0),
                             pos2(at.x + span, at.y + row_height - 2.0),
                         ],
-                        Stroke::new(1.0_f32, text_color),
+                        Stroke::new(1.0_f32, underline_color(ul, text_color, screen)),
                     );
                 }
                 if strike && show {
@@ -4170,6 +4172,7 @@ impl Shell {
                     || cell.underline != run_underline
                     || cell.inverse != run_inverse
                     || cell.strikethrough != run_strike
+                    || cell.ul != run_ul
                     || cell.link != run_link
                     || selected != run_sel
                     || find_hit != run_find
@@ -4185,6 +4188,7 @@ impl Shell {
                         run_underline,
                         run_inverse,
                         run_strike,
+                        run_ul,
                         run_link,
                         run_blink,
                         run_sel,
@@ -4198,6 +4202,7 @@ impl Shell {
                     run_underline = cell.underline;
                     run_inverse = cell.inverse;
                     run_strike = cell.strikethrough;
+                    run_ul = cell.ul;
                     run_link = cell.link;
                     run_sel = selected;
                     run_find = find_hit;
@@ -4217,6 +4222,7 @@ impl Shell {
                 run_underline,
                 run_inverse,
                 run_strike,
+                run_ul,
                 run_link,
                 run_blink,
                 run_sel,
@@ -5182,6 +5188,15 @@ fn find_bar_text(query: &str, current: usize, total: usize) -> String {
             current + 1,
             total
         )
+    }
+}
+
+/// Underline stroke color: the SGR 58 color when set, otherwise the
+/// run's text color.
+fn underline_color(ul: TermColor, text_color: Color32, screen: &TermScreen) -> Color32 {
+    match ul {
+        TermColor::Default => text_color,
+        other => ansi_color(other, false, screen),
     }
 }
 
@@ -7114,6 +7129,17 @@ mod tests {
         assert_eq!(builtin_palette_rgb(16), [0, 0, 0]);
         assert_eq!(builtin_palette_rgb(231), [255, 255, 255]);
         assert_eq!(builtin_palette_rgb(232), [8, 8, 8]);
+    }
+
+    #[test]
+    fn underline_follows_text_color_without_sgr_58() {
+        let screen = TermScreen::new(80, 24);
+        let text = Color32::from_rgb(10, 20, 30);
+        assert_eq!(underline_color(TermColor::Default, text, &screen), text);
+        assert_eq!(
+            underline_color(TermColor::Indexed(1), text, &screen),
+            ansi_color(TermColor::Indexed(1), false, &screen)
+        );
     }
 
     #[test]

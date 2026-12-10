@@ -17,6 +17,8 @@ pub struct Attributes {
     pub underline: bool,
     pub inverse: bool,
     pub strikethrough: bool,
+    /// Underline color (SGR 58/59). `Default` follows the text color.
+    pub ul: crate::screen::Color,
     pub fg: crate::screen::Color,
     pub bg: crate::screen::Color,
 }
@@ -637,7 +639,10 @@ impl Parser {
                     .saturating_add((byte - b'0') as u16);
                 *seen = true;
             }
-            b';' => {
+            b';' | b':' => {
+                // `:` separates SGR sub-parameters (e.g. `4:3`); other
+                // sequences never use it, so treating it like `;`
+                // keeps unknown forms from leaking as text.
                 params.push(*current);
                 *current = 0;
                 *seen = false;
@@ -837,6 +842,13 @@ fn sgr_attributes(params: &[u16]) -> Attributes {
                 index += extended_color(&params[index + 1..], &mut attrs.bg);
             }
             49 => attrs.bg = Color::Default,
+            58 => {
+                index += extended_color(&params[index + 1..], &mut attrs.ul);
+            }
+            // 59 resets the underline color. `4:x` styles degrade to
+            // a plain underline (4 sets it; other numbers are ignored
+            // unless they mean something on their own, like 0).
+            59 => attrs.ul = Color::Default,
             _ => {}
         }
         index += 1;
@@ -1098,6 +1110,49 @@ mod tests {
         let mut parser = Parser::new();
         let ops = parser.feed(b"\x1bPabc\x1bX");
         assert_eq!(ops, vec![Op::Text('X')]);
+    }
+
+    #[test]
+    fn sgr_underline_color_sets_and_clears() {
+        let ops = parse(b"\x1b[58;2;255;0;0mX\x1b[59mY");
+        assert!(matches!(
+            ops[0],
+            Op::SetAttributes(Attributes {
+                ul: Color::Rgb(255, 0, 0),
+                ..
+            })
+        ));
+        assert_eq!(ops[2], Op::SetAttributes(Attributes::default()));
+        // Colon sub-parameters work the same as semicolons.
+        let ops = parse(b"\x1b[58:5:200mX");
+        assert!(matches!(
+            ops[0],
+            Op::SetAttributes(Attributes {
+                ul: Color::Indexed(200),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn sgr_colon_params_do_not_leak_as_text() {
+        // `4:3` is a curly underline elsewhere; here it degrades to a
+        // plain underline with no leftover text.
+        assert_eq!(
+            parse(b"\x1b[4:3mX"),
+            vec![
+                Op::SetAttributes(Attributes {
+                    underline: true,
+                    ..Attributes::default()
+                }),
+                Op::Text('X'),
+            ]
+        );
+        // An unknown colon form is consumed, never printed.
+        assert_eq!(
+            parse(b"\x1b[999:888mX"),
+            vec![Op::SetAttributes(Attributes::default()), Op::Text('X')]
+        );
     }
 
     #[test]

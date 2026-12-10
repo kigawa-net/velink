@@ -64,6 +64,8 @@ pub struct Cell {
     pub strikethrough: bool,
     pub fg: Color,
     pub bg: Color,
+    /// Underline color (SGR 58). `Default` follows the text color.
+    pub ul: Color,
     /// Blinking text (SGR 5/6). The shell hides it on the off phase.
     pub blink: bool,
     /// Hyperlink from OSC 8, as an index into the screen's link table.
@@ -83,6 +85,7 @@ impl Default for Cell {
             strikethrough: false,
             fg: Color::Default,
             bg: Color::Default,
+            ul: Color::Default,
             link: None,
         }
     }
@@ -849,6 +852,7 @@ impl Screen {
             strikethrough: self.attrs.strikethrough,
             fg: self.attrs.fg,
             bg: self.attrs.bg,
+            ul: self.attrs.ul,
             link: self.current_link,
         };
         if width == 2 && self.cursor.col + 1 < self.cols {
@@ -1952,6 +1956,20 @@ mod tests {
         screen.apply_all(&Parser::new().feed(b"hi\x07"));
         assert_eq!(screen.line_text(0), Some("hi".to_owned()));
         assert_eq!(screen.cursor(), Cursor { row: 0, col: 2 });
+    }
+
+    #[test]
+    fn underline_color_rides_on_cells() {
+        let mut screen = Screen::new(10, 2);
+        screen.apply_all(&Parser::new().feed(b"\x1b[58;5;9mAB\x1b[59mCD"));
+        let line = screen.visible_line(0).expect("row");
+        assert_eq!(line[0].ul, Color::Indexed(9));
+        assert_eq!(line[1].ul, Color::Indexed(9));
+        assert_eq!(line[2].ul, Color::Default);
+        // SGR 0 clears it with everything else.
+        screen.apply_all(&Parser::new().feed(b"\x1b[58;5;9m\x1b[0mE"));
+        let line = screen.visible_line(0).expect("row");
+        assert_eq!(line[4].ul, Color::Default);
     }
 
     #[test]
