@@ -3858,6 +3858,10 @@ impl Shell {
 
         let origin = pos2(rect.left() + 4.0, rect.top() + 4.0);
         let painter = ui.painter().clone();
+        // Blink phase is loop-invariant; whether any blinked cell was
+        // drawn decides if a wake-up repaint is scheduled below.
+        let blink_on = blink_visible(ui.ctx().input(|input| input.time));
+        let mut saw_blink = false;
         for row in 0..state.screen.rows() {
             let Some(line) = state.screen.visible_line(row) else {
                 continue;
@@ -3877,6 +3881,7 @@ impl Shell {
             let mut run_inverse = false;
             let mut run_strike = false;
             let mut run_link: Option<u32> = None;
+            let mut run_blink = false;
             let screen = &state.screen;
             let flush_run = |col: &mut usize,
                              run_start: &mut usize,
@@ -3888,7 +3893,8 @@ impl Shell {
                              underline: bool,
                              inverse: bool,
                              strike: bool,
-                             link: Option<u32>| {
+                             link: Option<u32>,
+                             blink: bool| {
                 if run.is_empty() {
                     return;
                 }
@@ -3921,15 +3927,22 @@ impl Shell {
                 } else {
                     apply_dim(ansi_color(fg, bold, screen), dim)
                 };
-                painter.text(
-                    at,
-                    Align2::LEFT_TOP,
-                    std::mem::take(run),
-                    font_id.clone(),
-                    text_color,
-                );
+                // Blinking text hides on the off phase; the background
+                // stays, the way terminals blank only the glyphs.
+                let show = !blink || blink_on;
+                if show {
+                    painter.text(
+                        at,
+                        Align2::LEFT_TOP,
+                        std::mem::take(run),
+                        font_id.clone(),
+                        text_color,
+                    );
+                } else {
+                    run.clear();
+                }
                 let span = width as f32 * char_width;
-                if underline || link.is_some() {
+                if (underline || link.is_some()) && show {
                     painter.line_segment(
                         [
                             pos2(at.x, at.y + row_height - 2.0),
@@ -3938,7 +3951,7 @@ impl Shell {
                         Stroke::new(1.0_f32, text_color),
                     );
                 }
-                if strike {
+                if strike && show {
                     painter.line_segment(
                         [
                             pos2(at.x, at.y + row_height * 0.55),
@@ -3960,6 +3973,7 @@ impl Shell {
                     || cell.bg != run_bg
                     || cell.bold != run_bold
                     || cell.dim != run_dim
+                    || cell.blink != run_blink
                     || cell.underline != run_underline
                     || cell.inverse != run_inverse
                     || cell.strikethrough != run_strike
@@ -3977,17 +3991,20 @@ impl Shell {
                         run_inverse,
                         run_strike,
                         run_link,
+                        run_blink,
                     );
                     run_fg = cell.fg;
                     run_bg = cell.bg;
                     run_bold = cell.bold;
                     run_dim = cell.dim;
+                    run_blink = cell.blink;
                     run_underline = cell.underline;
                     run_inverse = cell.inverse;
                     run_strike = cell.strikethrough;
                     run_link = cell.link;
                 }
                 run.push(cell.ch);
+                saw_blink |= cell.blink;
                 col += 1;
             }
             flush_run(
@@ -4002,7 +4019,16 @@ impl Shell {
                 run_inverse,
                 run_strike,
                 run_link,
+                run_blink,
             );
+        }
+
+        if saw_blink {
+            // Keep blinking: wake up at the next on/off edge so the
+            // glyphs toggle even with no other activity.
+            let now = ui.ctx().input(|input| input.time);
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(0.5 - (now % 0.5)));
         }
 
         // Hyperlinks (OSC 8): hovering a linked cell shows its URL, and
@@ -4797,6 +4823,12 @@ fn builtin_palette_rgb(index: u8) -> [u8; 3] {
         let gray = 8 + 10 * (index - 232);
         [gray, gray, gray]
     }
+}
+
+/// Whether blinking text shows at `now` (egui seconds). A 1 Hz square
+/// wave: half a second on, half a second off, like hardware terminals.
+fn blink_visible(now: f64) -> bool {
+    now % 1.0 < 0.5
 }
 
 /// Whether a terminal hyperlink may be opened. Only local-safe
@@ -6722,6 +6754,17 @@ mod tests {
         assert_eq!(builtin_palette_rgb(16), [0, 0, 0]);
         assert_eq!(builtin_palette_rgb(231), [255, 255, 255]);
         assert_eq!(builtin_palette_rgb(232), [8, 8, 8]);
+    }
+
+    #[test]
+    fn blink_phase_toggles_each_half_second() {
+        assert!(blink_visible(0.0));
+        assert!(blink_visible(0.49));
+        assert!(!blink_visible(0.5));
+        assert!(!blink_visible(0.99));
+        assert!(blink_visible(1.0));
+        assert!(blink_visible(123.25));
+        assert!(!blink_visible(123.75));
     }
 
     #[test]

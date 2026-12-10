@@ -11,6 +11,9 @@ pub struct Attributes {
     pub bold: bool,
     /// Faint text (SGR 2). The shell renders it at reduced opacity.
     pub dim: bool,
+    /// Blinking text (SGR 5 slow, 6 rapid). The shell blinks both at
+    /// the same rate; SGR 25 stops it.
+    pub blink: bool,
     pub underline: bool,
     pub inverse: bool,
     pub strikethrough: bool,
@@ -810,9 +813,11 @@ fn sgr_attributes(params: &[u16]) -> Attributes {
                 attrs.dim = false;
             }
             4 => attrs.underline = true,
+            5 | 6 => attrs.blink = true,
             7 => attrs.inverse = true,
             9 => attrs.strikethrough = true,
             24 => attrs.underline = false,
+            25 => attrs.blink = false,
             27 => attrs.inverse = false,
             29 => attrs.strikethrough = false,
             30..=37 => attrs.fg = Color::Indexed((params[index] - 30) as u8),
@@ -1088,6 +1093,35 @@ mod tests {
         let mut parser = Parser::new();
         let ops = parser.feed(b"\x1bPabc\x1bX");
         assert_eq!(ops, vec![Op::Text('X')]);
+    }
+
+    #[test]
+    fn sgr_blink_sets_and_clears() {
+        // Both slow (5) and rapid (6) blink the same way.
+        let ops = parse(b"\x1b[5mX\x1b[6mY\x1b[25mZ");
+        assert!(matches!(
+            ops[0],
+            Op::SetAttributes(Attributes { blink: true, .. })
+        ));
+        assert!(matches!(
+            ops[2],
+            Op::SetAttributes(Attributes { blink: true, .. })
+        ));
+        assert!(matches!(
+            ops[4],
+            Op::SetAttributes(Attributes { blink: false, .. })
+        ));
+        // SGR 0 clears it with everything else.
+        let ops = parse(b"\x1b[5;1mX\x1b[0mY");
+        assert!(matches!(
+            ops[0],
+            Op::SetAttributes(Attributes {
+                blink: true,
+                bold: true,
+                ..
+            })
+        ));
+        assert_eq!(ops[2], Op::SetAttributes(Attributes::default()));
     }
 
     #[test]
@@ -1538,7 +1572,10 @@ mod tests {
         );
         assert_eq!(
             parse(b"\x1b[38;5m"),
-            vec![Op::SetAttributes(Attributes::default())]
+            vec![Op::SetAttributes(Attributes {
+                blink: true,
+                ..Attributes::default()
+            })]
         );
         // A truncated truecolor still degrades to the SGR codes its
         // numbers carry (`2` is faint); malformed input never errors.

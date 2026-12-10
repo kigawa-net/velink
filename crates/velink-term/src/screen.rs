@@ -54,6 +54,8 @@ pub struct Cell {
     pub strikethrough: bool,
     pub fg: Color,
     pub bg: Color,
+    /// Blinking text (SGR 5/6). The shell hides it on the off phase.
+    pub blink: bool,
     /// Hyperlink from OSC 8, as an index into the screen's link table.
     /// `None` is plain text; scrolling moves cells with their links.
     pub link: Option<u32>,
@@ -65,6 +67,7 @@ impl Default for Cell {
             ch: ' ',
             bold: false,
             dim: false,
+            blink: false,
             underline: false,
             inverse: false,
             strikethrough: false,
@@ -701,6 +704,7 @@ impl Screen {
             ch,
             bold: self.attrs.bold,
             dim: self.attrs.dim,
+            blink: self.attrs.blink,
             underline: self.attrs.underline,
             inverse: self.attrs.inverse,
             strikethrough: self.attrs.strikethrough,
@@ -1722,6 +1726,19 @@ mod tests {
         screen.apply(&Op::Reset);
         assert!(!screen.sync_updates());
         assert_eq!(screen.mode_report_state(true, 2026), 2);
+    }
+
+    #[test]
+    fn blinking_cells_carry_the_flag() {
+        let mut screen = Screen::new(10, 2);
+        screen.apply_all(&Parser::new().feed(b"\x1b[5mAB\x1b[25mCD"));
+        let line = screen.visible_line(0).expect("row");
+        assert!(line[0].blink && line[1].blink);
+        assert!(!line[2].blink && !line[3].blink);
+        // Like any attribute, a full reset drops it with the grid.
+        screen.apply(&Op::Reset);
+        screen.apply_all(&Parser::new().feed(b"X"));
+        assert!(!screen.visible_line(0).expect("row")[0].blink);
     }
 
     #[test]
