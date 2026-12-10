@@ -579,6 +579,11 @@ struct PendingExport {
 /// fails closed (the text never reaches the host).
 const PENDING_EXPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Largest `ask` export the compositor will hold for approval (4 MiB).
+/// Anything bigger is dropped fail-closed with an audit line instead of
+/// pinning unbounded memory on one copy.
+const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
+
 /// Clipboard rule recorded per launch: the application name for audit
 /// lines plus its manifest `permissions.clipboard` policy.
 #[derive(Clone)]
@@ -1116,8 +1121,17 @@ impl Shared {
     }
 
     /// Hold an `ask` export back from the host until the shell approves
-    /// it. Replaces any earlier pending transfer.
+    /// it. Replaces any earlier pending transfer. Oversized text is
+    /// dropped fail-closed (with an audit line) instead of pinning
+    /// unbounded memory.
     pub fn stage_export(&self, app: &str, text: String, via: &'static str) {
+        if text.len() > MAX_PENDING_BYTES {
+            eprintln!(
+                "velink-compositor: clipboard ask export app={app} bytes={} via={via} too large, dropped",
+                text.len()
+            );
+            return;
+        }
         eprintln!(
             "velink-compositor: clipboard ask export app={app} bytes={} via={via} awaiting approval",
             text.len()
@@ -1628,6 +1642,14 @@ mod tests {
         assert_eq!(shared.pending_export_info(), None);
         assert!(!shared.resolve_export(true));
         assert_eq!(shared.host_clipboard().1, "hello");
+        // Oversized exports never reach the pending slot.
+        shared.stage_export(
+            "editor",
+            "x".repeat(super::MAX_PENDING_BYTES + 1),
+            "wayland",
+        );
+        assert_eq!(shared.pending_export_info(), None);
+        assert!(!shared.resolve_export(true));
     }
     /// container. Lets the compositor path be tested without Podman.
     fn stub_container_bin(log: &std::path::Path) -> std::path::PathBuf {
