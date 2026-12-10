@@ -106,6 +106,10 @@ pub struct Screen {
     cursor_visible: bool,
     /// Cursor shape (DECSCUSR). TUI apps switch it per editing mode.
     cursor_shape: CursorShape,
+    /// Cursor blink (DECSCUSR odd values: 0/1/3/5). On by default, the
+    /// way hardware terminals blink until the application asks for
+    /// steady (2/4/6).
+    cursor_blink: bool,
     /// Automatic line wrap (DECAWM ?7, on by default).
     autowrap: bool,
     /// Application cursor keys (DECCKM ?1). Full-screen apps send `SS3`
@@ -176,6 +180,7 @@ impl Screen {
             bracketed_paste: false,
             cursor_visible: true,
             cursor_shape: CursorShape::Block,
+            cursor_blink: true,
             autowrap: true,
             app_cursor_keys: false,
             insert_mode: false,
@@ -218,6 +223,12 @@ impl Screen {
     /// Cursor shape requested by the application (DECSCUSR).
     pub fn cursor_shape(&self) -> CursorShape {
         self.cursor_shape
+    }
+
+    /// Whether the cursor blinks (DECSCUSR 0/1/3/5). The shell hides it
+    /// on the off phase of the same 1 Hz wave as blinking text.
+    pub fn cursor_blink(&self) -> bool {
+        self.cursor_blink
     }
 
     /// Whether text wraps at the right edge (DECAWM ?7, on by default).
@@ -559,7 +570,10 @@ impl Screen {
                     3 | 4 => CursorShape::Underline,
                     5 | 6 => CursorShape::Bar,
                     _ => CursorShape::Block,
-                }
+                };
+                // Odd values blink (0 is the blinking default); even
+                // values above 0 ask for steady.
+                self.cursor_blink = !matches!(style, 2 | 4 | 6);
             }
             // The shell answers position reports; the screen keeps state.
             Op::RequestCursorPosition => {}
@@ -868,6 +882,7 @@ impl Screen {
         self.bracketed_paste = false;
         self.cursor_visible = true;
         self.cursor_shape = CursorShape::Block;
+        self.cursor_blink = true;
         self.autowrap = true;
         self.app_cursor_keys = false;
         self.insert_mode = false;
@@ -1395,14 +1410,34 @@ mod tests {
         screen.apply_all(&Parser::new().feed(b"\x1b[6 q"));
         assert_eq!(screen.cursor_shape(), CursorShape::Bar);
         screen.apply_all(&Parser::new().feed(b"\x1b[1 q"));
-        assert_eq!(screen.cursor_shape(), CursorShape::Block);
-        // Autowrap off keeps the cursor on the last column and overwrites.
+        assert_eq!(screen.cursor_shape(), CursorShape::Block); // Autowrap off keeps the cursor on the last column and overwrites.
         screen.apply_all(&Parser::new().feed(b"\x1b[?7labcdefgh"));
         assert!(!screen.autowrap());
         assert_eq!(screen.line_text(0), Some("abcdh".to_owned()));
         assert_eq!(screen.line_text(1), Some(String::new()));
         screen.apply_all(&Parser::new().feed(b"\x1b[?7h"));
         assert!(screen.autowrap());
+    }
+
+    #[test]
+    fn cursor_blink_follows_the_decscusr_value() {
+        let mut screen = Screen::new(5, 2);
+        // Blinking block is the default.
+        assert!(screen.cursor_blink());
+        // Odd values (and 0) blink; 2/4/6 are steady.
+        screen.apply_all(&Parser::new().feed(b"\x1b[0 q"));
+        assert!(screen.cursor_blink());
+        screen.apply_all(&Parser::new().feed(b"\x1b[3 q"));
+        assert!(screen.cursor_blink());
+        screen.apply_all(&Parser::new().feed(b"\x1b[2 q"));
+        assert!(!screen.cursor_blink());
+        screen.apply_all(&Parser::new().feed(b"\x1b[4 q"));
+        assert!(!screen.cursor_blink());
+        screen.apply_all(&Parser::new().feed(b"\x1b[6 q"));
+        assert!(!screen.cursor_blink());
+        // A full reset returns to blinking.
+        screen.apply(&Op::Reset);
+        assert!(screen.cursor_blink());
     }
 
     #[test]

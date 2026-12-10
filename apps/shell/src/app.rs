@@ -3891,7 +3891,8 @@ impl Shell {
         let painter = ui.painter().clone();
         // Blink phase is loop-invariant; whether any blinked cell was
         // drawn decides if a wake-up repaint is scheduled below.
-        let blink_on = blink_visible(ui.ctx().input(|input| input.time));
+        let now = ui.ctx().input(|input| input.time);
+        let blink_on = blink_visible(now);
         let mut saw_blink = false;
         for row in 0..state.screen.rows() {
             let Some(line) = state.screen.visible_line(row) else {
@@ -4076,10 +4077,15 @@ impl Shell {
             );
         }
 
-        if saw_blink {
+        // A blinking cursor needs the same wake-ups as blinking text
+        // so it toggles even with no other activity.
+        let cursor_tick = focused
+            && state.screen.is_live()
+            && state.screen.cursor_visible()
+            && state.screen.cursor_blink();
+        if saw_blink || cursor_tick {
             // Keep blinking: wake up at the next on/off edge so the
             // glyphs toggle even with no other activity.
-            let now = ui.ctx().input(|input| input.time);
             ui.ctx()
                 .request_repaint_after(Duration::from_secs_f64(0.5 - (now % 0.5)));
         }
@@ -4166,11 +4172,15 @@ impl Shell {
                 origin.y + cursor.row as f32 * row_height,
             );
             let cursor_rect = cursor_rect(at, char_width, row_height, state.screen.cursor_shape());
-            ui.painter().rect_filled(
-                cursor_rect,
-                CornerRadius::ZERO,
-                Color32::from_rgb(200, 200, 200).gamma_multiply(0.7),
-            );
+            // A blinking cursor hides on the off phase, the same wave as
+            // blinking text; the IME preedit still draws.
+            if !state.screen.cursor_blink() || blink_visible(now) {
+                ui.painter().rect_filled(
+                    cursor_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgb(200, 200, 200).gamma_multiply(0.7),
+                );
+            }
             if !state.preedit.is_empty() {
                 let (preedit, underline) = {
                     let text = state.preedit.clone();

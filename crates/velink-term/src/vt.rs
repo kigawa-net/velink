@@ -126,8 +126,8 @@ pub enum Op {
     /// Say whether the terminal cursor is shown (DECTCEM ?25 h/l).
     SetCursorVisible(bool),
     /// Cursor shape from DECSCUSR (`CSI Ps SP q`): 0/1 block, 2 block,
-    /// 3 underline, 4 underline, 5 bar, 6 bar (odd values blink, which
-    /// the shell ignores).
+    /// 3 underline, 4 underline, 5 bar, 6 bar. Odd values (and 0) blink
+    /// on the same 1 Hz wave as blinking text; 2/4/6 are steady.
     SetCursorStyle(u16),
     /// Report the cursor position (DSR `CSI 6 n`). The shell answers with
     /// `CSI row ; col R` on the PTY; `row`/`col` are 1-based.
