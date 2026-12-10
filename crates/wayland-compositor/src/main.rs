@@ -322,3 +322,68 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> 
         write_message(&mut stream, &response, &[])?;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// End-to-end approval flow through the real IPC dispatch: staged
+    /// export is visible as metadata only, approval publishes it to the
+    /// host clipboard, and the slot reads empty afterwards.
+    #[test]
+    fn pending_export_approval_round_trips_over_ipc() {
+        let shared = Arc::new(Shared::new());
+        shared.stage_export("editor", "hello".to_owned(), "wayland");
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let worker = {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || handle_client(server, shared))
+        };
+        let mut round_trip = |request: &Request| -> (Response, Vec<u8>) {
+            write_message(&mut client, request, &[]).unwrap();
+            read_message::<_, Response>(&mut client).unwrap()
+        };
+        match round_trip(&Request::GetPendingExport) {
+            (Response::PendingExport { app, bytes, .. }, payload) => {
+                assert_eq!(app, "editor");
+                assert_eq!(bytes, 5);
+                assert!(payload.is_empty());
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        match round_trip(&Request::ResolvePendingExport { approve: true }) {
+            (Response::ResolvedExport { had_pending }, _) => assert!(had_pending),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        assert_eq!(shared.host_clipboard().1, "hello");
+        match round_trip(&Request::GetPendingExport) {
+            (Response::NoPendingExport, _) => {}
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        drop(client);
+        worker.join().unwrap().unwrap();
+    }
+
+    /// Denial drops the text: nothing reaches the host clipboard.
+    #[test]
+    fn pending_export_denial_drops_over_ipc() {
+        let shared = Arc::new(Shared::new());
+        shared.stage_export("editor", "secret".to_owned(), "x11");
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let worker = {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || handle_client(server, shared))
+        };
+        let mut round_trip = |request: &Request| -> (Response, Vec<u8>) {
+            write_message(&mut client, request, &[]).unwrap();
+            read_message::<_, Response>(&mut client).unwrap()
+        };
+        match round_trip(&Request::ResolvePendingExport { approve: false }) {
+            (Response::ResolvedExport { had_pending }, _) => assert!(had_pending),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        assert_eq!(shared.host_clipboard(), (0, String::new()));
+        drop(client);
+        worker.join().unwrap().unwrap();
+    }
+}
