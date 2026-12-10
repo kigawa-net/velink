@@ -3876,6 +3876,7 @@ impl Shell {
             let mut run_underline = false;
             let mut run_inverse = false;
             let mut run_strike = false;
+            let mut run_link: Option<u32> = None;
             let screen = &state.screen;
             let flush_run = |col: &mut usize,
                              run_start: &mut usize,
@@ -3886,7 +3887,8 @@ impl Shell {
                              dim: bool,
                              underline: bool,
                              inverse: bool,
-                             strike: bool| {
+                             strike: bool,
+                             link: Option<u32>| {
                 if run.is_empty() {
                     return;
                 }
@@ -3912,7 +3914,13 @@ impl Shell {
                         color,
                     );
                 }
-                let text_color = apply_dim(ansi_color(fg, bold, screen), dim);
+                let text_color = if link.is_some() {
+                    // Linked runs get the accent color and an underline
+                    // even without SGR 4, the way browsers show links.
+                    theme::accent()
+                } else {
+                    apply_dim(ansi_color(fg, bold, screen), dim)
+                };
                 painter.text(
                     at,
                     Align2::LEFT_TOP,
@@ -3921,7 +3929,7 @@ impl Shell {
                     text_color,
                 );
                 let span = width as f32 * char_width;
-                if underline {
+                if underline || link.is_some() {
                     painter.line_segment(
                         [
                             pos2(at.x, at.y + row_height - 2.0),
@@ -3955,6 +3963,7 @@ impl Shell {
                     || cell.underline != run_underline
                     || cell.inverse != run_inverse
                     || cell.strikethrough != run_strike
+                    || cell.link != run_link
                 {
                     flush_run(
                         &mut col,
@@ -3967,6 +3976,7 @@ impl Shell {
                         run_underline,
                         run_inverse,
                         run_strike,
+                        run_link,
                     );
                     run_fg = cell.fg;
                     run_bg = cell.bg;
@@ -3975,6 +3985,7 @@ impl Shell {
                     run_underline = cell.underline;
                     run_inverse = cell.inverse;
                     run_strike = cell.strikethrough;
+                    run_link = cell.link;
                 }
                 run.push(cell.ch);
                 col += 1;
@@ -3990,7 +4001,46 @@ impl Shell {
                 run_underline,
                 run_inverse,
                 run_strike,
+                run_link,
             );
+        }
+
+        // Hyperlinks (OSC 8): hovering a linked cell shows its URL, and
+        // Ctrl+click (or Cmd+click) opens it. A plain click keeps doing
+        // whatever it did before (focus, mouse reports), so links never
+        // hijack normal terminal input.
+        let hover_link = ui.ctx().input(|input| {
+            input.pointer.hover_pos().and_then(|pos| {
+                let col = ((pos.x - origin.x) / char_width).floor() as i32;
+                let row = ((pos.y - origin.y) / row_height).floor() as i32;
+                (col >= 0 && row >= 0).then_some((row as usize, col as usize))
+            })
+        });
+        if let Some((row, col)) = hover_link {
+            let url = state
+                .screen
+                .visible_line(row)
+                .and_then(|line| line.get(col))
+                .and_then(|cell| cell.link)
+                .and_then(|id| state.screen.link_uri(id));
+            if let Some(url) = url {
+                egui::show_tooltip_at_pointer(
+                    ui.ctx(),
+                    ui.layer_id(),
+                    Id::new(("term-link", tab.0)),
+                    |ui| {
+                        ui.label(url);
+                    },
+                );
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                let open = ui.ctx().input(|input| {
+                    input.pointer.button_clicked(PointerButton::Primary)
+                        && (input.modifiers.ctrl || input.modifiers.command)
+                });
+                if open && link_open_allowed(url) {
+                    open_link(url);
+                }
+            }
         }
 
         if focused && state.screen.is_live() && state.screen.cursor_visible() {
@@ -4747,6 +4797,24 @@ fn builtin_palette_rgb(index: u8) -> [u8; 3] {
         let gray = 8 + 10 * (index - 232);
         [gray, gray, gray]
     }
+}
+
+/// Whether a terminal hyperlink may be opened. Only local-safe
+/// schemes go to the OS handler on Ctrl+click; anything else (notably
+/// `javascript:`) is ignored so a crafted URI cannot run on click.
+fn link_open_allowed(url: &str) -> bool {
+    let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
+    matches!(scheme.as_str(), "http" | "https" | "mailto" | "file")
+}
+
+/// Open a terminal hyperlink in the desktop handler, detached.
+fn open_link(url: &str) {
+    let _ = std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 /// Format a color the way `OSC 4` / `OSC 10` replies do.
@@ -6654,6 +6722,19 @@ mod tests {
         assert_eq!(builtin_palette_rgb(16), [0, 0, 0]);
         assert_eq!(builtin_palette_rgb(231), [255, 255, 255]);
         assert_eq!(builtin_palette_rgb(232), [8, 8, 8]);
+    }
+
+    #[test]
+    fn link_open_allows_only_local_safe_schemes() {
+        assert!(link_open_allowed("https://example.com/a"));
+        assert!(link_open_allowed("http://localhost:8080/"));
+        assert!(link_open_allowed("mailto:nobody@example.com"));
+        assert!(link_open_allowed("file:///home/user/doc.pdf"));
+        assert!(link_open_allowed("HTTPS://EXAMPLE.COM"));
+        assert!(!link_open_allowed("javascript:alert(1)"));
+        assert!(!link_open_allowed("data:text/html,<b>x</b>"));
+        assert!(!link_open_allowed("no-scheme-at-all"));
+        assert!(!link_open_allowed(""));
     }
 
     #[test]

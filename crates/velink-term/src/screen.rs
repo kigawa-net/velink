@@ -54,6 +54,9 @@ pub struct Cell {
     pub strikethrough: bool,
     pub fg: Color,
     pub bg: Color,
+    /// Hyperlink from OSC 8, as an index into the screen's link table.
+    /// `None` is plain text; scrolling moves cells with their links.
+    pub link: Option<u32>,
 }
 
 impl Default for Cell {
@@ -67,6 +70,7 @@ impl Default for Cell {
             strikethrough: false,
             fg: Color::Default,
             bg: Color::Default,
+            link: None,
         }
     }
 }
@@ -128,6 +132,11 @@ pub struct Screen {
     sync_updates: bool,
     /// Palette overrides from `OSC 4` (`None` means the built-in color).
     palette: [Option<[u8; 3]>; 256],
+    /// Hyperlink currently open from `OSC 8`, as a link table index.
+    current_link: Option<u32>,
+    /// Interned hyperlink targets, deduplicated. Capped so a runaway
+    /// application cannot grow memory without bound.
+    link_table: Vec<String>,
     /// Default foreground override from `OSC 10`.
     default_fg: Option<[u8; 3]>,
     /// Default background override from `OSC 11`.
@@ -175,6 +184,8 @@ impl Screen {
             origin_mode: false,
             sync_updates: false,
             palette: [None; 256],
+            current_link: None,
+            link_table: Vec::new(),
             default_fg: None,
             default_bg: None,
             alt_grid: vec![vec![Cell::default(); cols]; rows],
@@ -239,6 +250,25 @@ impl Screen {
     /// Whether synchronized output is active (DEC 2026).
     pub fn sync_updates(&self) -> bool {
         self.sync_updates
+    }
+
+    /// Look up an interned hyperlink target (`None` for a bad index).
+    pub fn link_uri(&self, id: u32) -> Option<&str> {
+        self.link_table.get(id as usize).map(String::as_str)
+    }
+
+    /// Intern a hyperlink target, deduplicating repeats. Past the cap
+    /// the URI is dropped (`None` renders plain text) instead of
+    /// growing the table forever.
+    fn intern_link(&mut self, uri: &str) -> Option<u32> {
+        if let Some(id) = self.link_table.iter().position(|known| known == uri) {
+            return Some(id as u32);
+        }
+        if self.link_table.len() >= 256 {
+            return None;
+        }
+        self.link_table.push(uri.to_owned());
+        Some(self.link_table.len() as u32 - 1)
     }
 
     /// Mouse reporting mode the application asked for.
@@ -467,6 +497,11 @@ impl Screen {
             // Clipboard writes leave no screen state; the shell acts on
             // them straight from the op stream.
             Op::SetClipboard(_) => {}
+            // A hyperlink opens over the following text until closed.
+            // An SGR reset does not touch it: only `OSC 8 ; ;` closes.
+            Op::SetHyperlink(uri) => {
+                self.current_link = uri.as_deref().and_then(|u| self.intern_link(u));
+            }
             // Queries are answered by the shell straight from the op
             // stream; they leave no screen state.
             Op::RequestDeviceAttributes { .. } => {}
@@ -671,6 +706,7 @@ impl Screen {
             strikethrough: self.attrs.strikethrough,
             fg: self.attrs.fg,
             bg: self.attrs.bg,
+            link: self.current_link,
         };
         if width == 2 && self.cursor.col + 1 < self.cols {
             // The second column is a spacer, skipped when reading text back.
@@ -803,6 +839,8 @@ impl Screen {
         self.origin_mode = false;
         self.sync_updates = false;
         self.palette = [None; 256];
+        self.current_link = None;
+        self.link_table.clear();
         self.default_fg = None;
         self.default_bg = None;
     }
@@ -1684,6 +1722,37 @@ mod tests {
         screen.apply(&Op::Reset);
         assert!(!screen.sync_updates());
         assert_eq!(screen.mode_report_state(true, 2026), 2);
+    }
+
+    #[test]
+    fn hyperlinks_stick_to_cells_until_closed() {
+        let mut screen = Screen::new(10, 2);
+        screen.apply_all(&Parser::new().feed(b"\x1b]8;;https://a.example\x07hi\x1b]8;;\x07bye"));
+        let line = screen.visible_line(0).expect("row");
+        let link_of = |col: usize| line[col].link.and_then(|id| screen.link_uri(id));
+        assert_eq!(link_of(0), Some("https://a.example"));
+        assert_eq!(link_of(1), Some("https://a.example"));
+        assert_eq!(link_of(2), None);
+        assert_eq!(link_of(3), None);
+        // An SGR reset does not close the link; only `OSC 8 ; ;` does.
+        screen
+            .apply_all(&Parser::new().feed(b"\x1b]8;;https://b.example\x07\x1b[0mok\x1b]8;;\x07"));
+        let line = screen.visible_line(0).expect("row");
+        assert_eq!(
+            line[5].link.and_then(|id| screen.link_uri(id)),
+            Some("https://b.example")
+        );
+        assert_eq!(
+            line[6].link.and_then(|id| screen.link_uri(id)),
+            Some("https://b.example")
+        );
+        // Repeats reuse the same table entry.
+        assert_eq!(line[0].link, line[1].link);
+        // A full reset drops every link.
+        screen.apply(&Op::Reset);
+        let line = screen.visible_line(0).expect("row");
+        assert!(line.iter().all(|cell| cell.link.is_none()));
+        assert_eq!(screen.link_uri(0), None);
     }
 
     #[test]

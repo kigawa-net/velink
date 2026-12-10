@@ -96,6 +96,11 @@ pub enum Op {
     /// the way tmux, vim and ssh copy without touching the selection.
     /// The payload is already base64-decoded and validated as UTF-8.
     SetClipboard(String),
+    /// Hyperlink from OSC 8 (`ESC ] 8 ; <params> ; <URI> ST`). `Some`
+    /// opens a link over the following text, `None` (empty URI) closes
+    /// it. The shell underlines linked runs and opens them on
+    /// Ctrl+click; anything else ignores them.
+    SetHyperlink(Option<String>),
     /// Set a palette entry (`OSC 4 ; index ; spec ST`).
     SetPalette {
         index: u8,
@@ -428,8 +433,10 @@ impl Parser {
     }
 
     /// Turn a terminated OSC payload into an op. 0 (icon and title),
-    /// 1 (icon) and 2 (title) rename the tab; 52 writes the clipboard.
-    /// Everything else is ignored.
+    /// 1 (icon) and 2 (title) rename the tab; 4 sets or asks the
+    /// palette, 8 opens or closes a hyperlink, 10/11 set or ask the
+    /// default colors, 52 writes the clipboard. Anything else is
+    /// ignored.
     fn emit_osc(buf: Vec<u8>, ops: &mut Vec<Op>) {
         let Some(semi) = buf.iter().position(|byte| *byte == b';') else {
             return;
@@ -451,9 +458,30 @@ impl Parser {
             Self::emit_palette(&buf[semi + 1..], ops);
             return;
         }
+        if code == b"8" {
+            Self::emit_hyperlink(&buf[semi + 1..], ops);
+            return;
+        }
         if code == b"10" || code == b"11" {
             let number = if code == b"10" { 10 } else { 11 };
             Self::emit_default_color(number, &buf[semi + 1..], ops);
+        }
+    }
+
+    /// Turn an `OSC 8` tail (`params ; URI`) into a hyperlink op.
+    /// An empty URI closes the link. Anything without both parts is
+    /// ignored, never an error. Invalid UTF-8 becomes U+FFFD.
+    fn emit_hyperlink(tail: &[u8], ops: &mut Vec<Op>) {
+        let Some(semi) = tail.iter().position(|byte| *byte == b';') else {
+            return;
+        };
+        let uri = &tail[semi + 1..];
+        if uri.is_empty() {
+            ops.push(Op::SetHyperlink(None));
+        } else {
+            ops.push(Op::SetHyperlink(Some(
+                String::from_utf8_lossy(uri).into_owned(),
+            )));
         }
     }
 
@@ -1063,6 +1091,38 @@ mod tests {
     }
 
     #[test]
+    fn osc_hyperlinks_open_and_close() {
+        // `params ; URI` opens; an empty URI closes.
+        assert_eq!(
+            parse(b"\x1b]8;;https://example.com\x07"),
+            vec![Op::SetHyperlink(Some("https://example.com".into()))]
+        );
+        assert_eq!(
+            parse(b"\x1b]8;id=1;https://example.com/a b\x1b\\"),
+            vec![Op::SetHyperlink(Some("https://example.com/a b".into()))]
+        );
+        assert_eq!(parse(b"\x1b]8;;\x07"), vec![Op::SetHyperlink(None)]);
+        // No URI part at all is ignored, as are other OSC numbers.
+        assert!(parse(b"\x1b]8;id=1\x07").is_empty());
+        // Split feeds hold until ST arrives.
+        let mut parser = Parser::new();
+        let mut ops = parser.feed(b"\x1b]8;;https://exa");
+        assert!(ops.is_empty());
+        ops.extend(parser.feed(b"mple.com\x07after"));
+        assert_eq!(
+            ops,
+            vec![
+                Op::SetHyperlink(Some("https://example.com".into())),
+                Op::Text('a'),
+                Op::Text('f'),
+                Op::Text('t'),
+                Op::Text('e'),
+                Op::Text('r'),
+            ]
+        );
+    }
+
+    #[test]
     fn osc_titles_become_set_title_ops() {
         // BEL terminator, both 0 and 2.
         assert_eq!(
@@ -1079,7 +1139,8 @@ mod tests {
             vec![Op::SetTitle("st title".into())]
         );
         // Other OSC numbers are ignored, as are payloads without ';'.
-        assert!(parse(b"\x1b]8;;https://example.com\x07").is_empty());
+        // (OSC 8 hyperlinks are parsed; see `osc_hyperlinks_open_and_close`.)
+        assert!(parse(b"\x1b]7;file://host/path\x07").is_empty());
         assert!(parse(b"\x1b]2-no-semicolon\x07").is_empty());
         // Split feeds keep the payload.
         let mut parser = Parser::new();
