@@ -28,6 +28,7 @@ pub mod relay;
 pub mod rfb;
 pub mod session;
 pub mod state;
+pub mod stats;
 
 pub use epoch::{ControlStamp, EpochError, Epochs, InputStamp, VideoStamp};
 pub use frame::{
@@ -39,3 +40,4 @@ pub use negotiate::{AgentCaps, Agreement, ClientHello, NegotiationError, negotia
 pub use relay::{AgentAction, AgentRelay, ClientAction, ClientRelay, RelayError};
 pub use session::{Applied, Session, SessionError};
 pub use state::{ConnectionEvent, ConnectionState, StateError, StreamEvent, StreamState};
+pub use stats::{StreamSnapshot, StreamStats};

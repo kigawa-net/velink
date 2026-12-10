@@ -550,6 +550,41 @@ mod tests {
                 &velink_vdsp::rfb::pointer_event(velink_vdsp::rfb::BUTTON_LEFT, 10, 20)
             );
 
+            // Semantic keys travel the same path the desktop viewer now uses:
+            // stamped by the client, translated by the agent's pressed map.
+            // A release without the key leaves the button held, so Up follows.
+            let down = client.input(velink_vdsp::InputBody::KeyDown {
+                key: "a".to_owned(),
+                code: "KeyA".to_owned(),
+                modifiers: 0,
+                text: Some("a".to_owned()),
+            });
+            sink.send(Message::Text(down.to_json().unwrap().into()))
+                .await
+                .unwrap();
+            let up = client.input(velink_vdsp::InputBody::KeyUp {
+                key: "a".to_owned(),
+                code: "KeyA".to_owned(),
+                modifiers: 0,
+            });
+            sink.send(Message::Text(up.to_json().unwrap().into()))
+                .await
+                .unwrap();
+
+            let mut keys = Vec::new();
+            let mut chunk = [0u8; 64];
+            while keys.len() < 16 {
+                let count = backend.read(&mut chunk).await.unwrap();
+                assert!(
+                    count > 0,
+                    "the VNC server saw only {} of 16 key bytes",
+                    keys.len()
+                );
+                keys.extend_from_slice(&chunk[..count]);
+            }
+            assert_eq!(&keys[..8], &velink_vdsp::rfb::key_event(0x61, true));
+            assert_eq!(&keys[8..], &velink_vdsp::rfb::key_event(0x61, false));
+
             sink.close().await.unwrap();
             acceptor.await.unwrap();
             // The single-session slot is free again for the next client.

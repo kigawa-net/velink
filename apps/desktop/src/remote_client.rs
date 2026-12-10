@@ -41,20 +41,20 @@ const ZRLE_TILE: usize = 64;
 const HEXTILE_TILE: usize = 16;
 
 #[derive(Default)]
-struct Frame {
-    width: u16,
-    height: u16,
-    pixels: Vec<u32>,
+pub(crate) struct Frame {
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+    pub(crate) pixels: Vec<u32>,
     /// Incremented whenever a rectangle is written, so the window only redraws
     /// when something changed.
-    generation: u64,
+    pub(crate) generation: u64,
 }
-struct Shared {
-    session: RemoteSession,
-    frame: Frame,
+pub(crate) struct Shared {
+    pub(crate) session: RemoteSession,
+    pub(crate) frame: Frame,
 }
 
-type State = Arc<Mutex<Shared>>;
+pub(crate) type State = Arc<Mutex<Shared>>;
 
 /// Bearer credentials for `wss://` endpoints, plus where the token is stored.
 #[derive(Clone)]
@@ -807,7 +807,7 @@ async fn protocol_direct(
     serve(state, input, requests, stream, vnc_password).await
 }
 
-async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+pub(crate) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     state: State,
     mut input: mpsc::Receiver<Vec<u8>>,
     requests: mpsc::Sender<Vec<u8>>,
@@ -943,6 +943,11 @@ pub fn run(
     credentials: Option<Credentials>,
     vnc_password: Option<String>,
 ) -> std::result::Result<(), String> {
+    // Semantic VDSP input has its own run loop; the RFB path below stays
+    // byte-for-byte compatible.
+    if crate::vdsp_client::is_vdsp(endpoint) {
+        return crate::vdsp_client::run_vdsp(endpoint, credentials);
+    }
     let probe = RemoteSession::new(endpoint)?;
     // Direct TCP endpoints never use the WebSocket handshake or Keycloak login.
     let address = probe
@@ -1019,7 +1024,7 @@ pub fn run(
 }
 
 /// Outcome of the pre-viewer connecting window.
-enum ConnectingOutcome {
+pub(crate) enum ConnectingOutcome {
     /// The session reached `Connected`; open the viewer.
     Ready,
     /// The user pressed Cancel; exit quietly.
@@ -1077,7 +1082,7 @@ impl eframe::App for ConnectingWindow {
 /// Show connection progress on the main thread until the session settles.
 /// minifb (used by the viewer) also needs the main thread, so this window
 /// runs first and closes before the viewer opens.
-fn connecting_window(endpoint: &str, state: State) -> ConnectingOutcome {
+pub(crate) fn connecting_window(endpoint: &str, state: State) -> ConnectingOutcome {
     let outcome = Rc::new(RefCell::new(None));
     let window = ConnectingWindow {
         endpoint: endpoint.to_owned(),
@@ -1112,12 +1117,15 @@ fn connecting_window(endpoint: &str, state: State) -> ConnectingOutcome {
 /// One silent reconnect is allowed for a session that was up and then
 /// dropped; a failed handshake (bad host, refused, auth) is never retried
 /// because it needs the user's attention.
-fn should_reconnect(result: &std::result::Result<(), DisplayError>, retries_left: u8) -> bool {
+pub(crate) fn should_reconnect(
+    result: &std::result::Result<(), DisplayError>,
+    retries_left: u8,
+) -> bool {
     matches!(result, Err(DisplayError::Disconnected)) && retries_left > 0
 }
 
 /// Why the viewer window closed.
-enum DisplayError {
+pub(crate) enum DisplayError {
     /// The session was up and then dropped (server restart, network blip).
     /// Worth one silent reconnect attempt.
     Disconnected,
@@ -1126,7 +1134,7 @@ enum DisplayError {
 }
 
 impl DisplayError {
-    fn message(self) -> String {
+    pub(crate) fn message(self) -> String {
         match self {
             Self::Disconnected => "remote desktop disconnected".into(),
             Self::Failed(message) => message,
@@ -1148,7 +1156,7 @@ impl From<&str> for DisplayError {
 
 /// Viewer window title: endpoint plus the negotiated desktop size, so several
 /// open viewers (or a desktop that changes resolution) can be told apart.
-fn viewer_title(endpoint: &str, width: u16, height: u16) -> String {
+pub(crate) fn viewer_title(endpoint: &str, width: u16, height: u16) -> String {
     format!("Velink — {endpoint} ({width}×{height})")
 }
 

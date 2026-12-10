@@ -154,6 +154,23 @@ Phase 1 で「リモートアプリの GUI をタブで開く」が **exkes を�
 Phase 2 で transport と認証だけを差し替え、epoch と state machine はそのままで
 exkes の GUI Session に乗る。
 
+### Phase 1 の使い方
+
+サーバーは `/vnc` の隣に `/vdsp` を出す（同じ single-session スロットと
+allowlist、デプロイ手順は `docs/remote-desktop.md` と同じ）:
+
+```sh
+velink-desktop remote ws://127.0.0.1:8080/vdsp
+```
+
+viewer の見た目と RFB デコーダは `/vnc` と同じ。違うのは入力の経路だけ:
+
+- キー／ポインタ／スクロールは semantic な `Input` として送られる。
+  US 配列以外・IME・クリップボード同期は `/vnc` と同じく未対応。
+- ウィンドウのフォーカスを失うと agent 側の押下状態が全部解放される。
+  戻したときは続きから操作できる（再接続ではない）。
+- video 受領ごとに `FrameAcked` が返る。体感は変わらない。
+
 ## 7. 認証（Phase 2 の契約）
 
 - 接続は exkes が発行する**短命・単回使用の Connection Grant** を最初の control
@@ -170,12 +187,20 @@ exkes の GUI Session に乗る。
 - **agent → client**: VNC サーバから読んだバイト列を 1 フレームの Video に包む。
   最初のフレームだけ `keyframe|discontinuity` を立てる。RFB のハンドシェイクも
   ここで通る（VDSP は RFB の上にある層であって、置き換えない）。
-- **client → agent**: viewer の RFB 入力バイト列を **binary フレームとしてそのまま中継**する。
-  semantic な `Input` フレームは agent 側で既に解釈でき、`velink-vdsp::rfb` が
-  keysym 変換まで持つ。クライアントを semantic に載せ替えるのはクライアント側の
-  変更だけで済む（`InputBody` に中継用の変種は作らない）。
+- **client → agent**: viewer は semantic な `Input` フレームを送る
+  （`vdsp_client::display_semantic` が minifb のキー／ポインタを `InputBody` に
+  変え、`bridge_semantic` が live の epoch で stamp して text 送信）。
+  RFB ハンドシェイクの応答だけは従来どおり binary で通す（viewer の RFB
+  デコーダは変えない）。agent 側の解釈は `velink-vdsp::relay` が既に持つ。
+  binary 中継（`bridge`＋`on_viewer_bytes`）は旧 agent との互換のために残す。
 - **入力の解放**: `Focus{focused:false}` で agent は押下中のキーとボタンを全部解放する。
-  フォーカス喪失でキーが押しっぱなしになるのを防ぐ。
+  フォーカス喪失でキーが押しっぱなしになるのを防ぐ。client はフォーカス変化で
+  必ず `Focus` を送り、`focus_epoch` を進める（`ClientRelay::focus`）。
+- **feedback**: client は受領した video frame ごとに `FrameAcked{surface, frame_id}`
+  を返す（`ClientRelay::feedback`→ 両 bridge）。さらに 2 秒ごとに `Stats{fps,
+  bitrate_bps, dropped}` を送る（`StreamStats` が frame_id の番兵で欠番を数える。
+  再接続級の跳びは再同期として数えない）。agent は epoch を検証して捨てる
+  （現段階では統計を取らない）。将来の adaptive bitrate（Phase 3）はここを読む。
 - **権威の分離**: §3 の表どおり。`Welcome` の stamp が connection epoch と
   runtime generation を伝える。
 
