@@ -108,6 +108,8 @@ struct TerminalState {
     find: Option<FindState>,
     /// egui time until which the visual bell flashes. 0 means quiet.
     bell_until: f64,
+    /// Font zoom multiplier (Ctrl+plus/minus/0). 1.0 is the default.
+    font_scale: f32,
 }
 
 /// Quick-find state for a terminal tab: the query, its buffer-space
@@ -573,6 +575,7 @@ impl Shell {
                         sel_dragging: false,
                         find: None,
                         bell_until: 0.0,
+                        font_scale: 1.0,
                     };
                     let banner = state.read();
                     let ops = state.parser.feed(&banner);
@@ -614,6 +617,7 @@ impl Shell {
                 sel_dragging: false,
                 find: None,
                 bell_until: 0.0,
+                font_scale: 1.0,
             },
         );
         Ok(())
@@ -3048,7 +3052,14 @@ impl Shell {
                 state.screen.rows(),
             )
         }) {
-            let font_id = egui::FontId::monospace(14.0);
+            // Mouse-report geometry must match the drawn glyphs, so it
+            // uses the same zoomed font.
+            let zoom = self
+                .terminals
+                .get(&tab)
+                .map(|state| state.font_scale)
+                .unwrap_or(1.0);
+            let font_id = egui::FontId::monospace(TERM_FONT_SIZE * zoom);
             let (char_width, row_height) = ctx.fonts(|fonts| {
                 (
                     fonts.glyph_width(&font_id, 'M').max(1.0),
@@ -3210,6 +3221,13 @@ impl Shell {
                             ctx.copy_text(text);
                             continue;
                         }
+                    }
+                    if let Some(step) = zoom_step(key, modifiers) {
+                        // Font zoom never reaches the application.
+                        if let Some(state) = self.terminals.get_mut(&tab) {
+                            state.font_scale = zoom_scale(state.font_scale, step);
+                        }
+                        continue;
                     }
                     if matches!(key, Key::PageUp | Key::PageDown)
                         && modifiers.shift
@@ -3955,7 +3973,7 @@ impl Shell {
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, theme::page_bg());
 
-        let font_id = egui::FontId::monospace(14.0);
+        let font_id = egui::FontId::monospace(TERM_FONT_SIZE * state.font_scale);
         let (char_width, row_height) = ui.ctx().fonts(|fonts| {
             (
                 fonts.glyph_width(&font_id, 'M').max(1.0),
@@ -5094,6 +5112,34 @@ fn builtin_palette_rgb(index: u8) -> [u8; 3] {
     } else {
         let gray = 8 + 10 * (index - 232);
         [gray, gray, gray]
+    }
+}
+
+/// Base terminal font size in points; multiplied by the tab zoom.
+const TERM_FONT_SIZE: f32 = 14.0;
+
+/// Zoom step for a key press: `+1` in, `-1` out, `Some(0)` resets.
+/// Anything else falls through so applications keep their keys.
+fn zoom_step(key: Key, modifiers: Modifiers) -> Option<i32> {
+    if !(modifiers.ctrl || modifiers.command) || modifiers.alt {
+        return None;
+    }
+    match key {
+        Key::Plus => Some(1),
+        // `+` is Shift+= on many layouts.
+        Key::Equals if modifiers.shift => Some(1),
+        Key::Minus => Some(-1),
+        Key::Num0 => Some(0),
+        _ => None,
+    }
+}
+
+/// Apply a zoom step, clamped so text stays readable. `0` resets.
+fn zoom_scale(scale: f32, step: i32) -> f32 {
+    if step == 0 {
+        1.0
+    } else {
+        (scale * 1.1f32.powi(step)).clamp(0.5, 3.0)
     }
 }
 
@@ -7068,6 +7114,33 @@ mod tests {
         assert_eq!(builtin_palette_rgb(16), [0, 0, 0]);
         assert_eq!(builtin_palette_rgb(231), [255, 255, 255]);
         assert_eq!(builtin_palette_rgb(232), [8, 8, 8]);
+    }
+
+    #[test]
+    fn zoom_keys_step_in_out_and_reset() {
+        assert_eq!(zoom_step(Key::Plus, Modifiers::CTRL), Some(1));
+        assert_eq!(
+            zoom_step(Key::Equals, Modifiers::CTRL | Modifiers::SHIFT),
+            Some(1)
+        );
+        assert_eq!(zoom_step(Key::Minus, Modifiers::CTRL), Some(-1));
+        assert_eq!(zoom_step(Key::Num0, Modifiers::CTRL), Some(0));
+        assert_eq!(zoom_step(Key::Num0, Modifiers::COMMAND), Some(0));
+        // No modifier, Alt held, or other keys fall through to the app.
+        assert_eq!(zoom_step(Key::Plus, Modifiers::NONE), None);
+        assert_eq!(zoom_step(Key::Plus, Modifiers::CTRL | Modifiers::ALT), None);
+        assert_eq!(zoom_step(Key::Equals, Modifiers::CTRL), None);
+        assert_eq!(zoom_step(Key::C, Modifiers::CTRL), None);
+    }
+
+    #[test]
+    fn zoom_scale_clamps_and_resets() {
+        assert_eq!(zoom_scale(1.0, 1), 1.1);
+        assert_eq!(zoom_scale(1.0, 0), 1.0);
+        assert_eq!(zoom_scale(2.0, 0), 1.0);
+        assert_eq!(zoom_scale(3.0, 1), 3.0);
+        assert_eq!(zoom_scale(0.5, -1), 0.5);
+        assert!((zoom_scale(1.0, -1) - 1.0 / 1.1).abs() < 1e-6);
     }
 
     #[test]
