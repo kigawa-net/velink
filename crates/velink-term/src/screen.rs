@@ -545,6 +545,9 @@ impl Screen {
             Op::ReverseIndex => self.reverse_index(),
             Op::CarriageReturn => self.cursor.col = 0,
             Op::Backspace => self.cursor.col = self.cursor.col.saturating_sub(1),
+            // The bell leaves no screen state; the shell flashes the
+            // pane border straight from the op stream.
+            Op::Bell => {}
             Op::Tab => self.tab_forward(1),
             Op::Reset => self.full_reset(),
             // Fill the display with `E` so a misbehaving client's
@@ -1941,6 +1944,14 @@ mod tests {
         // Past-the-end clamps to available history.
         placed.set_scroll_offset(usize::MAX);
         assert_eq!(placed.scroll_offset(), placed.scrollback_len());
+    }
+
+    #[test]
+    fn bell_leaves_no_screen_state() {
+        let mut screen = Screen::new(10, 2);
+        screen.apply_all(&Parser::new().feed(b"hi\x07"));
+        assert_eq!(screen.line_text(0), Some("hi".to_owned()));
+        assert_eq!(screen.cursor(), Cursor { row: 0, col: 2 });
     }
 
     #[test]

@@ -36,6 +36,9 @@ pub enum Op {
     ReverseIndex,
     /// Carriage return: cursor to column 0.
     CarriageReturn,
+    /// Bell (`BEL`): the application wants attention. The shell
+    /// flashes the pane border; there is deliberately no sound.
+    Bell,
     Backspace,
     Tab,
     /// Save the cursor position (DECSC `ESC 7`, `CSI s`).
@@ -237,7 +240,9 @@ impl Parser {
                     self.flush_utf8(ops);
                     self.state = State::Escape;
                 }
-                0x07 | 0x00 => {}
+                // BEL rings the visual bell; NUL falls into the
+                // ignored C0 range below.
+                0x07 => ops.push(Op::Bell),
                 0x08 => ops.push(Op::Backspace),
                 0x09 => ops.push(Op::Tab),
                 0x0a..=0x0c => ops.push(Op::Newline),
@@ -1122,6 +1127,20 @@ mod tests {
             })
         ));
         assert_eq!(ops[2], Op::SetAttributes(Attributes::default()));
+    }
+
+    #[test]
+    fn bel_rings_and_nul_stays_silent() {
+        assert_eq!(
+            parse(b"a\x07b"),
+            vec![Op::Text('a'), Op::Bell, Op::Text('b')]
+        );
+        assert_eq!(parse(b"a\x00b"), vec![Op::Text('a'), Op::Text('b')]);
+        // BEL inside OSC is still the terminator, not a bell.
+        assert_eq!(
+            parse(b"\x1b]2;title\x07"),
+            vec![Op::SetTitle("title".into())]
+        );
     }
 
     #[test]

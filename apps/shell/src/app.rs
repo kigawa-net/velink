@@ -106,6 +106,8 @@ struct TerminalState {
     sel_dragging: bool,
     /// Quick-find state (Ctrl+Shift+F). `None` while closed.
     find: Option<FindState>,
+    /// egui time until which the visual bell flashes. 0 means quiet.
+    bell_until: f64,
 }
 
 /// Quick-find state for a terminal tab: the query, its buffer-space
@@ -570,6 +572,7 @@ impl Shell {
                         sel_end: None,
                         sel_dragging: false,
                         find: None,
+                        bell_until: 0.0,
                     };
                     let banner = state.read();
                     let ops = state.parser.feed(&banner);
@@ -610,6 +613,7 @@ impl Shell {
                 sel_end: None,
                 sel_dragging: false,
                 find: None,
+                bell_until: 0.0,
             },
         );
         Ok(())
@@ -3812,6 +3816,11 @@ impl Shell {
                         self.pending_clipboard = Some(text.clone());
                     }
                 }
+                // BEL rings the visual bell: flash the pane border in
+                // `draw_terminal_pane` for a short moment.
+                if ops.iter().any(|op| matches!(op, velink_term::Op::Bell)) {
+                    state.bell_until = self.now + 0.4;
+                }
                 // DSR: answer the application's cursor-position query so
                 // prompts can redraw correctly. 1-based, `CSI row ; col R`.
                 if ops
@@ -4226,6 +4235,18 @@ impl Shell {
                 font_id.clone(),
                 ansi_color(TermColor::Default, false, &state.screen),
             );
+        }
+
+        // Visual bell: flash the pane border briefly after BEL.
+        if now < state.bell_until {
+            ui.painter().rect_stroke(
+                rect.shrink(2.0),
+                CornerRadius::ZERO,
+                Stroke::new(2.0_f32, theme::accent()),
+                egui::StrokeKind::Inside,
+            );
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64((state.bell_until - now).max(0.05)));
         }
 
         // A blinking cursor needs the same wake-ups as blinking text
