@@ -14,6 +14,9 @@ pub struct Attributes {
     /// Blinking text (SGR 5 slow, 6 rapid). The shell blinks both at
     /// the same rate; SGR 25 stops it.
     pub blink: bool,
+    /// Concealed text (SGR 8; SGR 28 shows it again). The shell keeps
+    /// the background but never paints the glyphs.
+    pub conceal: bool,
     pub underline: bool,
     pub inverse: bool,
     pub strikethrough: bool,
@@ -825,10 +828,12 @@ fn sgr_attributes(params: &[u16]) -> Attributes {
             4 => attrs.underline = true,
             5 | 6 => attrs.blink = true,
             7 => attrs.inverse = true,
+            8 => attrs.conceal = true,
             9 => attrs.strikethrough = true,
             24 => attrs.underline = false,
             25 => attrs.blink = false,
             27 => attrs.inverse = false,
+            28 => attrs.conceal = false,
             29 => attrs.strikethrough = false,
             30..=37 => attrs.fg = Color::Indexed((params[index] - 30) as u8),
             90..=97 => attrs.fg = Color::Indexed((params[index] - 90 + 8) as u8),
@@ -1177,6 +1182,29 @@ mod tests {
             ops[0],
             Op::SetAttributes(Attributes {
                 blink: true,
+                bold: true,
+                ..
+            })
+        ));
+        assert_eq!(ops[2], Op::SetAttributes(Attributes::default()));
+    }
+
+    #[test]
+    fn sgr_conceal_sets_and_clears() {
+        let ops = parse(b"\x1b[8mX\x1b[28mY");
+        assert!(matches!(
+            ops[0],
+            Op::SetAttributes(Attributes { conceal: true, .. })
+        ));
+        assert!(matches!(
+            ops[2],
+            Op::SetAttributes(Attributes { conceal: false, .. })
+        ));
+        let ops = parse(b"\x1b[8;1mX\x1b[0mY");
+        assert!(matches!(
+            ops[0],
+            Op::SetAttributes(Attributes {
+                conceal: true,
                 bold: true,
                 ..
             })

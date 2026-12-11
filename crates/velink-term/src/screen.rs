@@ -68,6 +68,9 @@ pub struct Cell {
     pub ul: Color,
     /// Blinking text (SGR 5/6). The shell hides it on the off phase.
     pub blink: bool,
+    /// Concealed text (SGR 8). The shell paints the background but
+    /// never the glyphs; selection and search still see the text.
+    pub conceal: bool,
     /// Hyperlink from OSC 8, as an index into the screen's link table.
     /// `None` is plain text; scrolling moves cells with their links.
     pub link: Option<u32>,
@@ -80,6 +83,7 @@ impl Default for Cell {
             bold: false,
             dim: false,
             blink: false,
+            conceal: false,
             underline: false,
             inverse: false,
             strikethrough: false,
@@ -847,6 +851,7 @@ impl Screen {
             bold: self.attrs.bold,
             dim: self.attrs.dim,
             blink: self.attrs.blink,
+            conceal: self.attrs.conceal,
             underline: self.attrs.underline,
             inverse: self.attrs.inverse,
             strikethrough: self.attrs.strikethrough,
@@ -1948,6 +1953,25 @@ mod tests {
         // Past-the-end clamps to available history.
         placed.set_scroll_offset(usize::MAX);
         assert_eq!(placed.scroll_offset(), placed.scrollback_len());
+    }
+
+    #[test]
+    fn concealed_cells_keep_their_text() {
+        let mut screen = Screen::new(10, 2);
+        screen.apply_all(&Parser::new().feed(b"\x1b[8mhi\x1b[28mok"));
+        let line = screen.visible_line(0).expect("row");
+        assert!(line[0].conceal && line[1].conceal);
+        assert!(!line[2].conceal);
+        // The text stays for selection and search; only painting hides it.
+        assert_eq!(screen.line_text(0), Some("hiok".to_owned()));
+        assert_eq!(
+            screen.search("hi"),
+            vec![SearchMatch {
+                line: 0,
+                col: 0,
+                len: 2
+            }]
+        );
     }
 
     #[test]

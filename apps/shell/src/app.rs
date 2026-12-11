@@ -4026,6 +4026,7 @@ impl Shell {
             let mut run_ul = TermColor::Default;
             let mut run_link: Option<u32> = None;
             let mut run_blink = false;
+            let mut run_conceal = false;
             let mut run_sel = false;
             let mut run_find: Option<bool> = None;
             // Selection in top-to-bottom order for the per-cell check.
@@ -4052,6 +4053,7 @@ impl Shell {
                              ul: TermColor,
                              link: Option<u32>,
                              blink: bool,
+                             conceal: bool,
                              selected: bool,
                              find_hit: Option<bool>| {
                 if run.is_empty() {
@@ -4102,9 +4104,10 @@ impl Shell {
                         color,
                     );
                 }
-                // Blinking text hides on the off phase; the background
-                // stays, the way terminals blank only the glyphs.
-                let show = !blink || blink_on;
+                // Blinking text hides on the off phase, concealed text
+                // never shows; the background stays either way, the way
+                // terminals blank only the glyphs.
+                let show = glyph_visible(blink, blink_on, conceal);
                 if show {
                     painter.text(
                         at,
@@ -4173,6 +4176,7 @@ impl Shell {
                     || cell.inverse != run_inverse
                     || cell.strikethrough != run_strike
                     || cell.ul != run_ul
+                    || cell.conceal != run_conceal
                     || cell.link != run_link
                     || selected != run_sel
                     || find_hit != run_find
@@ -4191,6 +4195,7 @@ impl Shell {
                         run_ul,
                         run_link,
                         run_blink,
+                        run_conceal,
                         run_sel,
                         run_find,
                     );
@@ -4199,6 +4204,7 @@ impl Shell {
                     run_bold = cell.bold;
                     run_dim = cell.dim;
                     run_blink = cell.blink;
+                    run_conceal = cell.conceal;
                     run_underline = cell.underline;
                     run_inverse = cell.inverse;
                     run_strike = cell.strikethrough;
@@ -4225,6 +4231,7 @@ impl Shell {
                 run_ul,
                 run_link,
                 run_blink,
+                run_conceal,
                 run_sel,
                 run_find,
             );
@@ -5198,6 +5205,12 @@ fn underline_color(ul: TermColor, text_color: Color32, screen: &TermScreen) -> C
         TermColor::Default => text_color,
         other => ansi_color(other, false, screen),
     }
+}
+
+/// Whether a run's glyphs paint: concealed text never does, blinking
+/// text only on the on phase. Backgrounds and washes paint regardless.
+fn glyph_visible(blink: bool, blink_on: bool, conceal: bool) -> bool {
+    (!blink || blink_on) && !conceal
 }
 
 /// Whether blinking text shows at `now` (egui seconds). A 1 Hz square
@@ -7140,6 +7153,15 @@ mod tests {
             underline_color(TermColor::Indexed(1), text, &screen),
             ansi_color(TermColor::Indexed(1), false, &screen)
         );
+    }
+
+    #[test]
+    fn glyphs_hide_for_conceal_and_blink_off() {
+        assert!(glyph_visible(false, true, false));
+        assert!(glyph_visible(true, true, false));
+        assert!(!glyph_visible(true, false, false));
+        assert!(!glyph_visible(false, true, true));
+        assert!(!glyph_visible(false, false, true));
     }
 
     #[test]
