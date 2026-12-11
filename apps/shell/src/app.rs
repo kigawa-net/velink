@@ -4027,6 +4027,7 @@ impl Shell {
             let mut run_link: Option<u32> = None;
             let mut run_blink = false;
             let mut run_conceal = false;
+            let mut run_overline = false;
             let mut run_sel = false;
             let mut run_find: Option<bool> = None;
             // Selection in top-to-bottom order for the per-cell check.
@@ -4054,6 +4055,7 @@ impl Shell {
                              link: Option<u32>,
                              blink: bool,
                              conceal: bool,
+                             overline: bool,
                              selected: bool,
                              find_hit: Option<bool>| {
                 if run.is_empty() {
@@ -4129,6 +4131,12 @@ impl Shell {
                         Stroke::new(1.0_f32, underline_color(ul, text_color, screen)),
                     );
                 }
+                if overline && show {
+                    painter.line_segment(
+                        [pos2(at.x, at.y + 1.0), pos2(at.x + span, at.y + 1.0)],
+                        Stroke::new(1.0_f32, underline_color(ul, text_color, screen)),
+                    );
+                }
                 if strike && show {
                     painter.line_segment(
                         [
@@ -4177,6 +4185,7 @@ impl Shell {
                     || cell.strikethrough != run_strike
                     || cell.ul != run_ul
                     || cell.conceal != run_conceal
+                    || cell.overline != run_overline
                     || cell.link != run_link
                     || selected != run_sel
                     || find_hit != run_find
@@ -4196,6 +4205,7 @@ impl Shell {
                         run_link,
                         run_blink,
                         run_conceal,
+                        run_overline,
                         run_sel,
                         run_find,
                     );
@@ -4205,6 +4215,7 @@ impl Shell {
                     run_dim = cell.dim;
                     run_blink = cell.blink;
                     run_conceal = cell.conceal;
+                    run_overline = cell.overline;
                     run_underline = cell.underline;
                     run_inverse = cell.inverse;
                     run_strike = cell.strikethrough;
@@ -4232,6 +4243,7 @@ impl Shell {
                 run_link,
                 run_blink,
                 run_conceal,
+                run_overline,
                 run_sel,
                 run_find,
             );

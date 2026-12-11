@@ -71,6 +71,8 @@ pub struct Cell {
     /// Concealed text (SGR 8). The shell paints the background but
     /// never the glyphs; selection and search still see the text.
     pub conceal: bool,
+    /// Overline (SGR 53). Drawn like the underline, at the top.
+    pub overline: bool,
     /// Hyperlink from OSC 8, as an index into the screen's link table.
     /// `None` is plain text; scrolling moves cells with their links.
     pub link: Option<u32>,
@@ -84,6 +86,7 @@ impl Default for Cell {
             dim: false,
             blink: false,
             conceal: false,
+            overline: false,
             underline: false,
             inverse: false,
             strikethrough: false,
@@ -852,6 +855,7 @@ impl Screen {
             dim: self.attrs.dim,
             blink: self.attrs.blink,
             conceal: self.attrs.conceal,
+            overline: self.attrs.overline,
             underline: self.attrs.underline,
             inverse: self.attrs.inverse,
             strikethrough: self.attrs.strikethrough,
@@ -1953,6 +1957,18 @@ mod tests {
         // Past-the-end clamps to available history.
         placed.set_scroll_offset(usize::MAX);
         assert_eq!(placed.scroll_offset(), placed.scrollback_len());
+    }
+
+    #[test]
+    fn overlined_cells_carry_the_flag() {
+        let mut screen = Screen::new(10, 2);
+        screen.apply_all(&Parser::new().feed(b"\x1b[53mAB\x1b[55mCD"));
+        let line = screen.visible_line(0).expect("row");
+        assert!(line[0].overline && line[1].overline);
+        assert!(!line[2].overline);
+        screen.apply(&Op::Reset);
+        screen.apply_all(&Parser::new().feed(b"X"));
+        assert!(!screen.visible_line(0).expect("row")[0].overline);
     }
 
     #[test]

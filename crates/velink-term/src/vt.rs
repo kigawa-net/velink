@@ -17,6 +17,9 @@ pub struct Attributes {
     /// Concealed text (SGR 8; SGR 28 shows it again). The shell keeps
     /// the background but never paints the glyphs.
     pub conceal: bool,
+    /// Overline (SGR 53; SGR 55 removes it). Drawn with the underline
+    /// color, like the underline itself.
+    pub overline: bool,
     pub underline: bool,
     pub inverse: bool,
     pub strikethrough: bool,
@@ -834,6 +837,8 @@ fn sgr_attributes(params: &[u16]) -> Attributes {
             25 => attrs.blink = false,
             27 => attrs.inverse = false,
             28 => attrs.conceal = false,
+            53 => attrs.overline = true,
+            55 => attrs.overline = false,
             29 => attrs.strikethrough = false,
             30..=37 => attrs.fg = Color::Indexed((params[index] - 30) as u8),
             90..=97 => attrs.fg = Color::Indexed((params[index] - 90 + 8) as u8),
@@ -1182,6 +1187,32 @@ mod tests {
             ops[0],
             Op::SetAttributes(Attributes {
                 blink: true,
+                bold: true,
+                ..
+            })
+        ));
+        assert_eq!(ops[2], Op::SetAttributes(Attributes::default()));
+    }
+
+    #[test]
+    fn sgr_overline_sets_and_clears() {
+        let ops = parse(b"\x1b[53mX\x1b[55mY");
+        assert!(matches!(
+            ops[0],
+            Op::SetAttributes(Attributes { overline: true, .. })
+        ));
+        assert!(matches!(
+            ops[2],
+            Op::SetAttributes(Attributes {
+                overline: false,
+                ..
+            })
+        ));
+        let ops = parse(b"\x1b[53;1mX\x1b[0mY");
+        assert!(matches!(
+            ops[0],
+            Op::SetAttributes(Attributes {
+                overline: true,
                 bold: true,
                 ..
             })
