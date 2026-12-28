@@ -1,0 +1,13 @@
+apiVersion: velink.io/v1alpha1
+kind: Workspace
+metadata:
+  name: apps
+spec:
+  applications:
+    - ref: applications/discord.yaml
+    - ref: applications/telegram.yaml
+    - ref: applications/vscode.yaml
+    - ref: applications/slack.yaml
+    - ref: applications/libreoffice.yaml
+    - ref: applications/obsidian.yaml
+    - ref: applications/xfce.yaml

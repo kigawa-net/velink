@@ -36,6 +36,8 @@ velink の **Desktop app (VNC)** の実例です。Discord 公式クライアン
 ## イメージの作り直し
 
 ```sh
+# base（Xvfb + x11vnc + CJK フォントの土台）が先。未ビルドなら:
+docker build -t harbor.kigawa.net/library/velink-desktop-base:latest images/base
 docker build -t velink-discord:dev images/discord
 docker tag velink-discord:dev harbor.kigawa.net/library/velink-discord:latest
 docker push harbor.kigawa.net/library/velink-discord:latest

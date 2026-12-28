@@ -1,0 +1,28 @@
+apiVersion: velink.io/v1alpha1
+kind: Application
+metadata:
+  name: discord
+spec:
+  runtime:
+    placement: local-container
+    # The apps only write under $HOME and /tmp (a tmpfs under velink).
+    readOnlyRootFilesystem: true
+  image:
+    repository: harbor.kigawa.net/library/velink-discord
+    # Pinned manifest digest of :latest. `velink lock` resolves and writes
+    # this for any container app that does not have it yet.
+    digest: sha256:8df058027234fa5c3ec520fc8c650c9bc7ad0ab82ba4369298267d32d2b2b556
+  display:
+    mode: vnc
+  # One port per app so several can run at the same time; velink publishes
+  # it on 127.0.0.1 only, never on the LAN.
+  url: vnc://127.0.0.1:5900
+  storage:
+    # Login state, settings and documents survive Stop/Start.
+    - name: home
+      mountPath: /home/velink
+      type: persistent
+  permissions:
+    # Desktop apps need outbound network; their VNC server is reached
+    # through the loopback-only published port. Never `host`.
+    network: bridge
