@@ -69,8 +69,13 @@ fn on_path(name: &str) -> bool {
 }
 
 fn has_gtk() -> bool {
+    // Importing `gi` alone succeeds without the GTK 3 typelib; the client
+    // script needs `Gtk` itself, so probe exactly that.
     Command::new("python3")
-        .args(["-c", "import gi"])
+        .args([
+            "-c",
+            "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
