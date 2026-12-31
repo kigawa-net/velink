@@ -394,6 +394,7 @@ impl LocalNativeRuntime {
     }
 
     /// Look up a handle so a stale ID cannot signal an unrelated process.
+    #[cfg(unix)]
     fn index(&self, process: RuntimeProcess) -> Result<(), RuntimeError> {
         self.children
             .iter()
@@ -521,11 +522,13 @@ impl RuntimeProvider for LocalNativeRuntime {
         }
     }
 
+    #[cfg(unix)]
     fn suspend(&mut self, process: RuntimeProcess) -> Result<(), RuntimeError> {
         self.index(process)?;
         suspend_pid(process.id)
     }
 
+    #[cfg(unix)]
     fn resume(&mut self, process: RuntimeProcess) -> Result<(), RuntimeError> {
         self.index(process)?;
         resume_pid(process.id)
@@ -534,6 +537,7 @@ impl RuntimeProvider for LocalNativeRuntime {
 
 /// Deliver `sig` to `pid`. A vanished process is an error rather than a
 /// no-op: the caller should learn that the handle is stale.
+#[cfg(unix)]
 fn signal(pid: u32, sig: libc::c_int) -> Result<(), RuntimeError> {
     // SAFETY: `kill` with a signal number is always safe to call; a negative
     // result only reports an error for this pid.
@@ -552,6 +556,7 @@ fn signal(pid: u32, sig: libc::c_int) -> Result<(), RuntimeError> {
 /// `SIGSTOP` only reaches one process, and a browser or a shell forks
 /// children that would keep running. The process group cannot be used
 /// because spawned children share the compositor's group.
+#[cfg(unix)]
 fn descendants(root: u32) -> Vec<u32> {
     let mut parents: Vec<(u32, u32)> = Vec::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -582,6 +587,7 @@ fn descendants(root: u32) -> Vec<u32> {
 
 /// The parent of `/proc/<pid>/stat`. Fields after the parenthesised command
 /// name are `state ppid ...`, and the name itself may contain spaces.
+#[cfg(unix)]
 fn parent_of(pid: u32) -> Option<u32> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let after = text.rsplit_once(')')?.1;
@@ -596,6 +602,7 @@ fn parent_of(pid: u32) -> Option<u32> {
 ///
 /// The root stops first so it cannot fork anything new while the tree is
 /// walked; a second pass picks up children a surviving descendant started.
+#[cfg(unix)]
 pub fn suspend_pid(root: u32) -> Result<(), RuntimeError> {
     signal(root, libc::SIGSTOP)?;
     let mut stopped = vec![root];
@@ -620,6 +627,7 @@ pub fn suspend_pid(root: u32) -> Result<(), RuntimeError> {
 }
 
 /// Thaw the tree frozen by [`suspend_pid`] (SS-05).
+#[cfg(unix)]
 pub fn resume_pid(root: u32) -> Result<(), RuntimeError> {
     // Collect while the root is still stopped, so nothing forks away.
     let tree = descendants(root);
@@ -631,6 +639,18 @@ pub fn resume_pid(root: u32) -> Result<(), RuntimeError> {
         }
     }
     Ok(())
+}
+
+/// Windows has no signal-based freeze; callers must degrade gracefully.
+#[cfg(not(unix))]
+pub fn suspend_pid(_root: u32) -> Result<(), RuntimeError> {
+    Err(RuntimeError::Unsupported("suspend"))
+}
+
+/// Windows counterpart of [`resume_pid`].
+#[cfg(not(unix))]
+pub fn resume_pid(_root: u32) -> Result<(), RuntimeError> {
+    Err(RuntimeError::Unsupported("resume"))
 }
 
 #[cfg(test)]
@@ -764,12 +784,14 @@ mod tests {
 
     /// The state column of `/proc/<pid>/stat` (`T` means stopped). `None`
     /// when the process is already gone.
+    #[cfg(unix)]
     fn state(pid: u32) -> Option<char> {
         let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // The command name is parenthesised and may contain spaces.
         text.rsplit_once(')')?.1.trim().chars().next()
     }
 
+    #[cfg(unix)]
     fn wait_for_state(pid: u32, wanted: char) {
         let mut last = None;
         for _ in 0..500 {
@@ -782,6 +804,7 @@ mod tests {
         panic!("pid {pid} never reached state {wanted}, last seen {last:?}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn suspend_freezes_a_process_and_resume_thaws_it() {
         let mut runtime = LocalNativeRuntime::new();
@@ -798,6 +821,7 @@ mod tests {
         runtime.stop(process).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn suspend_reaches_children_the_root_spawned() {
         let mut runtime = LocalNativeRuntime::new();
