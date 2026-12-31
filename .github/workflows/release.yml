@@ -12,6 +12,9 @@ permissions:
 jobs:
   build-and-push:
     name: Build & Push
+    # The GitHub mirror must not push: it only has a stale HARBOR_PASS, and
+    # Forgejo already pushes the same tags with its per-repo robot account.
+    if: github.server_url != 'https://github.com'
     runs-on: ubuntu-latest
     env:
       # A repository secret wins (Forgejo sets a per-repo robot account), then a
