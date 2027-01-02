@@ -176,6 +176,20 @@ cargo run -p velink-desktop -- remote ws://接続先:8080/vnc
 
 詳細は [remote-access.md](docs/remote-access.md) を参照。
 
+## コンテナ化デスクトップアプリ（VNC）
+
+Docker / Podman 上で公式クライアントを Xvfb + x11vnc 付きで動かし、
+velink-desktop の Apps タブから VNC で操作する例を `examples/apps/` に
+7 アプリ分（Discord, Telegram, VS Code, Slack, LibreOffice, Obsidian, Xfce）
+用意しています。
+
+```sh
+velink-desktop containers examples/apps
+```
+
+イメージの構成やほかの PC での使い方は
+[examples/apps/README.md](examples/apps/README.md) を参照してください。
+
 ## プロジェクト構成
 
 | パッケージ | 説明 |
