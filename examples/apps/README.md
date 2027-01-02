@@ -31,6 +31,20 @@ velink の **Desktop app (VNC)** の実例を7アプリ分まとめたワーク�
 ログイン状態・設定・ドキュメントは各アプリの `data/<名前>/home` に保存され、
 Stop → Start しても残ります。
 
+## ほかの PC で使う
+
+1. GitHub Releases（`kigawa-net/velink`）から最新の velink-desktop を入れる
+   （macOS: `.dmg`、Windows: `-setup.exe`）
+2. このリポジトリを clone するか `examples/apps/` をコピーする
+3. Docker（または Podman）を起動し、そのディレクトリを指定して開く
+
+   ```sh
+   velink-desktop containers <clone先>/examples/apps
+   ```
+
+イメージは `harbor.kigawa.net` の公開プロジェクトにあるため、
+`harbor.kigawa.net` に到達できるネットワーク（VPN など）が必要です。
+
 ## ポートが衝突したら
 
 `url: vnc://127.0.0.1:<ポート>` を変え、対応するイメージの `VNC_PORT`
